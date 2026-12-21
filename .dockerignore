@@ -1,0 +1,14 @@
+.git
+.gitignore
+node_modules
+npm-debug.log
+.env
+.env.*
+!.env.example
+probe-reports
+.live
+youtube-cookies.txt
+Dockerfile
+.dockerignore
+.github
+README.md

@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+
+FROM node:22-bookworm-slim
+
+# OCI metadata (links the GHCR package to its source repository)
+LABEL org.opencontainers.image.source="https://github.com/mooangus/tesla-video-drive" \
+      org.opencontainers.image.title="tesla-video-drive" \
+      org.opencontainers.image.description="Probe, Twitch live-stream client and YouTube browser/player for the Tesla browser."
+
+# ffmpeg  -> MPEG1-TS video + MP3 audio transcoding
+# tini    -> PID 1 init so `docker stop` reaches Node
+# python3 -> isolated venv for yt-dlp
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        ffmpeg \
+        python3 \
+        python3-venv \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# yt-dlp in its own venv, exposed on PATH
+RUN python3 -m venv /opt/yt-dlp \
+    && /opt/yt-dlp/bin/pip install --no-cache-dir --upgrade pip yt-dlp \
+    && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
+
+WORKDIR /app
+
+# Install dependencies first for better layer caching
+COPY package.json ./
+RUN npm install --omit=dev --no-audit --no-fund \
+    && npm cache clean --force
+
+COPY --chown=node:node server ./server
+COPY --chown=node:node public ./public
+
+# Probe reports are written here at runtime
+RUN mkdir -p /app/probe-reports && chown node:node /app/probe-reports
+
+# Pre-seed yt-dlp's YouTube challenge-solver cache (normally downloaded from
+# GitHub on first use) so the container works at runtime without that fetch.
+USER node
+RUN yt-dlp --js-runtimes node --remote-components ejs:github --skip-download --no-warnings \
+      --print "%(id)s" "https://www.youtube.com/watch?v=jNQXAC9IVRw" >/dev/null 2>&1 || true
+
+ENV NODE_ENV=production \
+    PORT=8742 \
+    HOST=0.0.0.0
+
+EXPOSE 8742
+
+USER node
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 8742) + '/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["node", "server/server.js"]
