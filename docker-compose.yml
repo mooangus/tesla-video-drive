@@ -1,0 +1,20 @@
+services:
+  tesla-video-drive:
+    image: ${TVD_IMAGE:-ghcr.io/mooangus/tesla-video-drive:latest}
+    container_name: tesla-video-drive
+    restart: unless-stopped
+    ports:
+      # Host port (default 8742) -> container port 8742
+      - "${TVD_PORT:-8742}:8742"
+    env_file:
+      # Optional: copy .env.example to .env to add Twitch / YouTube API credentials
+      - path: .env
+        required: false
+    environment:
+      PORT: "8742"
+      HOST: 0.0.0.0
+    volumes:
+      - tesla-reports:/app/probe-reports
+
+volumes:
+  tesla-reports:

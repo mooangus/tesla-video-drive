@@ -107,10 +107,27 @@ The server starts on `http://localhost:8742`.
 
 ### Docker
 
-Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry by the [`Publish Docker image`](.github/workflows/docker-publish.yml) workflow on every push to `main` (and on `v*` tags):
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub Container Registry by the [`Publish Docker image`](.github/workflows/docker-publish.yml) workflow on every push to `main` (and on `v*` tags).
+
+#### Docker Compose (recommended)
+
+Copy `.env.example` to `.env` if you want Twitch or YouTube Data API credentials (it is optional — the file is ignored if absent), then:
 
 ```bash
-docker pull ghcr.io/mooangus/tesla-video-drive:latest
+docker compose up -d
+```
+
+The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest`, maps host port `8742` (override with `TVD_PORT=8080`), stores probe reports in the `tesla-reports` named volume, and restarts unless stopped. The image can be overridden with `TVD_IMAGE` (e.g. `TVD_IMAGE=tesla-video-drive:latest` to run a local build).
+
+```bash
+docker compose pull && docker compose up -d   # update to the latest image
+docker compose logs -f                        # follow logs
+docker compose down                           # stop and remove the container (volume is kept)
+```
+
+#### Docker run
+
+```bash
 docker run -d --name tesla-video-drive -p 8742:8742 \
   --env-file .env \
   -v tesla-reports:/app/probe-reports \
