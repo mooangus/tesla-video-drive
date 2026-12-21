@@ -351,6 +351,7 @@ app.get('/api/live-audio', (req, res) => {
         '-fflags', 'nobuffer', '-flags', 'low_delay',
         '-analyzeduration', '0', '-probesize', '32',
         '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
+        '-af', 'alimiter=limit=0.65:level=false:latency=true',
         '-f', 'mp3', '-',
       ], { stdio: ['ignore', 'pipe', 'pipe'] });
       ffmpeg.stdout.pipe(res);
@@ -400,6 +401,7 @@ function streamYouTubeAudio(req, res) {
       '-hide_banner', '-loglevel', 'error',
       '-i', 'pipe:0', '-vn',
       '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
+      '-af', 'alimiter=limit=0.65:level=false:latency=true',
       '-f', 'mp3', '-',
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
     attempt = { ytdlp: ytdlp, ffmpeg: ffmpeg };
