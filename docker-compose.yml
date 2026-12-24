@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ${TVD_IMAGE:-tesla-video-drive:latest}
+    image: ${TVD_IMAGE:-ghcr.io/mooangus/tesla-video-drive:latest}
     container_name: tesla-video-drive
     restart: unless-stopped
     ports:

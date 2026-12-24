@@ -117,12 +117,13 @@ Copy `.env.example` to `.env` if you want Twitch or YouTube Data API credentials
 docker compose up -d
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) builds the image from the local `Dockerfile`, maps host port `8742` (override with `TVD_PORT=8080`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
+The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest` and also has a `build:` section for building the local `Dockerfile` on demand. It maps host port `8742` (override with `TVD_PORT=8080`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
 
 ```bash
-docker compose up -d --build              # build the local image and start/update
-docker compose logs -f                    # follow logs
-docker compose down                       # stop and remove the container (volumes are kept)
+docker compose pull && docker compose up -d   # use the latest published image
+docker compose up -d --build                  # or build the local Dockerfile and start
+docker compose logs -f                        # follow logs
+docker compose down                           # stop and remove the container (volumes are kept)
 ```
 
 #### Docker run
