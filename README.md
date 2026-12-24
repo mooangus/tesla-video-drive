@@ -384,9 +384,9 @@ Uses a two-pipe architecture to bypass the `<video>` restriction:
 
 **Video**: `yt-dlp` resolves the Twitch stream URL → `ffmpeg` encodes to MPEG1-TS → WebSocket binary → **JSMpeg** (pure JS + WebGL decoder) → canvas at 30fps. The transcode is shared per channel+quality, so additional viewers join the existing pipeline instead of spawning another ffmpeg.
 
-**Audio**: Separate HTTP stream → `ffmpeg` encodes to low-bitrate MP3 → native `<audio>` element (Tesla doesn't block audio). A fast peak limiter keeps hot source audio below full scale to reduce crackle/clipping during MP3 encoding/playback.
+**Audio**: Separate HTTP stream → `ffmpeg` encodes to MP3 → native `<audio>` element (Tesla doesn't block audio). Twitch uses the same 48 kbps mono / 22.05 kHz encoding and peak limiter as YouTube, with normal input probing/buffering rather than ultra-low-latency probe settings that can cause uneven audio.
 
-The video waits for audio to start playing before launching, then compensates for the audio endpoint's ~5s buffer delay by seeking forward.
+Audio and video pipes start together, then the player aligns audio to JSMpeg's decoded video clock as soon as both are playing and corrects drift when the target is buffered. Twitch's live input is consumed at its natural network pace; it is not additionally throttled with ffmpeg `-re`.
 
 - **Layout**: Twitch-style dark UI with masthead, search box (recent searches in `tc_searches`), sidebar/guide with Live now, Saved channels, account, Browse games, and an off-canvas drawer on narrow screens; loading skeletons, channel avatar/thumbnail cards, and a **Recently watched** row (`tc_recent`).
 - **Browse**: **Live now** loads top streams from Twitch Helix with pagination ("Show more"), **Browse games** chips and sidebar entries load the top live channels for a game, and **Search** queries Twitch channels with horizontal result rows. Without Twitch API credentials, the app explains what to configure and falls back to saved channels (legacy yt-dlp `/api/twitch/live` and `/api/twitch/status` still work).
@@ -394,7 +394,7 @@ The video waits for audio to start playing before launching, then compensates fo
 - **Following / account**: the sidebar **You** section shows Twitch sign-in status. **Sign in with Twitch** displays a QR code for phone approval (with a continue-on-this-device option); the original screen signs in and imports your follows into saved channels on first login (deduplicated), then opens a **Following** view with live channels first, offline channels in a second section, and refresh. The account row shows your avatar/name and a **Sign out** action; login uses an HttpOnly cookie so the page never sees the access token.
 - **Watch page**: `#c=<login>` deep-linkable. The player has back, restart, LIVE indicator, audio −0.5s/+0.5s fine-tuning, mute + volume, quality selector (360p/480p/720p/1080p, persisted as `tc_quality`), and fullscreen. Below it: stream title, channel avatar/name, game/viewers metadata, action pills (**Save channel**, **Queue**, **Share** copies the deep link, **Twitch** opens the channel on twitch.tv), an audio sync note/status and a **Tap to enable sound** button when autoplay is blocked. Errors/offline channels show a message with **Retry** and **Browse** buttons.
 - **Queue & Up next**: queue channels from any card or from the watch page (persisted as `tc_queue`, reorder ↑↓, remove ✕, tap to play), and see queue items followed by other channels from the current list/recent history under **Up next**, each with a + queue button. Live streams do not auto-advance.
-- **Audio sync**: audio and JSMpeg video use the same two-pipe approach as the legacy client. Playback waits for audio (or forces video after 10s), skips audio forward to compensate for the stream buffer delay, and auto-skips near the start of the audio timeline until **−0.5s / +0.5s** is used; manual nudge pauses auto-sync until **Restart**. Quality changes restart both pipes at the selected resolution using the shared per-channel+quality transcode.
+- **Audio sync**: audio and JSMpeg video use separate pipes. Playback waits for audio (or forces video after 10s), aligns `audio.currentTime` to JSMpeg's decoded video clock, and gently corrects drift when the matching audio position is buffered. There are no periodic fixed-position audio seeks. **−0.5s / +0.5s** manually fine-tunes sync and pauses auto-sync until **Restart**. Quality changes restart both pipes at the selected resolution using the shared per-channel+quality transcode.
 
 ### YouTube Browser (`/youtube/`)
 
@@ -450,7 +450,7 @@ The `<video>` element is hooked by Tesla's system — they call `video.pause()` 
 ## Known limitations
 
 - **Microphone**: `getUserMedia` is blocked at the Chromium compilation level. Not bypassable from JavaScript.
-- **Audio latency**: ~5s delay between video and audio (separate HTTP endpoint buffering)
+- **Twitch audio/video startup**: audio and video use separate live connections and may start at different offsets. The player aligns audio to the decoded video clock when the corresponding audio is buffered; the ±0.5s controls remain available for fine tuning.
 - **No native controls**: Volume, playback, and sync must be controlled via the custom UI
 - **ffmpeg dependency**: The server requires ffmpeg on the path with mpeg1video and libmp3lame support
 - **YouTube**: scrubbing/seek and resume restart the pipes at the target offset (`ffmpeg -ss` HTTP range seek on cached direct URLs); expect roughly 1–4 s before playback resumes, and seeking lands on the nearest keyframe, so the actual restart point can be a few seconds off. Live streams are not supported, and the keyless catalog can only show popular *searches* (not the Trending feed). Some videos still need yt-dlp's JS challenge solver, adding a few seconds to the first play of that video. Audio fine-tuning is limited to the buffered range.

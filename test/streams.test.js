@@ -162,6 +162,29 @@ test('audio: caches resolved URL and seeks with -ss', async () => {
   assert.match(ff[ff.length - 1], /-ss 3 .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback/);
 });
 
+test('Twitch live audio/video avoid forced realtime and tiny-probe settings', async () => {
+  const audio = await fetch(base + '/api/live-audio?channel=cliptest');
+  assert.equal(audio.status, 200);
+  assert.equal(await audio.text(), 'FAKE-MEDIA');
+  let ff = logLines(ffLog);
+  let args = ff[ff.length - 1];
+  assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch audio must not be throttled with -re');
+  assert.ok(!args.includes('nobuffer') && !args.includes('low_delay') && !args.includes('-probesize'), 'use normal Twitch input probing/buffering');
+  assert.match(args, /-c:a libmp3lame -b:a 48k -ar 22050 -ac 1/);
+  assert.match(args, /alimiter=limit=0\.65:level=false:latency=true/);
+
+  const video = await runVideoWs(wsBase + '/ws/mpeg1?channel=cliptest&quality=480');
+  assert.equal(video.closed, true, JSON.stringify(video));
+  assert.equal(Buffer.concat(video.binaries).toString(), 'FAKE-MEDIA');
+  ff = logLines(ffLog);
+  args = ff[ff.length - 1];
+  assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch video must not be throttled with -re');
+  assert.match(args, /-b:v 1000k/);
+  assert.match(args, /fps=30,scale=854:480/);
+  const yt = logLines(ytLog);
+  assert.ok(yt.some((line) => line.includes('best[height<=480]') && line.includes('https://www.twitch.tv/cliptest')));
+});
+
 test('resolution failures and non-allowlisted URLs are rejected', async () => {
   const a = await fetch(base + '/api/live-audio?video=BADBADBADBA');
   assert.equal(a.status, 502);

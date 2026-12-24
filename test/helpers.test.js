@@ -67,7 +67,7 @@ test('sanitizeChannel strips unsafe characters', () => {
 
 test('scaleBitrate maps scales to bitrates', () => {
   assert.equal(srv.scaleBitrate('640:360'), '700k');
-  assert.equal(srv.scaleBitrate('854:480'), '800k');
+  assert.equal(srv.scaleBitrate('854:480'), '1000k');
   assert.equal(srv.scaleBitrate('1280:720'), '1500k');
-  assert.equal(srv.scaleBitrate('1920:1080'), '2500k');
+  assert.equal(srv.scaleBitrate('1920:1080'), '2800k');
 });

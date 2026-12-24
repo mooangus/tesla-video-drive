@@ -1998,9 +1998,9 @@ function parseStart(v) {
 
 function scaleBitrate(scale) {
   if (scale.endsWith('360')) return '700k';
-  if (scale.endsWith('480')) return '800k';
+  if (scale.endsWith('480')) return '1000k';
   if (scale.endsWith('720')) return '1500k';
-  return '2500k';
+  return '2800k';
 }
 
 // One ffmpeg transcode is shared by every WebSocket viewer of the same
@@ -2045,7 +2045,9 @@ function createMpeg1Job(key, source, scale) {
     if (stopped) return;
     setStatus('Starting MPEG1 stream...');
     const ffmpeg = spawn('ffmpeg', [
-      '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
+      // Twitch is already a live, network-paced input. Do not throttle it with
+      // -re; let ffmpeg consume packets as they arrive, as the YouTube path does.
+      '-reconnect', '1', '-reconnect_at_eof', '1',
       '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
       '-i', streamUrl, '-an',
       '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate,
@@ -2076,7 +2078,8 @@ function createMpeg1Job(key, source, scale) {
     startFfmpeg(source.url);
   } else {
     job.status = 'Resolving ' + source.channel + '...';
-    const ytdlp = spawn(YT_DLP, ['--format', 'best[height<=720]', '-g', 'https://www.twitch.tv/' + source.channel], {
+    const maxHeight = parseInt(String(scale).split(':')[1], 10) || 720;
+    const ytdlp = spawn(YT_DLP, ['--format', 'best[height<=' + maxHeight + ']', '-g', 'https://www.twitch.tv/' + source.channel], {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     procs.push(ytdlp);
@@ -2348,11 +2351,12 @@ app.get('/api/live-audio', async function (req, res) {
     'Access-Control-Allow-Origin': '*',
   });
   const ffmpeg = spawn('ffmpeg', [
-    '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
+    // A live Twitch input is already paced by the network. Keep normal input
+    // probing and buffering; tiny probe sizes / nobuffer caused truncated or
+    // uneven audio packets on some Twitch HLS variants.
+    '-reconnect', '1', '-reconnect_at_eof', '1',
     '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
     '-i', streamUrl, '-vn',
-    '-fflags', 'nobuffer', '-flags', 'low_delay',
-    '-analyzeduration', '0', '-probesize', '32',
     '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
     '-af', 'alimiter=limit=0.65:level=false:latency=true',
     '-f', 'mp3', '-',

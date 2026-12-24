@@ -218,6 +218,9 @@ test('twitch client page is served and references the expanded UI', async () => 
   assert.match(html, /Saved channels/);
   assert.match(html, /Following/);
   assert.match(html, /live-audio/);
+  assert.match(html, /function alignAudio\(s, mode\)/);
+  assert.match(html, /audio\.currentTime = vp/);
+  assert.doesNotMatch(html, /audio\.currentTime = Math\.min\(audio\.duration \|\| 999, 6\)/);
   assert.match(html, /jsmpeg/i);
   assert.match(html, /\/api\/twitch\/following/);
   assert.match(html, /\/mobile-auth\.js/);

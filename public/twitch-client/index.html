@@ -1614,13 +1614,69 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     s.hookedSock = sock;
   }
 
+  function audioIsBuffered(t) {
+    try {
+      var b = audio.buffered;
+      for (var i = 0; i < b.length; i++) {
+        if (t >= b.start(i) - 0.05 && t <= b.end(i) + 0.05) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function audioBufferedEnd() {
+    try {
+      var b = audio.buffered;
+      if (b.length) return b.end(b.length - 1);
+    } catch (e) {}
+    return 0;
+  }
+
+  function videoTime(s) {
+    if (!s || !s.videoStarted || !s.player) return null;
+    var t;
+    try { t = s.player.currentTime; } catch (e) { return null; }
+    return (typeof t === 'number' && isFinite(t) && t >= 0) ? t : null;
+  }
+
+  // Keep the separate native-audio stream locked to JSMpeg's decoded video
+  // clock. Unlike the old fixed 6s seek, this never periodically jumps audio.
+  function alignAudio(s, mode) {
+    if (!s || s.audioFailed || !s.audioPlaying || audio.paused || s.manualSync) return false;
+    var vp = videoTime(s);
+    if (vp == null) return false;
+    var diff = audio.currentTime - vp;
+    var limit = mode === 'drift' ? 0.3 : 0.12;
+    if (Math.abs(diff) <= limit) return false;
+    var now = Date.now();
+    if (mode === 'drift' && (!s.lastVideoAdvance || now - s.lastVideoAdvance > 1200)) return false;
+    if (audioIsBuffered(vp)) {
+      if (mode === 'drift' && now - s.lastSyncAt < 3000) return false;
+      try { audio.currentTime = vp; } catch (e) { return false; }
+      s.lastSyncAt = now;
+      setPStatus(diff > 0 ? 'Syncing audio back to video…' : 'Syncing audio forward to video…');
+      return true;
+    }
+    if (diff < 0 && mode !== 'start') {
+      var end = audioBufferedEnd();
+      if (end > audio.currentTime + 0.05 && now - s.lastChaseAt >= 200) {
+        s.lastChaseAt = now;
+        try { audio.currentTime = end - 0.05; } catch (e) { return false; }
+        setPStatus('Catching audio up to video…');
+        return true;
+      }
+    }
+    return false;
+  }
+
   function onVideoFrame(s) {
     if (session !== s) return;
     s.frames++;
     if (!s.videoStarted) {
       s.videoStarted = true;
+      s.lastVideoAdvance = Date.now();
       hideOverlay();
-      setPStatus('Live \u2014 use \u22120.5s / +0.5s to fine-tune audio sync');
+      if (!alignAudio(s, 'start')) setPStatus('Live \u2014 use \u22120.5s / +0.5s to fine-tune audio sync');
     }
     s.fpsCount++;
     var now = Date.now();
@@ -1634,6 +1690,13 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   function watchSession(s) {
     if (session !== s || s.ended) return;
     hookSocket(s);
+    var vp = videoTime(s);
+    if (vp != null) {
+      var now = Date.now();
+      if (vp > s.lastVideoPos + 0.02) s.lastVideoAdvance = now;
+      s.lastVideoPos = vp;
+      alignAudio(s, 'drift');
+    }
     if (!s.videoStarted && Date.now() - s.t0 > 45000 && !s.errorMessage) {
       failPlayback(s, 'Timed out waiting for video. The channel may be offline or unavailable.');
       return;
@@ -1701,6 +1764,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       audioPlaying: false, audioFailed: false, audioBlocked: false,
       manualSync: false, errorMessage: '', serverStatus: '', hookedSock: null,
       ended: false, closedHandled: false, t0: Date.now(),
+      lastVideoPos: 0, lastVideoAdvance: 0, lastSyncAt: 0, lastChaseAt: 0,
       watch: null, syncTimer: null, forceTimer: null,
     };
     session = s;
@@ -1715,7 +1779,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       if (session !== s) return;
       s.audioPlaying = true;
       if (s.audioBlocked) { s.audioBlocked = false; $('soundBtn').hidden = true; }
-      setPStatus('Audio connected \u2014 starting video\u2026');
+      if (s.videoStarted) alignAudio(s, 'audio-start');
+      else setPStatus('Audio connected \u2014 starting video\u2026');
       maybeStartVideo(s);
     };
     audio.onerror = function () {
@@ -1738,22 +1803,13 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       });
     }
 
-    // Legacy sync approach: wait until audio is actually playing before
-    // launching the shared MPEG1 transcode; periodically skip ahead (~6s) if
-    // audio is still near the start, and force-start after 10s without audio.
-    s.syncTimer = setInterval(function () {
-      if (session !== s || s.ended) return;
-      if (!s.audioFailed && audio.readyState >= 2 && !audio.paused && audio.currentTime > 0) {
-        if (!s.audioPlaying) s.audioPlaying = true;
-        if (!s.launched) maybeStartVideo(s);
-      }
-      if (s.launched && !s.manualSync && !audio.paused && audio.readyState >= 2 && audio.currentTime < 3) {
-        try { audio.currentTime = Math.min(audio.duration || 999, 6); } catch (e) {}
-      }
-    }, 2000);
+    // Start audio and video together, like the YouTube player. Waiting for the
+    // audio event made the two live connections start several seconds apart.
+    // The video clock then aligns audio and corrects drift in watchSession().
     s.forceTimer = setTimeout(function () {
       if (session === s && !s.launched) maybeStartVideo(s);
     }, 10000);
+    maybeStartVideo(s);
 
     // Refresh metadata for deep-linked / stale channel records.
     if (!c.title || !c.live) {
