@@ -455,7 +455,14 @@
 
     audio.volume = (parseInt(volume.value, 10) || 0) / 100;
     audio.onplaying = function () { $('soundBtn').hidden = true; };
-    audio.onended = function () { if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) $('playerStatus').textContent = 'Audio ended; waiting for stream sync…'; };
+    audio.onended = function () {
+      if (item.type !== 'live' || current !== item || seq !== playSeq || mediaToken !== id) return;
+      $('playerStatus').textContent = 'Audio interrupted; resuming…';
+      setTimeout(function () {
+        if (current !== item || seq !== playSeq || mediaToken !== id || !audio.paused) return;
+        try { audio.src = '/api/live-audio?iptv=' + encodeURIComponent(token) + '&_=' + Date.now(); audio.load(); audio.play().catch(function () {}); } catch (e) {}
+      }, 1500);
+    };
     audio.onerror = function () {
       if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) { $('playerStatus').textContent = 'Audio interrupted; reconnecting…'; return; }
       $('playerStatus').textContent = 'Audio stream unavailable; video may continue.';
@@ -464,9 +471,11 @@
     audio.load(); audio.play().catch(function () { $('soundBtn').hidden = false; $('playerStatus').textContent = 'Audio autoplay was blocked.'; });
     var useWebCodecs = !!(window.TVDWebCodecsPlayer && window.TVDWebCodecsPlayer.canUse());
     var codec = useWebCodecs ? 'h264' : 'mpeg1';
+    $('playerStatus').textContent = useWebCodecs ? 'Video: WebCodecs H.264' : 'Video: JSMpeg MPEG-1';
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + codec;
     function onVideoFrame() { if (mediaToken === id) { if (Date.now() - openedAt > 5000) reconnectAttempt = 0; $('overlay').hidden = true; fpsCount++; var now = Date.now(); if (now - lastFps >= 1000) { $('hud').textContent = (item.type === 'live' ? 'LIVE · ' : '') + fpsCount + ' FPS'; fpsCount = 0; lastFps = now; } } }
     function startMpeg1Fallback() {
+      $('playerStatus').textContent = 'Video: JSMpeg MPEG-1 (fallback)';
       try { if (player && player.destroy) player.destroy(); } catch (e) {}
       player = new JSMpeg.Player((location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=mpeg1', {
         canvas: $('canvas'), audio: false, streaming: true, autoplay: true, reconnectInterval: 0,

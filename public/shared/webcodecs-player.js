@@ -1,15 +1,25 @@
-/* Minimal WebCodecs H.264 Annex-B canvas player for Tesla Video Drive.
- * Expects raw H.264 Annex B bytes over WebSocket (ffmpeg -f h264).
- * Falls back by calling options.onFallback(error). */
+/* WebCodecs H.264 Annex-B canvas player for Tesla Video Drive.
+ * Receives raw H.264 Annex B over WebSocket (ffmpeg -f h264) and renders
+ * decoded frames to a canvas with a paced render queue (no fast-forward
+ * bursts). Falls back via options.onFallback when WebCodecs is unusable. */
 (function (root) {
   'use strict';
+
+  var FRAME_US = 43478; // ~23 fps
 
   function canUse() {
     return typeof root.VideoDecoder === 'function' && typeof root.EncodedVideoChunk === 'function';
   }
 
+  function concat(chunks) {
+    var total = 0, i;
+    for (i = 0; i < chunks.length; i++) total += chunks[i].length;
+    var out = new Uint8Array(total), off = 0;
+    for (i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
+    return out;
+  }
+
   function splitNalUnits(buffer) {
-    // buffer is Uint8Array containing Annex B start codes.
     var units = [];
     var i = 0, n = buffer.length, start = -1;
     function startCodeLen(pos) {
@@ -32,7 +42,6 @@
   }
 
   function nalType(nal) {
-    // nal includes start code
     var i = 0;
     if (nal.length > 4 && nal[0] === 0 && nal[1] === 0 && nal[2] === 0 && nal[3] === 1) i = 4;
     else if (nal.length > 3 && nal[0] === 0 && nal[1] === 0 && nal[2] === 1) i = 3;
@@ -45,12 +54,12 @@
     return nal;
   }
 
-  function concat(chunks) {
-    var total = 0, i;
-    for (i = 0; i < chunks.length; i++) total += chunks[i].length;
-    var out = new Uint8Array(total), off = 0;
-    for (i = 0; i < chunks.length; i++) { out.set(chunks[i], off); off += chunks[i].length; }
-    return out;
+  // avc1.PPCCLL from the SPS: profile_idc, constraint flags, level_idc.
+  function spsCodecString(sps) {
+    var b = nalBody(sps);
+    if (b.length < 4) return 'avc1.42E01F';
+    function h(n) { var s = (n & 0xff).toString(16).toUpperCase(); return s.length < 2 ? '0' + s : s; }
+    return 'avc1.' + h(b[1]) + h(b[2]) + h(b[3]);
   }
 
   function Player(opts) {
@@ -65,160 +74,183 @@
     this.decoder = null;
     this.configured = false;
     this.closed = false;
-    this.pending = [];
+    this.failed = false;
     this.sps = null;
     this.pps = null;
-    this.frameCount = 0;
+    this.gotKey = false;
     this.ts = 0;
-    this.currentTime = null;
-    this._startWall = 0;
+    this.frameCount = 0;
+    this.currentTime = null; // wall-clock since first rendered frame (set on first draw)
     this._buf = [];
     this._bufLen = 0;
+    this._queue = [];
+    this._raf = false;
+    this._firstFrameAt = 0;
     this.source = { socket: null };
   }
 
   Player.prototype.destroy = function () {
     this.closed = true;
-    if (this.ws) { try { this.ws.onclose = null; this.ws.onmessage = null; this.ws.onerror = null; this.ws.close(); } catch (e) {} this.ws = null; }
+    var q = this._queue;
+    this._queue = [];
+    for (var i = 0; i < q.length; i++) { try { q[i].close(); } catch (e) {} }
+    if (this.ws) {
+      try { this.ws.onclose = null; this.ws.onmessage = null; this.ws.onerror = null; this.ws.close(); } catch (e) {}
+      this.ws = null;
+    }
+    this.source.socket = null;
     if (this.decoder) { try { this.decoder.close(); } catch (e) {} this.decoder = null; }
-    this.pending = [];
     this._buf = [];
     this._bufLen = 0;
   };
 
   Player.prototype._fail = function (msg) {
-    if (this.closed) return;
-    var err = new Error(msg || 'WebCodecs playback failed');
+    if (this.closed || this.failed) return;
+    this.failed = true;
     this.destroy();
-    this.onFallback(err);
+    this.onFallback(new Error(msg || 'WebCodecs playback failed'));
   };
 
   Player.prototype._configure = function () {
-    if (this.configured || !this.sps || !this.pps) return false;
+    if (this.configured) return true;
+    if (!this.sps) return false;
     var self = this;
-    var desc = concat([this.sps, this.pps]); // annexb description
+    var codec = spsCodecString(this.sps);
+    var dec;
     try {
-      this.decoder = new root.VideoDecoder({
-        output: function (frame) {
-          if (self.closed) { try { frame.close(); } catch (e) {} return; }
-          try {
-            if (self.canvas.width !== frame.displayWidth || self.canvas.height !== frame.displayHeight) {
-              self.canvas.width = frame.displayWidth;
-              self.canvas.height = frame.displayHeight;
-            }
-            self.ctx.drawImage(frame, 0, 0, self.canvas.width, self.canvas.height);
-        self.frameCount++;
-        // Leave currentTime null so legacy aggressive A/V sync loops don't seek audio into loops.
-        // WebCodecs output is rendered in realtime; audio is a separate live MP3 stream.
-        self.onFrame(frame);
-          } catch (e) {}
-          try { frame.close(); } catch (e) {}
-        },
-        error: function (e) { self._fail(e && e.message ? e.message : 'Video decode error'); }
+      dec = new root.VideoDecoder({
+        output: function (frame) { self._enqueue(frame); },
+        error: function (e) { self._fail(e && e.message ? e.message : 'Video decode error'); },
       });
-      var config = {
-        codec: 'avc1.42E01F',
-        optimizeForLatency: true,
-      };
-      // Try annexb first (Chrome 106+ / some WebKit builds), then avc.
-      var tryConfigs = [
-        { codec: 'avc1.42E01F', optimizeForLatency: true, avc: { format: 'annexb' } },
-        { codec: 'avc1.42001f', optimizeForLatency: true, avc: { format: 'annexb' } },
-        { codec: 'avc1.42E01F', optimizeForLatency: true },
-      ];
-      var configured = false;
-      for (var i = 0; i < tryConfigs.length && !configured; i++) {
-        try {
-          this.decoder.configure(tryConfigs[i]);
-          configured = true;
-          this._config = tryConfigs[i];
-        } catch (e) {}
-      }
-      if (!configured) { this._fail('H.264 decoder configuration not supported'); return false; }
-      this.configured = true;
-      return true;
     } catch (e) {
       this._fail(e.message || 'VideoDecoder unavailable');
       return false;
     }
-  };
-
-  Player.prototype._decodeNal = function (nal) {
-    if (this.closed || !this.decoder || this.decoder.state !== 'configured') return;
-    var type = nalType(nal);
-    if (type === 9) return; // access unit delimiter
-    var isKey = type === 5;
-    try {
-      var chunk = new root.EncodedVideoChunk({
-        type: isKey ? 'key' : 'delta',
-        timestamp: this.ts,
-        data: nal,
-      });
-      this.ts += 43478; // ~23fps
-      this.decoder.decode(chunk);
-    } catch (e) {
-      // If annexb format is not accepted, fall back.
-      this._fail('WebCodecs could not decode H.264 stream');
+    var ok = false;
+    var configs = [
+      { codec: codec, optimizeForLatency: true, avc: { format: 'annexb' } },
+      { codec: codec, optimizeForLatency: true },
+      { codec: 'avc1.42E01F', optimizeForLatency: true, avc: { format: 'annexb' } },
+    ];
+    for (var i = 0; i < configs.length && !ok; i++) {
+      try { dec.configure(configs[i]); ok = true; } catch (e) {}
     }
+    if (!ok) {
+      try { dec.close(); } catch (e) {}
+      this._fail('H.264 decoder configuration not supported');
+      return false;
+    }
+    this.decoder = dec;
+    this.configured = true;
+    return true;
   };
 
-  Player.prototype._flushAccessUnit = function (units) {
-    if (this.closed || !units.length) return;
-    var i, nal, type;
-    var hasVcl = false;
+  // Paced rendering: frames are drawn on rAF from a short queue so bursty
+  // network delivery cannot fast-forward playback; decoding that runs ahead
+  // of the render clock drops to the live edge instead of building latency.
+  Player.prototype._enqueue = function (frame) {
+    if (this.closed) { try { frame.close(); } catch (e) {} return; }
+    this._queue.push(frame);
+    while (this._queue.length > 3) { try { this._queue.shift().close(); } catch (e) {} }
+    this._scheduleRender();
+  };
+
+  Player.prototype._scheduleRender = function () {
+    if (this._raf || this.closed) return;
+    this._raf = true;
+    var self = this;
+    root.requestAnimationFrame(function () { self._renderTick(); });
+  };
+
+  Player.prototype._renderTick = function () {
+    this._raf = false;
+    if (this.closed) return;
+    var q = this._queue;
+    if (q.length) {
+      var frame = q.shift();
+      try {
+        if (this.canvas.width !== frame.displayWidth || this.canvas.height !== frame.displayHeight) {
+          this.canvas.width = frame.displayWidth;
+          this.canvas.height = frame.displayHeight;
+        }
+        this.ctx.drawImage(frame, 0, 0, this.canvas.width, this.canvas.height);
+        this.frameCount++;
+        if (!this._firstFrameAt) this._firstFrameAt = Date.now();
+        // JSMpeg-compatible position: 0 at the first decoded frame, advancing
+        // with the wall clock. The paced render queue keeps this smooth, which
+        // is what prevents the old repeated-seek echo.
+        this.currentTime = (Date.now() - this._firstFrameAt) / 1000;
+        this.onFrame(frame);
+      } catch (e) {}
+      try { frame.close(); } catch (e) {}
+    }
+    if (q.length) this._scheduleRender();
+  };
+
+  Player.prototype._decodeAu = function (units) {
+    if (this.closed) return;
+    var i, type, hasKey = false, hasVcl = false;
     for (i = 0; i < units.length; i++) {
-      nal = units[i];
-      type = nalType(nal);
-      if (type === 7) this.sps = nal;
-      else if (type === 8) this.pps = nal;
-      else if (type === 5 || type === 1) hasVcl = true;
-    }
-    if (!this.configured) {
-      if (!this.sps || !this.pps) { this.pending = this.pending.concat(units); return; }
-      if (!this._configure()) return;
-      var pending = this.pending.concat(units);
-      this.pending = [];
-      units = pending;
+      type = nalType(units[i]);
+      if (type === 7) this.sps = units[i];
+      else if (type === 8) this.pps = units[i];
+      else if (type === 5) { hasKey = true; hasVcl = true; }
+      else if (type === 1) hasVcl = true;
     }
     if (!hasVcl) return;
-    for (i = 0; i < units.length; i++) this._decodeNal(units[i]);
+    if (!this.gotKey) {
+      if (!hasKey) return; // drop the partial GOP before the first keyframe
+      if (!this._configure()) return;
+      this.gotKey = true;
+    }
+    if (!this.decoder || this.decoder.state !== 'configured') return;
+    for (i = 0; i < units.length; i++) {
+      type = nalType(units[i]);
+      if (type !== 1 && type !== 5 && type !== 7 && type !== 8) continue;
+      try {
+        var chunk = new root.EncodedVideoChunk({
+          type: type === 5 ? 'key' : 'delta',
+          timestamp: this.ts,
+          data: units[i],
+        });
+        this.ts += FRAME_US;
+        this.decoder.decode(chunk);
+      } catch (e) {
+        this._fail('WebCodecs could not decode the H.264 stream');
+        return;
+      }
+    }
   };
 
   Player.prototype._handleData = function (data) {
     if (this.closed) return;
     var chunk = new Uint8Array(data);
     if (!chunk.length) return;
-    // Append to buffer and split into NAL units. Keep last partial NAL buffered.
     this._buf.push(chunk);
     this._bufLen += chunk.length;
     if (this._bufLen > 2 * 1024 * 1024) {
-      // safety cap
       this._buf = [concat(this._buf)];
       this._bufLen = this._buf[0].length;
     }
     var buf = this._buf.length === 1 ? this._buf[0] : concat(this._buf);
     var nals = splitNalUnits(buf);
     if (nals.length < 2) { this._buf = [buf]; this._bufLen = buf.length; return; }
-    // Keep last NAL as it may be incomplete.
     var complete = nals.slice(0, nals.length - 1);
     var tail = nals[nals.length - 1];
     this._buf = [tail];
     this._bufLen = tail.length;
 
-    // Group into access units by VCL NAL boundaries (simple: flush on IDR/non-IDR).
     var au = [];
     for (var i = 0; i < complete.length; i++) {
-      var nal = complete[i];
-      var type = nalType(nal);
+      var type = nalType(complete[i]);
       if ((type === 1 || type === 5) && au.length) {
-        // If previous AU already has VCL, flush it.
         var hasVcl = false;
         for (var j = 0; j < au.length; j++) { var t = nalType(au[j]); if (t === 1 || t === 5) { hasVcl = true; break; } }
-        if (hasVcl) { this._flushAccessUnit(au); au = []; }
+        if (hasVcl) { this._decodeAu(au); au = []; }
       }
-      au.push(nal);
+      au.push(complete[i]);
     }
-    if (au.length) this._flushAccessUnit(au);
+    if (au.length) this._decodeAu(au);
   };
 
   Player.prototype.start = function () {
@@ -229,7 +261,6 @@
     try { ws = new root.WebSocket(this.url); } catch (e) { this._fail('WebSocket unavailable'); return; }
     this.ws = ws;
     this.source.socket = ws;
-    this._startWall = Date.now();
     ws.binaryType = 'arraybuffer';
     ws.onmessage = function (ev) {
       if (self.closed) return;
@@ -245,7 +276,9 @@
       self._handleData(ev.data);
     };
     ws.onerror = function () { /* close will follow */ };
-    ws.onclose = function () { if (!self.closed) { self.closed = true; self.onError('__closed__'); } };
+    ws.onclose = function () {
+      if (!self.closed) { self.closed = true; self.onError('__closed__'); }
+    };
   };
 
   root.TVDWebCodecsPlayer = { canUse: canUse, Player: Player };

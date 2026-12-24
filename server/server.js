@@ -2462,6 +2462,13 @@ function liveInputArgs(maxDelay) {
   return ['-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', String(maxDelay || 5), '-rw_timeout', '15000000'];
 }
 
+// Xtream live endpoints restart the stream from the beginning on HTTP
+// reconnects, which loops content (echo/repeat). Let ffmpeg exit on
+// disconnection instead; the client-side reconnect opens a fresh live edge.
+function iptvLiveInputArgs() {
+  return ['-rw_timeout', '15000000'];
+}
+
 function mp3EncodeArgs() {
   return ['-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', AUDIO_FILTER, '-f', 'mp3', '-'];
 }
@@ -2542,7 +2549,7 @@ function createMpeg1Job(key, source, scale) {
     // VOD files must be paced for the browser clock; live inputs are already
     // network-paced and should not receive -re.
     if (source.realtime) args.push('-re');
-    if (source.live) args.push.apply(args, liveInputArgs(5));
+    if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs(5));
     else if (source.type === 'twitch') args.push.apply(args, liveInputArgs(30));
     args.push('-i', streamUrl);
     args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
@@ -2870,7 +2877,7 @@ function streamIptvAudio(req, res, token) {
   function spawnAudio() {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (session.type === 'live') args.push.apply(args, liveInputArgs(5));
+    if (session.type === 'live') args.push.apply(args, iptvLiveInputArgs());
     else args.push('-re');
     args.push('-i', session.url);
     args.push.apply(args, mp3EncodeArgs());

@@ -1602,6 +1602,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     try {
       audio.onplaying = null;
       audio.onerror = null;
+      audio.onended = null;
       audio.pause();
       audio.removeAttribute('src');
       audio.load();
@@ -1919,6 +1920,20 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       s.audioFailed = true;
       setPStatus('Audio stream unavailable \u2014 playing video only');
     };
+    audio.onended = function () {
+      // Live audio pipe ended (provider hiccup): resume audio only, debounced.
+      if (session !== s || !video.live) return;
+      setPStatus('Audio interrupted \u2014 resuming\u2026');
+      setTimeout(function () {
+        if (session !== s || !video.live || !audio.paused) return;
+        try {
+          audio.src = '/api/live-audio?video=' + encodeURIComponent(video.id) + '&live=1&_=' + Date.now();
+          audio.load();
+          var p = audio.play();
+          if (p && p.catch) p.catch(function () {});
+        } catch (e) {}
+      }, 1500);
+    };
     audio.src = '/api/live-audio?video=' + encodeURIComponent(video.id) + (video.live ? '&live=1' : (start > 0 ? '&start=' + start : '')) + '&_=' + Date.now();
     audio.load();
     var pr = audio.play();
@@ -1935,6 +1950,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
     // --- Video pipe (WebCodecs H.264 preferred, JSMpeg MPEG1 fallback) ---
     var useWebCodecs = !!(window.TVDWebCodecsPlayer && window.TVDWebCodecsPlayer.canUse());
+    setPStatus(useWebCodecs ? 'Video: WebCodecs H.264' : 'Video: JSMpeg MPEG-1');
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
       '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality
       + (video.live ? '&live=1' : (start > 0 ? '&start=' + start : ''))
@@ -1948,6 +1964,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
           onError: function (m) { if (m === '__closed__') { /* watchSession handles closed sockets */ } else { s.errorMessage = s.errorMessage || String(m); } },
           onFrame: function () { onVideoFrame(s); },
           onFallback: function () {
+            setPStatus('Video: JSMpeg MPEG-1 (fallback)');
             try { if (s.player && s.player.destroy) s.player.destroy(); } catch (e) {}
             s.player = new JSMpeg.Player(wsUrl.replace('&codec=h264', '&codec=mpeg1'), {
               canvas: canvas, audio: false, streaming: true, autoplay: true, reconnectInterval: 0,

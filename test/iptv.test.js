@@ -180,7 +180,8 @@ test('IPTV playback uses opaque client tokens and the existing MPEG-TS/WebSocket
   assert.equal(await r.text(), 'FAKE-IPTV-MEDIA');
   let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
-  assert.match(ff[ff.length - 1], /-reconnect 1/);
+  assert.match(ff[ff.length - 1], /-rw_timeout 15000000/);
+  assert.ok(!/(^| )-reconnect( |$)/.test(ff[ff.length - 1]), 'live IPTV audio must not auto-reconnect (it loops provider content)');
   assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live audio must not be rate-throttled');
 
   const ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720');
@@ -188,7 +189,8 @@ test('IPTV playback uses opaque client tokens and the existing MPEG-TS/WebSocket
   assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
   ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
-  assert.match(ff[ff.length - 1], /-reconnect 1/);
+  assert.match(ff[ff.length - 1], /-rw_timeout 15000000/);
+  assert.ok(!/(^| )-reconnect( |$)/.test(ff[ff.length - 1]), 'live IPTV video must not auto-reconnect (it loops provider content)');
   assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live video must not be rate-throttled');
 
   r = await fetch(base + '/api/iptv/play?type=vod&id=456&extension=m3u8', { method: 'POST' });
