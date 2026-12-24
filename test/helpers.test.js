@@ -66,8 +66,8 @@ test('sanitizeChannel strips unsafe characters', () => {
 });
 
 test('scaleBitrate maps scales to bitrates', () => {
-  assert.equal(srv.scaleBitrate('640:360'), '700k');
-  assert.equal(srv.scaleBitrate('854:480'), '1000k');
-  assert.equal(srv.scaleBitrate('1280:720'), '1500k');
-  assert.equal(srv.scaleBitrate('1920:1080'), '2800k');
+  assert.deepEqual(srv.scaleBitrate('640:360'), { bitrate: '700k', maxrate: '900k', bufsize: '1400k' });
+  assert.deepEqual(srv.scaleBitrate('854:480'), { bitrate: '1000k', maxrate: '1300k', bufsize: '2000k' });
+  assert.deepEqual(srv.scaleBitrate('1280:720'), { bitrate: '1500k', maxrate: '2000k', bufsize: '3000k' });
+  assert.deepEqual(srv.scaleBitrate('1920:1080'), { bitrate: '2800k', maxrate: '3500k', bufsize: '5600k' });
 });

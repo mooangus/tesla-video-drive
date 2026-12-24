@@ -171,7 +171,7 @@ test('Twitch live audio/video avoid forced realtime and tiny-probe settings', as
   let args = ff[ff.length - 1];
   assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch audio must not be throttled with -re');
   assert.ok(!args.includes('nobuffer') && !args.includes('low_delay') && !args.includes('-probesize'), 'use normal Twitch input probing/buffering');
-  assert.match(args, /-c:a libmp3lame -b:a 48k -ar 22050 -ac 1/);
+  assert.match(args, /-c:a libmp3lame -b:a 96k -ar 44100 -ac 2/);
   assert.match(args, /alimiter=limit=0\.65:level=false:latency=true/);
 
   const video = await runVideoWs(wsBase + '/ws/mpeg1?channel=cliptest&quality=480');

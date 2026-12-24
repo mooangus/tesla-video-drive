@@ -2449,11 +2449,52 @@ function parseStart(v) {
   return Math.min(n, 6 * 60 * 60); // cap at 6 hours
 }
 
+const AUDIO_FILTER = 'alimiter=limit=0.65:level=false:latency=true';
+
 function scaleBitrate(scale) {
-  if (scale.endsWith('360')) return '700k';
-  if (scale.endsWith('480')) return '1000k';
-  if (scale.endsWith('720')) return '1500k';
-  return '2800k';
+  if (scale.endsWith('360')) return { bitrate: '700k', maxrate: '900k', bufsize: '1400k' };
+  if (scale.endsWith('480')) return { bitrate: '1000k', maxrate: '1300k', bufsize: '2000k' };
+  if (scale.endsWith('720')) return { bitrate: '1500k', maxrate: '2000k', bufsize: '3000k' };
+  return { bitrate: '2800k', maxrate: '3500k', bufsize: '5600k' };
+}
+
+function liveInputArgs(maxDelay) {
+  return ['-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', String(maxDelay || 5), '-rw_timeout', '15000000'];
+}
+
+function mp3EncodeArgs() {
+  return ['-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', AUDIO_FILTER, '-f', 'mp3', '-'];
+}
+
+function mpeg1VideoArgs(rate, scale) {
+  return [
+    '-an',
+    '-c:v', 'mpeg1video',
+    '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
+    '-q:v', '5', '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
+    '-vf', 'fps=30,scale=' + scale + ':flags=fast_bilinear',
+    '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-',
+  ];
+}
+
+function h264VideoArgs(rate, scale) {
+  const height = parseInt(String(scale).split(':')[1], 10) || 720;
+  const level = height >= 1080 ? '4.1' : (height >= 720 ? '3.1' : '3.0');
+  return [
+    '-an',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast', '-tune', 'zerolatency',
+    '-profile:v', 'baseline', '-level:v', level,
+    '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
+    '-g', '60', '-keyint_min', '60', '-sc_threshold', '0',
+    '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
+    '-vf', 'fps=30,scale=' + scale + ':flags=fast_bilinear',
+    '-f', 'h264', '-',
+  ];
+}
+
+function videoEncodeArgs(rate, scale, codec) {
+  return codec === 'h264' ? h264VideoArgs(rate, scale) : mpeg1VideoArgs(rate, scale);
 }
 
 // One ffmpeg transcode is shared by every WebSocket viewer of the same
@@ -2462,7 +2503,7 @@ function scaleBitrate(scale) {
 const mpeg1Hub = new Map();
 
 function createMpeg1Job(key, source, scale) {
-  const bitrate = scaleBitrate(scale);
+  const rate = scaleBitrate(scale);
   const procs = [];
   const timers = [];
   let stopped = false;
@@ -2497,19 +2538,14 @@ function createMpeg1Job(key, source, scale) {
   function startFfmpeg(streamUrl) {
     if (stopped) return;
     setStatus('Starting MPEG1 stream...');
-    const args = ['-hide_banner', '-loglevel', 'error'];
+    const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     // VOD files must be paced for the browser clock; live inputs are already
     // network-paced and should not receive -re.
     if (source.realtime) args.push('-re');
-    if (source.live) args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
-    else if (source.type === 'twitch') args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '30');
-    args.push('-i', streamUrl, '-an',
-      '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate,
-      '-bf', '0',
-      '-vf', 'fps=30,scale=' + scale,
-      '-f', 'mpegts',
-      '-muxdelay', '0.1', '-muxpreload', '0',
-      '-');
+    if (source.live) args.push.apply(args, liveInputArgs(5));
+    else if (source.type === 'twitch') args.push.apply(args, liveInputArgs(30));
+    args.push('-i', streamUrl);
+    args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     ffmpeg.stdout.on('data', function (chunk) {
@@ -2558,8 +2594,6 @@ function createMpeg1Job(key, source, scale) {
       endAll('yt-dlp failed: ' + String(e.message || e).slice(0, 100));
     });
     let ffmpegStarted = false;
-    const origStartFfmpeg = startFfmpeg;
-    // wait: startFfmpeg defined above; mark flag via closure wrapper
     timers.push(setTimeout(function () {
       if (!stopped && !ffmpegStarted) {
         killProc(ytdlp);
@@ -2572,7 +2606,7 @@ function createMpeg1Job(key, source, scale) {
       if (code !== 0 || !first) return endAll('Channel offline or not found');
       if (!isAllowedStreamUrl(first)) return endAll('Stream URL not allowed');
       ffmpegStarted = true;
-      origStartFfmpeg(first);
+      startFfmpeg(first);
     });
   }
 
@@ -2580,9 +2614,11 @@ function createMpeg1Job(key, source, scale) {
 }
 
 function subscribeMpeg1(ws, source, scale) {
+  const codec = source.codec === 'h264' ? 'h264' : 'mpeg1';
+  source.codec = codec;
   const key = source.type === 'url' || source.type === 'iptv'
-    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale)
-    : ('twitch:' + source.channel + '|' + scale);
+    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec)
+    : ('twitch:' + source.channel + '|' + scale + '|' + codec);
   let job = mpeg1Hub.get(key);
   if (!job) {
     if (!capacityAvailable()) {
@@ -2608,7 +2644,7 @@ function subscribeMpeg1(ws, source, scale) {
   ws.on('error', detach);
 }
 
-function streamMpeg1(ws, channelOrUrl, scale) {
+function streamMpeg1(ws, channelOrUrl, scale, codec) {
   scale = scale || '1280:720';
   if (/^https?:\/\//i.test(channelOrUrl)) {
     if (!isAllowedStreamUrl(channelOrUrl)) {
@@ -2616,7 +2652,7 @@ function streamMpeg1(ws, channelOrUrl, scale) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl }, scale);
+    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl, codec: codec }, scale);
     return;
   }
   if (channelOrUrl.indexOf('://') >= 0) {
@@ -2630,10 +2666,10 @@ function streamMpeg1(ws, channelOrUrl, scale) {
     try { ws.close(); } catch (e) {}
     return;
   }
-  subscribeMpeg1(ws, { type: 'twitch', channel: channel }, scale);
+  subscribeMpeg1(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
 }
 
-function streamIptvMpeg1(ws, token, scale) {
+function streamIptvMpeg1(ws, token, scale, codec) {
   const session = iptvPlaybackSession(token);
   if (!session || !iptvStreamUrlIsValid(session.url)) {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
@@ -2644,6 +2680,7 @@ function streamIptvMpeg1(ws, token, scale) {
     type: 'iptv', url: session.url,
     live: session.type === 'live',
     realtime: session.type !== 'live',
+    codec: codec,
   }, scale || '1280:720');
 }
 
@@ -2768,13 +2805,11 @@ async function streamYouTubeAudio(req, res) {
   function spawnPipe(url, from, retried) {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (live) args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    if (live) args.push.apply(args, liveInputArgs(5));
     else if (from > 0) args.push('-ss', String(from));
     // Live inputs are network-paced; never apply -re to a live playlist.
-    args.push('-i', url, '-vn',
-      '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
-      '-af', 'alimiter=limit=0.65:level=false:latency=true',
-      '-f', 'mp3', '-');
+    args.push('-i', url);
+    args.push.apply(args, mp3EncodeArgs());
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     let produced = false, errText = '';
@@ -2835,9 +2870,10 @@ function streamIptvAudio(req, res, token) {
   function spawnAudio() {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (session.type === 'live') args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    if (session.type === 'live') args.push.apply(args, liveInputArgs(5));
     else args.push('-re');
-    args.push('-i', session.url, '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', 'alimiter=limit=0.65:level=false:latency=true', '-f', 'mp3', '-');
+    args.push('-i', session.url);
+    args.push.apply(args, mp3EncodeArgs());
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     ffmpeg.stdout.pipe(res, { end: false });
@@ -2882,16 +2918,11 @@ app.get('/api/live-audio', async function (req, res) {
     'Access-Control-Allow-Origin': '*',
   });
   const ffmpeg = spawn('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error',
     // A live Twitch input is already paced by the network. Keep normal input
     // probing and buffering; tiny probe sizes / nobuffer caused truncated or
     // uneven audio packets on some Twitch HLS variants.
-    '-reconnect', '1', '-reconnect_at_eof', '1',
-    '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
-    '-i', streamUrl, '-vn',
-    '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
-    '-af', 'alimiter=limit=0.65:level=false:latency=true',
-    '-f', 'mp3', '-',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+  ].concat(liveInputArgs(30), ['-i', streamUrl], mp3EncodeArgs()), { stdio: ['ignore', 'pipe', 'pipe'] });
 
   let closed = false;
   const job = {
@@ -2916,11 +2947,12 @@ app.get('/api/live-audio', async function (req, res) {
 // ffmpeg reads the cached direct video-only URL, seeks with `-ss N` and
 // encodes to MPEG1-TS. Only one yt-dlp resolution is needed per video+quality.
 // ============================================================
-async function streamYouTube(ws, videoId, quality, startAt, live) {
+async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
-  const bitrate = ({ 360: '700k', 480: '1000k', 720: '1500k', 1080: '2800k' })[q];
+  const rate = scaleBitrate(scale);
   live = !!live;
+  codec = codec === 'h264' ? 'h264' : 'mpeg1';
   const requestedStart = live ? 0 : parseStart(startAt);
 
   if (!capacityAvailable()) {
@@ -2952,14 +2984,12 @@ async function streamYouTube(ws, videoId, quality, startAt, live) {
 
   function spawnStream(info, from, retried) {
     if (closed) return;
-    const args = ['-hide_banner', '-loglevel', 'error'];
+    const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     if (!live && from > 0) args.push('-ss', String(from));
-    if (live) args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    if (live) args.push.apply(args, liveInputArgs(5));
     else args.push('-re');
-    args.push('-i', info.url, '-an',
-      '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate, '-bf', '0',
-      '-vf', 'fps=30,scale=' + scale,
-      '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-');
+    args.push('-i', info.url);
+    args.push.apply(args, videoEncodeArgs(rate, scale, codec));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     const a = { ffmpeg: ffmpeg, from: from, started: false };
@@ -3047,9 +3077,10 @@ wss.on('connection', function (ws, req) {
   const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
+  const codec = String(url.searchParams.get('codec') || '') === 'h264' ? 'h264' : 'mpeg1';
 
   if (iptvToken) {
-    streamIptvMpeg1(ws, iptvToken, scale);
+    streamIptvMpeg1(ws, iptvToken, scale, codec);
     return;
   }
 
@@ -3059,7 +3090,7 @@ wss.on('connection', function (ws, req) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1');
+    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1', codec);
     return;
   }
 
@@ -3069,7 +3100,7 @@ wss.on('connection', function (ws, req) {
     return;
   }
 
-  streamMpeg1(ws, channelOrUrl, scale);
+  streamMpeg1(ws, channelOrUrl, scale, codec);
 });
 
 // ============================================================

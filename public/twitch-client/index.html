@@ -424,6 +424,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 <div class="toast" id="toast" role="status" hidden></div>
 <audio id="audio" preload="none"></audio>
 <script src="/twitch-client/jsmpeg.min.js"></script>
+<script src="/shared/webcodecs-player.js"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -1730,22 +1731,45 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (session !== s || s.launched || s.ended) return;
     s.launched = true;
     if (s.forceTimer) { clearTimeout(s.forceTimer); s.forceTimer = null; }
+    var useWebCodecs = !!(window.TVDWebCodecsPlayer && window.TVDWebCodecsPlayer.canUse());
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?channel=' + encodeURIComponent(s.channel.login) + '&quality=' + quality;
+      '/ws/mpeg1?channel=' + encodeURIComponent(s.channel.login) + '&quality=' + quality + '&codec=' + (useWebCodecs ? 'h264' : 'mpeg1');
     setOverlay('Buffering ' + (s.channel.displayName || s.channel.login) + '\u2026', true);
     setPStatus('Resolving stream\u2026');
     try {
-      s.player = new JSMpeg.Player(wsUrl, {
-        canvas: canvas,
-        audio: false,
-        streaming: true,
-        autoplay: true,
-        reconnectInterval: 0,
-        maxBufferSize: 1024 * 1024,
-        pauseWhenHidden: false,
-        preserveDrawingBuffer: true,
-        onVideoDecode: function () { onVideoFrame(s); },
-      });
+      if (useWebCodecs) {
+        s.player = new window.TVDWebCodecsPlayer.Player({
+          url: wsUrl,
+          canvas: canvas,
+          onStatus: function (m) { if (m) { s.serverStatus = String(m); if (!s.videoStarted && !s.errorMessage) setPStatus(s.serverStatus); } },
+          onError: function (m) { if (m === '__closed__') { if (!s.ended) { s.errorMessage = s.errorMessage || 'Stream ended or disconnected.'; failPlayback(s, s.errorMessage); } } else { s.errorMessage = friendlyError(m); } },
+          onFrame: function () { onVideoFrame(s); },
+          onFallback: function () {
+            try { if (s.player && s.player.destroy) s.player.destroy(); } catch (e) {}
+            s.player = new JSMpeg.Player(wsUrl.replace('&codec=h264', '&codec=mpeg1'), {
+              canvas: canvas, audio: false, streaming: true, autoplay: true, reconnectInterval: 0,
+              maxBufferSize: 1024 * 1024, pauseWhenHidden: false, preserveDrawingBuffer: true,
+              onVideoDecode: function () { onVideoFrame(s); },
+            });
+            hookSocket(s);
+          },
+        });
+        s.player.start();
+        hookSocket(s);
+      } else {
+        s.player = new JSMpeg.Player(wsUrl, {
+          canvas: canvas,
+          audio: false,
+          streaming: true,
+          autoplay: true,
+          reconnectInterval: 0,
+          maxBufferSize: 1024 * 1024,
+          pauseWhenHidden: false,
+          preserveDrawingBuffer: true,
+          onVideoDecode: function () { onVideoFrame(s); },
+        });
+        hookSocket(s);
+      }
     } catch (e) {
       failPlayback(s, 'Player failed to start: ' + (e && e.message ? e.message : e));
       return;

@@ -7,17 +7,19 @@ LABEL org.opencontainers.image.source="https://github.com/mooangus/tesla-video-d
       org.opencontainers.image.title="tesla-video-drive" \
       org.opencontainers.image.description="Probe, Twitch live-stream client and YouTube browser/player for the Tesla browser."
 
-# ffmpeg  -> MPEG1-TS video + MP3 audio transcoding
+# ffmpeg  -> MPEG1-TS video + MP3 audio transcoding (static build for current codecs/fixes)
 # tini    -> PID 1 init so `docker stop` reaches Node
 # python3 -> isolated venv for yt-dlp
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        ffmpeg \
         python3 \
         python3-venv \
         tini \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=mwader/static-ffmpeg:7.1 /ffmpeg /usr/local/bin/
+COPY --from=mwader/static-ffmpeg:7.1 /ffprobe /usr/local/bin/
 
 # yt-dlp in its own venv, exposed on PATH
 RUN python3 -m venv /opt/yt-dlp \
