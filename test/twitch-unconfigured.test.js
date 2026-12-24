@@ -7,8 +7,8 @@ const path = require('node:path');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-twitch-unconf-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
-delete process.env.TWITCH_CLIENT_ID;
-delete process.env.TWITCH_CLIENT_SECRET;
+process.env.TWITCH_CLIENT_ID = '';
+process.env.TWITCH_CLIENT_SECRET = '';
 delete process.env.TWITCH_REDIRECT_URI;
 delete process.env.AUTH_TOKEN;
 delete process.env.YOUTUBE_API_KEY;

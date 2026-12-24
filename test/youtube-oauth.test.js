@@ -76,6 +76,9 @@ global.fetch = async function (input, init) {
     const grant = body.get('grant_type');
     stub.tokenCalls.push({ grant: grant, refresh: body.get('refresh_token'), code: body.get('code'), redirect: body.get('redirect_uri'), clientId: body.get('client_id') });
     if (grant === 'authorization_code') {
+      if (body.get('code') === 'mobile-code') {
+        return jsonResponse(200, { access_token: 'mobile-access', refresh_token: 'refresh-mobile', expires_in: 3600, scope: 'https://www.googleapis.com/auth/youtube.readonly' });
+      }
       if (body.get('code') === 'short-code') {
         return jsonResponse(200, { access_token: 'short-access', refresh_token: 'refresh-short', expires_in: 0, scope: 'https://www.googleapis.com/auth/youtube.readonly' });
       }
@@ -230,6 +233,14 @@ async function completeLogin(code, next) {
   return { login, r, cookie: 'tvd_yt_session=' + cookies.tvd_yt_session, sessionId: cookies.tvd_yt_session, cookies };
 }
 
+test('YouTube client loads the shared mobile sign-in flow', async () => {
+  const r = await fetch(base + '/youtube/');
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.match(html, /\/mobile-auth\.js/);
+  assert.match(html, /TVDMobileAuth\.open\('youtube'/);
+});
+
 test('login redirects to Google with offline read-only scope and state cookie', async () => {
   const login = await startLogin('/youtube/?nexttest=1');
   assert.equal(login.r.status, 302);
@@ -315,6 +326,44 @@ test('callback rejects mismatched state, denied consent and missing code', async
     headers: { Cookie: cookieHeader(login2.stateCookies) },
   });
   assert.equal(r.status, 400);
+});
+
+test('YouTube mobile QR handoff stores OAuth on the server and gives the session cookie to the screen', async () => {
+  const start = await fetch(base + '/api/mobile-auth/start?provider=youtube', { method: 'POST' });
+  assert.equal(start.status, 200);
+  const pair = await start.json();
+  assert.match(pair.id, /^[a-f0-9]{48}$/);
+  assert.match(pair.qr, /^data:image\/png;base64,/);
+  assert.ok(pair.pollToken && pair.pollToken.length >= 64);
+
+  const phonePage = await fetch(pair.pairingUrl);
+  assert.equal(phonePage.status, 200);
+  const phoneHtml = await phonePage.text();
+  assert.match(phoneHtml, /Continue with Google/);
+  assert.ok(!phoneHtml.includes(pair.pollToken), 'phone page must not receive the screen poll secret');
+
+  const authorize = await fetch(base + '/api/mobile-auth/' + pair.id + '/authorize', { redirect: 'manual' });
+  assert.equal(authorize.status, 302);
+  const providerUrl = new URL(authorize.headers.get('location'));
+  assert.equal(providerUrl.origin, 'https://accounts.google.com');
+  assert.equal(providerUrl.searchParams.get('redirect_uri'), 'http://localhost:8742/api/youtube/callback');
+  const state = providerUrl.searchParams.get('state');
+  assert.ok(state);
+
+  const callback = await fetch(base + '/api/youtube/callback?code=mobile-code&state=' + encodeURIComponent(state), { redirect: 'manual' });
+  assert.equal(callback.status, 302);
+  assert.equal(callback.headers.get('location'), '/mobile-login/' + pair.id + '?done=1');
+  assert.equal(cookieMap(setCookies(callback.headers)).tvd_yt_session, undefined, 'OAuth session cookie is not issued to the phone');
+
+  const badPoll = await fetch(base + '/api/mobile-auth/status?id=' + pair.id, { headers: { Authorization: 'Bearer wrong-secret' } });
+  assert.equal(badPoll.status, 401);
+  const poll = await fetch(base + '/api/mobile-auth/status?id=' + pair.id, { headers: { Authorization: 'Bearer ' + pair.pollToken } });
+  assert.equal(poll.status, 200);
+  assert.deepEqual(await poll.json(), { status: 'complete', provider: 'youtube' });
+  const tvCookie = cookieMap(setCookies(poll.headers)).tvd_yt_session;
+  assert.ok(tvCookie && tvCookie.length >= 32);
+  const account = await fetch(base + '/api/youtube/account', { headers: { Cookie: 'tvd_yt_session=' + tvCookie } });
+  assert.equal((await account.json()).loggedIn, true);
 });
 
 test('account data endpoints require login', async () => {

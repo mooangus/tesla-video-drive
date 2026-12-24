@@ -409,6 +409,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 <div class="toast" id="toast" role="status" hidden></div>
 <audio id="audio" preload="none"></audio>
 <script src="/twitch-client/jsmpeg.min.js"></script>
+<script src="/mobile-auth.js"></script>
 <script>
 (function () {
   'use strict';
@@ -614,7 +615,21 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       b.innerHTML = iconHtml('accountCircle') + '<span class="lbl"></span>';
       b.querySelector('.lbl').textContent = account.configured ? 'Sign in with Google' : 'YouTube sign-in';
       b.title = account.configured ? 'Sign in with your Google account' : 'Set up YouTube sign-in';
-      b.onclick = function () { closeDrawer(); window.location.href = '/api/youtube/login?next=' + encodeURIComponent('/youtube/?youtube_login=success'); };
+      b.onclick = function () {
+        closeDrawer();
+        var directUrl = '/api/youtube/login?next=' + encodeURIComponent('/youtube/?youtube_login=success');
+        if (!account.configured || !window.TVDMobileAuth) { window.location.href = directUrl; return; }
+        window.TVDMobileAuth.open('youtube', {
+          directUrl: directUrl,
+          onComplete: function () {
+            refreshAccount().then(function () {
+              if (!account.loggedIn) return;
+              toast('Signed in as ' + ((account.user && account.user.title) || 'YouTube'));
+              loadSubscriptionsFeed();
+            });
+          }
+        });
+      };
       box.appendChild(b);
       if (account.loaded && !account.configured) {
         box.appendChild(el('div', 'navhint', 'Google OAuth not configured'));

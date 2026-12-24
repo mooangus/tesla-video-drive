@@ -220,6 +220,7 @@ test('twitch client page is served and references the expanded UI', async () => 
   assert.match(html, /live-audio/);
   assert.match(html, /jsmpeg/i);
   assert.match(html, /\/api\/twitch\/following/);
+  assert.match(html, /\/mobile-auth\.js/);
   assert.match(html, /localStorage/);
 });
 
@@ -290,6 +291,44 @@ test('callback exchanges the code, sets an HttpOnly token cookie and redirects l
   assert.equal(bad.r.status, 502);
   assert.match(await bad.r.text(), /rejected the sign-in request/i);
   assert.equal(bad.cookies.tvd_twitch, undefined);
+});
+
+test('Twitch mobile QR handoff returns the HttpOnly session to the requesting screen', async () => {
+  const start = await fetch(base + '/api/mobile-auth/start?provider=twitch', { method: 'POST' });
+  assert.equal(start.status, 200);
+  const pair = await start.json();
+  assert.match(pair.id, /^[a-f0-9]{48}$/);
+  assert.match(pair.qr, /^data:image\/png;base64,/);
+  assert.ok(pair.pollToken && pair.pollToken.length >= 64);
+  assert.match(pair.pairingUrl, new RegExp('/mobile-login/' + pair.id + '$'));
+
+  const phonePage = await fetch(pair.pairingUrl);
+  assert.equal(phonePage.status, 200);
+  const phoneHtml = await phonePage.text();
+  assert.match(phoneHtml, /Continue with Twitch/);
+  assert.ok(!phoneHtml.includes(pair.pollToken), 'phone page must not receive the screen poll secret');
+
+  const authorize = await fetch(base + '/api/mobile-auth/' + pair.id + '/authorize', { redirect: 'manual' });
+  assert.equal(authorize.status, 302);
+  const providerUrl = new URL(authorize.headers.get('location'));
+  assert.equal(providerUrl.origin, 'https://id.twitch.tv');
+  const state = providerUrl.searchParams.get('state');
+  assert.ok(state);
+
+  const callback = await fetch(base + '/api/twitch/callback?code=good-code&state=' + encodeURIComponent(state), { redirect: 'manual' });
+  assert.equal(callback.status, 302);
+  assert.equal(callback.headers.get('location'), '/mobile-login/' + pair.id + '?done=1');
+  assert.equal(cookieMap(setCookies(callback.headers)).tvd_twitch, undefined, 'OAuth token is not issued to the phone');
+
+  const badPoll = await fetch(base + '/api/mobile-auth/status?id=' + pair.id, { headers: { Authorization: 'Bearer wrong-secret' } });
+  assert.equal(badPoll.status, 401);
+  const poll = await fetch(base + '/api/mobile-auth/status?id=' + pair.id, { headers: { Authorization: 'Bearer ' + pair.pollToken } });
+  assert.equal(poll.status, 200);
+  assert.deepEqual(await poll.json(), { status: 'complete', provider: 'twitch' });
+  const tvCookie = cookieMap(setCookies(poll.headers)).tvd_twitch;
+  assert.equal(tvCookie, 'user-access-1');
+  const account = await fetch(base + '/api/twitch/account', { headers: { Cookie: 'tvd_twitch=' + tvCookie } });
+  assert.equal((await account.json()).loggedIn, true);
 });
 
 test('callback ignores external next targets', async () => {

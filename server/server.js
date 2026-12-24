@@ -5,6 +5,7 @@ const http = require('http');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const { WebSocketServer } = require('ws');
+const QRCode = require('qrcode');
 
 // Load `.env` from the repo root when present, without overriding variables
 // already set in the process environment (works on Node 18+ with `npm start`).
@@ -66,6 +67,12 @@ const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 const YOUTUBE_REDIRECT_URI = process.env.YOUTUBE_REDIRECT_URI || 'http://localhost:8742/api/youtube/callback';
 const YOUTUBE_OAUTH_STORE = process.env.YOUTUBE_OAUTH_STORE || path.join(__dirname, '..', 'youtube-oauth.json');
 const YOUTUBE_FEED_CHANNELS = Math.max(1, Math.min(200, parseInt(process.env.YOUTUBE_FEED_CHANNELS, 10) || 50));
+
+// Short-lived cross-device OAuth handoffs. The QR contains only a pairing ID;
+// the screen's separate poll secret is required to receive the session cookie.
+const MOBILE_AUTH_TTL_MS = 10 * 60 * 1000;
+const mobileAuthPairs = new Map();
+const mobileAuthStates = new Map();
 
 // YouTube (catalog browsing uses the official Data API v3 when a key is set,
 // otherwise falls back to yt-dlp search scraping — no key required)
@@ -198,8 +205,52 @@ function loginPage(next, error) {
     + '<button type="submit">Sign in</button></form></body></html>';
 }
 
+function mobilePairIsLive(id) {
+  const pair = mobileAuthPairs.get(String(id || ''));
+  if (!pair || pair.expiresAt <= Date.now()) {
+    if (pair) mobileAuthPairs.delete(pair.id);
+    return false;
+  }
+  return true;
+}
+
+function mobileOAuthStateFor(req) {
+  const state = String((req.query && req.query.state) || '');
+  const flow = mobileAuthStates.get(state);
+  if (!flow || flow.expiresAt <= Date.now() || !mobilePairIsLive(flow.pairId)) {
+    if (flow) mobileAuthStates.delete(state);
+    return null;
+  }
+  const pair = mobileAuthPairs.get(flow.pairId);
+  const provider = req.path === '/api/youtube/callback' ? 'youtube' : 'twitch';
+  return pair && pair.provider === provider ? flow : null;
+}
+
+function failMobileOAuth(flow) {
+  if (!flow) return;
+  const pair = mobileAuthPairs.get(flow.pairId);
+  if (pair) pair.status = 'failed';
+  if (pair && pair.state) mobileAuthStates.delete(pair.state);
+}
+
+function mayUseMobileAuthRoute(req) {
+  if (req.method === 'GET' && /^\/mobile-login\/[a-f0-9]{48}$/.test(req.path)) {
+    return mobilePairIsLive(req.path.split('/')[2]);
+  }
+  if (req.method === 'GET' && /^\/api\/mobile-auth\/[a-f0-9]{48}\/authorize$/.test(req.path)) {
+    return mobilePairIsLive(req.path.split('/')[3]);
+  }
+  if ((req.method === 'GET' && req.path === '/api/mobile-auth/status')
+      || (req.method === 'POST' && req.path === '/api/mobile-auth/cancel')) return true;
+  if (req.method === 'GET' && (req.path === '/api/youtube/callback' || req.path === '/api/twitch/callback')) {
+    return !!mobileOAuthStateFor(req);
+  }
+  return false;
+}
+
 function authMiddleware(req, res, next) {
   if (!AUTH_TOKEN) return next();
+  if (mayUseMobileAuthRoute(req)) return next();
   if (req.path === '/auth' || req.path === '/auth/') return next();
   if (isAuthed(req)) return next();
 
@@ -965,6 +1016,8 @@ app.get('/api/youtube/login', function (req, res) {
 
 app.get('/api/youtube/callback', async function (req, res) {
   const cookies = parseCookies(req);
+  const state = String(req.query.state || '');
+  const mobileFlow = mobileOAuthStateFor(req);
   const expectedState = cookies[YOUTUBE_OAUTH_STATE_COOKIE] || '';
   const next = safeNext(cookies[YOUTUBE_OAUTH_NEXT_COOKIE] || '/youtube/?youtube_login=success');
   clearYouTubeOAuthFlowCookies(res, req);
@@ -973,19 +1026,28 @@ app.get('/api/youtube/callback', async function (req, res) {
     const msg = req.query.error === 'access_denied'
       ? 'Sign-in was cancelled or access was denied.'
       : 'Google sign-in failed. Please try again.';
+    if (mobileFlow) {
+      const pair = mobileAuthPairs.get(mobileFlow.pairId);
+      if (pair) pair.status = 'failed';
+      mobileAuthStates.delete(state);
+      return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
+    }
     return res.status(400).type('html').send(oauthMessagePage('YouTube sign-in cancelled', msg));
   }
   if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    failMobileOAuth(mobileFlow);
     return res.status(500).type('html').send(oauthMessagePage('YouTube sign-in not configured',
       'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your .env file and restart the server.'));
   }
-  const state = String(req.query.state || '');
-  if (!expectedState || !state || !safeEqual(expectedState, state)) {
+  if (mobileFlow) mobileAuthStates.delete(state);
+  if (mobileFlow ? !state : (!expectedState || !state || !safeEqual(expectedState, state))) {
     return res.status(400).type('html').send(oauthMessagePage('YouTube sign-in expired',
       'The sign-in request expired or was invalid. Go back and try again.'));
   }
   const code = String(req.query.code || '');
   if (!code) {
+    failMobileOAuth(mobileFlow);
+    if (mobileFlow) return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
     return res.status(400).type('html').send(oauthMessagePage('YouTube sign-in failed', 'Missing authorization code.'));
   }
   try {
@@ -1004,10 +1066,14 @@ app.get('/api/youtube/callback', async function (req, res) {
     });
     const token = await r.json().catch(function () { return {}; });
     if (!r.ok || !token.access_token) {
+      failMobileOAuth(mobileFlow);
+      if (mobileFlow) return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
       return res.status(502).type('html').send(oauthMessagePage('YouTube sign-in failed',
         'Google rejected the sign-in request. Check the OAuth client configuration and try again.'));
     }
     if (!token.refresh_token) {
+      failMobileOAuth(mobileFlow);
+      if (mobileFlow) return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
       return res.status(502).type('html').send(oauthMessagePage('YouTube sign-in failed',
         'Google did not return a refresh token. Try again and approve offline access.'));
     }
@@ -1043,9 +1109,23 @@ app.get('/api/youtube/callback', async function (req, res) {
       updatedAt: now,
     });
     saveYouTubeOAuthStore();
+    if (mobileFlow) {
+      const pair = mobileAuthPairs.get(mobileFlow.pairId);
+      if (!pair || pair.expiresAt <= Date.now()) {
+        deleteYouTubeSessionByKey(key);
+        return res.status(410).type('html').send(oauthMessagePage('Sign-in expired', 'Start a new QR sign-in from the screen.'));
+      }
+      pair.sessionToken = sessionToken;
+      pair.status = 'complete';
+      return res.redirect(302, '/mobile-login/' + pair.id + '?done=1');
+    }
     setYouTubeSessionCookie(res, req, sessionToken);
     res.redirect(302, next);
   } catch (e) {
+    if (mobileFlow) {
+      const pair = mobileAuthPairs.get(mobileFlow.pairId);
+      if (pair) pair.status = 'failed';
+    }
     res.status(502).type('html').send(oauthMessagePage('YouTube sign-in failed',
       'Could not reach Google to complete sign-in. Please try again.'));
   }
@@ -1630,6 +1710,8 @@ app.get('/api/twitch/login', function (req, res) {
 
 app.get('/api/twitch/callback', async function (req, res) {
   const cookies = parseCookies(req);
+  const state = String(req.query.state || '');
+  const mobileFlow = mobileOAuthStateFor(req);
   const expectedState = cookies[TWITCH_STATE_COOKIE] || '';
   const next = safeNext(cookies[TWITCH_NEXT_COOKIE] || '/twitch-client/?login=success');
   appendOAuthCookie(res, TWITCH_STATE_COOKIE, '', 0, req);
@@ -1639,19 +1721,27 @@ app.get('/api/twitch/callback', async function (req, res) {
     const message = req.query.error === 'access_denied'
       ? 'Sign-in was cancelled or access was denied.'
       : 'Twitch sign-in failed. Please try again.';
+    if (mobileFlow) {
+      const pair = mobileAuthPairs.get(mobileFlow.pairId);
+      if (pair) pair.status = 'failed';
+      mobileAuthStates.delete(state);
+      return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
+    }
     return res.status(400).type('html').send(twitchOAuthMessagePage('Twitch sign-in cancelled', message));
   }
   if (!TWITCH_CLIENT_ID || !TWITCH_CLIENT_SECRET) {
     return res.status(500).type('html').send(twitchOAuthMessagePage('Twitch sign-in not configured',
       'Set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET in your .env file and restart the server.'));
   }
-  const state = String(req.query.state || '');
-  if (!expectedState || !state || !safeEqual(expectedState, state)) {
+  if (mobileFlow) mobileAuthStates.delete(state);
+  if (mobileFlow ? !state : (!expectedState || !state || !safeEqual(expectedState, state))) {
     return res.status(400).type('html').send(twitchOAuthMessagePage('Twitch sign-in expired',
       'The sign-in request expired or was invalid. Go back and try again.'));
   }
   const code = String(req.query.code || '');
   if (!code) {
+    failMobileOAuth(mobileFlow);
+    if (mobileFlow) return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
     return res.status(400).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed', 'Missing authorization code.'));
   }
   try {
@@ -1670,15 +1760,139 @@ app.get('/api/twitch/callback', async function (req, res) {
     });
     const token = await r.json().catch(function () { return {}; });
     if (!r.ok || !token.access_token) {
+      failMobileOAuth(mobileFlow);
+      if (mobileFlow) return res.redirect(302, '/mobile-login/' + mobileFlow.pairId + '?error=1');
       return res.status(502).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed',
         'Twitch rejected the sign-in request. Check the OAuth client configuration and try again.'));
+    }
+    if (mobileFlow) {
+      const pair = mobileAuthPairs.get(mobileFlow.pairId);
+      if (!pair || pair.expiresAt <= Date.now()) {
+        return res.status(410).type('html').send(twitchOAuthMessagePage('Sign-in expired', 'Start a new QR sign-in from the screen.'));
+      }
+      pair.twitchToken = token.access_token;
+      pair.status = 'complete';
+      return res.redirect(302, '/mobile-login/' + pair.id + '?done=1');
     }
     setTwitchCookie(res, req, token.access_token);
     res.redirect(302, next);
   } catch (e) {
+    if (mobileFlow) {
+      const pair = mobileAuthPairs.get(mobileFlow.pairId);
+      if (pair) pair.status = 'failed';
+    }
     res.status(502).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed',
       'Could not reach Twitch to complete sign-in. Please try again.'));
   }
+});
+
+function pruneMobileAuthPairs() {
+  const now = Date.now();
+  mobileAuthPairs.forEach(function (pair, id) {
+    if (!pair || pair.expiresAt <= now) {
+      if (pair && pair.sessionToken) deleteYouTubeSessionByKey(hashOpaque(pair.sessionToken));
+      mobileAuthPairs.delete(id);
+    }
+  });
+  mobileAuthStates.forEach(function (flow, state) {
+    if (!flow || flow.expiresAt <= now || !mobileAuthPairs.has(flow.pairId)) mobileAuthStates.delete(state);
+  });
+}
+
+function mobileLoginPage(pair, req) {
+  const providerName = pair.provider === 'youtube' ? 'Google' : 'Twitch';
+  const color = pair.provider === 'youtube' ? '#e62117' : '#9146ff';
+  const done = req.query.done === '1' && pair.status === 'complete';
+  const failed = req.query.error === '1' || pair.status === 'failed';
+  const content = done
+    ? '<div class="state ok">Sign-in complete. You can return to your screen now.</div>'
+    : failed
+      ? '<div class="state">Sign-in was cancelled or failed. You can try again, or return to your screen and scan again.</div><a class="go" href="/api/mobile-auth/' + pair.id + '/authorize">Try again with ' + providerName + '</a>'
+      : '<p>Continue securely with ' + providerName + '. After approving access, return to the screen displaying the QR code.</p>'
+        + '<a class="go" href="/api/mobile-auth/' + pair.id + '/authorize">Continue with ' + providerName + '</a>'
+        + '<p class="fine">This pairing expires in about 10 minutes. Only the screen that created this QR can receive the sign-in.</p>';
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+    + '<meta name="theme-color" content="#101014"><meta name="referrer" content="no-referrer">'
+    + '<title>' + providerName + ' sign-in — Tesla Video Drive</title><style>'
+    + '*{box-sizing:border-box}body{margin:0;min-height:100vh;min-height:100dvh;padding:20px;display:grid;place-items:center;background:#101014;color:#f5f5f7;font-family:system-ui,-apple-system,Segoe UI,sans-serif}'
+    + 'main{width:min(440px,100%);padding:26px 22px;background:#1a1a22;border:1px solid #34343e;border-radius:20px;box-shadow:0 16px 48px #0008}h1{font-size:23px;margin:0 0 12px;color:' + color + '}p{font-size:16px;line-height:1.55;color:#d0d0d8;margin:12px 0}.go{display:flex;align-items:center;justify-content:center;min-height:54px;margin:22px 0 10px;padding:12px 18px;border-radius:12px;background:' + color + ';color:white;text-decoration:none;font-weight:700;font-size:17px}.fine{font-size:13px;color:#9696a3}.state{padding:14px;border:1px solid #71414b;border-radius:12px;color:#f6c4ca;line-height:1.5}.state.ok{border-color:#316548;color:#a8e8bd}</style></head><body><main>'
+    + '<h1>' + providerName + ' sign-in</h1>' + content
+    + '</main></body></html>';
+}
+
+app.post('/api/mobile-auth/start', async function (req, res) {
+  pruneMobileAuthPairs();
+  const provider = String(req.query.provider || '').toLowerCase();
+  if (provider !== 'youtube' && provider !== 'twitch') return res.status(400).json({ error: 'Choose YouTube or Twitch' });
+  if (provider === 'youtube' && (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET)) return res.status(503).json({ error: 'YouTube sign-in is not configured' });
+  if (provider === 'twitch' && (!TWITCH_CLIENT_ID || !TWITCH_CLIENT_SECRET)) return res.status(503).json({ error: 'Twitch sign-in is not configured' });
+  if (mobileAuthPairs.size >= 100) return res.status(429).json({ error: 'Too many active sign-in requests. Try again shortly.' });
+
+  let origin;
+  try { origin = new URL((isSecureReq(req) ? 'https://' : 'http://') + req.get('host')).origin; }
+  catch (e) { return res.status(400).json({ error: 'Invalid request host' }); }
+  const id = crypto.randomBytes(24).toString('hex');
+  const pollToken = crypto.randomBytes(32).toString('hex');
+  const pair = { id: id, provider: provider, pollHash: hashOpaque(pollToken), status: 'pending', expiresAt: Date.now() + MOBILE_AUTH_TTL_MS };
+  mobileAuthPairs.set(id, pair);
+  const pairingUrl = origin + '/mobile-login/' + id;
+  try {
+    const qr = await QRCode.toDataURL(pairingUrl, { errorCorrectionLevel: 'M', margin: 2, width: 300, color: { dark: '#111111', light: '#ffffff' } });
+    res.set('Cache-Control', 'no-store').json({ id: id, pairingUrl: pairingUrl, qr: qr, pollToken: pollToken, expiresIn: Math.floor(MOBILE_AUTH_TTL_MS / 1000) });
+  } catch (e) {
+    mobileAuthPairs.delete(id);
+    res.status(500).json({ error: 'Could not create a sign-in QR code' });
+  }
+});
+
+app.get('/mobile-login/:id', function (req, res) {
+  const pair = mobileAuthPairs.get(req.params.id);
+  if (!pair || pair.expiresAt <= Date.now()) return res.status(410).type('html').send(oauthMessagePage('Sign-in expired', 'Start a new QR sign-in from your screen.'));
+  res.set('Cache-Control', 'no-store').set('Referrer-Policy', 'no-referrer').type('html').send(mobileLoginPage(pair, req));
+});
+
+app.get('/api/mobile-auth/:id/authorize', function (req, res) {
+  const pair = mobileAuthPairs.get(req.params.id);
+  if (!pair || pair.expiresAt <= Date.now() || (pair.status !== 'pending' && pair.status !== 'failed')) return res.status(410).type('html').send(oauthMessagePage('Sign-in expired', 'Start a new QR sign-in from your screen.'));
+  pair.status = 'pending';
+  const state = crypto.randomBytes(24).toString('hex');
+  if (pair.state) mobileAuthStates.delete(pair.state);
+  pair.state = state;
+  mobileAuthStates.set(state, { pairId: pair.id, expiresAt: pair.expiresAt });
+  const qs = pair.provider === 'youtube'
+    ? new URLSearchParams({ client_id: GOOGLE_CLIENT_ID, redirect_uri: YOUTUBE_REDIRECT_URI, response_type: 'code', scope: YOUTUBE_OAUTH_SCOPE, access_type: 'offline', include_granted_scopes: 'true', prompt: 'consent', state: state })
+    : new URLSearchParams({ client_id: TWITCH_CLIENT_ID, redirect_uri: TWITCH_REDIRECT_URI, response_type: 'code', scope: TWITCH_OAUTH_SCOPE, state: state });
+  const authUrl = pair.provider === 'youtube' ? 'https://accounts.google.com/o/oauth2/v2/auth?' : 'https://id.twitch.tv/oauth2/authorize?';
+  res.redirect(302, authUrl + qs.toString());
+});
+
+app.get('/api/mobile-auth/status', function (req, res) {
+  const id = String(req.query.id || '');
+  const pair = mobileAuthPairs.get(id);
+  const auth = String(req.headers.authorization || '');
+  const pollToken = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!pair || pair.expiresAt <= Date.now()) return res.status(410).json({ error: 'Sign-in request expired' });
+  if (!pollToken || !safeEqual(pair.pollHash, hashOpaque(pollToken[1]))) return res.status(401).json({ error: 'Invalid sign-in request' });
+  res.set('Cache-Control', 'no-store');
+  if (pair.status === 'failed') return res.json({ status: 'failed' });
+  if (pair.status !== 'complete') return res.json({ status: 'pending' });
+  if (pair.provider === 'youtube' && pair.sessionToken) setYouTubeSessionCookie(res, req, pair.sessionToken);
+  else if (pair.provider === 'twitch' && pair.twitchToken) setTwitchCookie(res, req, pair.twitchToken);
+  else return res.status(410).json({ error: 'Sign-in request is no longer available' });
+  res.json({ status: 'complete', provider: pair.provider });
+});
+
+app.post('/api/mobile-auth/cancel', function (req, res) {
+  const id = String(req.query.id || '');
+  const pair = mobileAuthPairs.get(id);
+  const auth = String(req.headers.authorization || '');
+  const pollToken = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!pair || !pollToken || !safeEqual(pair.pollHash, hashOpaque(pollToken[1]))) return res.json({ ok: true });
+  if (pair.state) mobileAuthStates.delete(pair.state);
+  if (pair.sessionToken) deleteYouTubeSessionByKey(hashOpaque(pair.sessionToken));
+  mobileAuthPairs.delete(id);
+  res.json({ ok: true });
 });
 
 app.post('/api/twitch/logout', function (req, res) {

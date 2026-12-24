@@ -9,6 +9,8 @@ const WebSocket = require('ws');
 const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-auth-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
 process.env.AUTH_TOKEN = 's3cret-token';
+process.env.TWITCH_CLIENT_ID = 'auth-test-twitch-id';
+process.env.TWITCH_CLIENT_SECRET = 'auth-test-twitch-secret';
 
 const srv = require('../server/server');
 let server, base, wsBase;
@@ -115,6 +117,31 @@ test('login rejects protocol-relative redirect targets', async () => {
   });
   assert.equal(r.status, 302);
   assert.equal(r.headers.get('location'), '/');
+});
+
+test('mobile OAuth handoff is narrowly available without the app access cookie', async () => {
+  let r = await fetch(base + '/api/mobile-auth/start?provider=twitch', { method: 'POST' });
+  assert.equal(r.status, 401, 'creating a pairing requires the authenticated screen');
+
+  const loginResponse = await login('s3cret-token');
+  const cookie = extractCookie(loginResponse.headers.get('set-cookie'));
+  r = await fetch(base + '/api/mobile-auth/start?provider=twitch', { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(r.status, 200);
+  const pair = await r.json();
+
+  const phone = await fetch(pair.pairingUrl);
+  assert.equal(phone.status, 200, 'the high-entropy QR link is a scoped phone authorization');
+  const authorize = await fetch(base + '/api/mobile-auth/' + pair.id + '/authorize', { redirect: 'manual' });
+  assert.equal(authorize.status, 302);
+  const state = new URL(authorize.headers.get('location')).searchParams.get('state');
+  const callback = await fetch(base + '/api/twitch/callback?error=access_denied&state=' + encodeURIComponent(state), { redirect: 'manual' });
+  assert.equal(callback.status, 302, 'only a live, server-created OAuth state can bypass app auth for callback');
+  assert.equal(callback.headers.get('location'), '/mobile-login/' + pair.id + '?error=1');
+
+  r = await fetch(base + '/mobile-login/' + 'a'.repeat(48));
+  assert.equal(r.status, 401, 'unknown pairing IDs do not bypass app auth');
+  r = await fetch(base + '/api/mobile-auth/status?id=' + pair.id);
+  assert.equal(r.status, 401, 'polling still requires the separate screen secret');
 });
 
 test('?auth=TOKEN sets a cookie and strips the token from the URL', async () => {

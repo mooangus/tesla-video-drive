@@ -424,6 +424,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 <div class="toast" id="toast" role="status" hidden></div>
 <audio id="audio" preload="none"></audio>
 <script src="/twitch-client/jsmpeg.min.js"></script>
+<script src="/mobile-auth.js"></script>
 <script>
 (function () {
   'use strict';
@@ -811,7 +812,17 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       b.innerHTML = iconHtml('accountCircle') + '<span class="lbl"></span>';
       b.querySelector('.lbl').textContent = account.configured ? 'Sign in with Twitch' : 'Twitch sign-in';
       b.title = account.configured ? 'Sign in with your Twitch account' : 'Set up Twitch sign-in';
-      b.onclick = function () { closeDrawer(); window.location.href = loginUrl(); };
+      b.onclick = function () {
+        closeDrawer();
+        var directUrl = loginUrl();
+        if (!account.configured || !window.TVDMobileAuth) { window.location.href = directUrl; return; }
+        window.TVDMobileAuth.open('twitch', {
+          directUrl: directUrl,
+          onComplete: function () {
+            refreshAccount().then(function (d) { if (d && d.loggedIn) handleLoginReturn(); });
+          }
+        });
+      };
       box.appendChild(b);
       if (account.loaded && !account.configured) box.appendChild(el('div', 'navhint', 'Twitch OAuth not configured'));
       renderSidebar();
