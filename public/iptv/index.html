@@ -455,9 +455,9 @@
 
     audio.volume = (parseInt(volume.value, 10) || 0) / 100;
     audio.onplaying = function () { $('soundBtn').hidden = true; };
-    audio.onended = function () { if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) { try { audio.src = '/api/live-audio?iptv=' + encodeURIComponent(token) + '&_=' + Date.now(); audio.load(); audio.play().catch(function () {}); } catch (e) {} } };
+    audio.onended = function () { if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) $('playerStatus').textContent = 'Audio ended; waiting for stream sync…'; };
     audio.onerror = function () {
-      if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) { $('playerStatus').textContent = 'Audio reconnecting…'; return; }
+      if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) { $('playerStatus').textContent = 'Audio interrupted; reconnecting…'; return; }
       $('playerStatus').textContent = 'Audio stream unavailable; video may continue.';
     };
     audio.src = '/api/live-audio?iptv=' + encodeURIComponent(token) + '&_=' + Date.now();

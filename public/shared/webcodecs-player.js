@@ -154,7 +154,7 @@
         timestamp: this.ts,
         data: nal,
       });
-      this.ts += 33333; // ~30fps
+      this.ts += 43478; // ~23fps
       this.decoder.decode(chunk);
     } catch (e) {
       // If annexb format is not accepted, fall back.
