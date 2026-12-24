@@ -16,6 +16,10 @@ services:
     environment:
       PORT: "8742"
       HOST: 0.0.0.0
+      # Twitch OAuth / Helix API (live browsing, search, follows, saved status)
+      TWITCH_CLIENT_ID: "***REDACTED***"
+      TWITCH_CLIENT_SECRET: "***REDACTED***"
+      TWITCH_REDIRECT_URI: "https://tesla.moo.pics/api/twitch/callback"
       # Google OAuth for YouTube account sign-in
       GOOGLE_CLIENT_ID: "***REDACTED***"
       GOOGLE_CLIENT_SECRET: "***REDACTED***"
