@@ -87,6 +87,7 @@ const IPTV_USERNAME = process.env.IPTV_USERNAME || '';
 const IPTV_PASSWORD = process.env.IPTV_PASSWORD || '';
 const iptvMediaSessions = new Map();
 const iptvSearchCatalogCache = new Map();
+const iptvEpgCache = new Map();
 const iptvSearchCatalogPending = new Map();
 
 // Fast path: no JS runtime, resolves in ~1-2s and covers H.264 up to 1080p.
@@ -2322,6 +2323,26 @@ app.get('/api/iptv/series/:id', async function (req, res) {
   }
 });
 
+function iptvNormalizeEpgRows(data) {
+  const now = Math.floor(Date.now() / 1000);
+  return (Array.isArray(data && data.epg_list) ? data.epg_list : []).map(function (row) {
+    const start = parseInt(row.start_timestamp, 10) || 0;
+    const end = parseInt(row.stop_timestamp, 10) || 0;
+    return { title: String(row.title || '').slice(0, 240), description: String(row.description || '').slice(0, 2000), start: start, end: end, now: start <= now && end > now };
+  }).filter(function (row) { return !!row.title && row.start > 0 && row.end > row.start; });
+}
+
+async function iptvShortEpg(cfg, streamId, limit) {
+  const key = String(streamId) + ':' + String(limit);
+  const cached = iptvEpgCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.items;
+  const data = await iptvApi(cfg, 'get_short_epg', { stream_id: streamId, limit: limit });
+  const items = iptvNormalizeEpgRows(data);
+  iptvEpgCache.set(key, { items: items, expiresAt: Date.now() + 5 * 60 * 1000 });
+  while (iptvEpgCache.size > 2000) iptvEpgCache.delete(iptvEpgCache.keys().next().value);
+  return items;
+}
+
 app.get('/api/iptv/epg', async function (req, res) {
   const cfg = iptvReady(res);
   if (!cfg) return;
@@ -2329,16 +2350,36 @@ app.get('/api/iptv/epg', async function (req, res) {
   if (!streamId) return res.status(400).json({ error: 'Invalid stream_id' });
   const limit = Math.max(1, Math.min(24, parseInt(req.query.limit, 10) || 10));
   try {
-    const data = await iptvApi(cfg, 'get_short_epg', { stream_id: streamId, limit: limit });
-    const now = Math.floor(Date.now() / 1000);
-    const items = (Array.isArray(data.epg_list) ? data.epg_list : []).map(function (row) {
-      const start = parseInt(row.start_timestamp, 10) || 0;
-      const end = parseInt(row.stop_timestamp, 10) || 0;
-      return { title: String(row.title || '').slice(0, 240), description: String(row.description || '').slice(0, 2000), start: start, end: end, now: start <= now && end > now };
-    }).filter(function (row) { return !!row.title; });
+    const items = await iptvShortEpg(cfg, streamId, limit);
     res.set('Cache-Control', 'private, max-age=60').json({ streamId: streamId, items: items });
   } catch (e) {
     res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load EPG' });
+  }
+});
+
+app.get('/api/iptv/epg/grid', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const categoryId = String(req.query.category_id || '');
+  if (categoryId && !iptvId(categoryId)) return res.status(400).json({ error: 'Invalid category_id' });
+  const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+  const limit = Math.max(1, Math.min(40, parseInt(req.query.limit, 10) || 24));
+  try {
+    const liveRows = await iptvApi(cfg, 'get_live_streams', categoryId ? { category_id: categoryId } : {});
+    const candidates = (Array.isArray(liveRows) ? liveRows : []).map(function (row) {
+      const id = iptvId(row && row.stream_id);
+      if (!id || !String(row.epg_channel_id || '').trim()) return null;
+      return { id: id, name: String(row.name || 'Live channel').slice(0, 240), logo: String(row.stream_icon || '').slice(0, 1000), epgId: String(row.epg_channel_id).slice(0, 200) };
+    }).filter(Boolean);
+    const page = candidates.slice(offset, offset + limit);
+    const checked = await mapLimit(page, 6, async function (channel) {
+      const programs = await iptvShortEpg(cfg, channel.id, 12);
+      return programs.length ? Object.assign({}, channel, { programs: programs }) : null;
+    });
+    const channels = checked.filter(Boolean);
+    res.set('Cache-Control', 'private, max-age=60').json({ channels: channels, offset: offset, checked: page.length, totalCandidates: candidates.length, hasMore: offset + limit < candidates.length });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load EPG grid' });
   }
 });
 
@@ -2425,6 +2466,7 @@ function createMpeg1Job(key, source, scale) {
   const procs = [];
   const timers = [];
   let stopped = false;
+  let liveRetryAttempt = 0;
   const job = { key: key, subs: new Set(), status: '', stop: stop };
 
   function broadcastObj(obj) {
@@ -2470,6 +2512,7 @@ function createMpeg1Job(key, source, scale) {
       '-muxdelay', '0.1', '-muxpreload', '0',
       '-');
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ffmpegStartedAt = Date.now();
     procs.push(ffmpeg);
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
@@ -2477,10 +2520,25 @@ function createMpeg1Job(key, source, scale) {
     });
     ffmpeg.stderr.on('data', function () {});
     ffmpeg.on('error', function (e) {
+      if (source.type === 'iptv' && source.live) {
+        setStatus('Live provider connection interrupted; reconnecting…');
+        return;
+      }
       endAll('ffmpeg failed: ' + String(e.message || e).slice(0, 100));
     });
     ffmpeg.on('close', function (code) {
+      const processIndex = procs.indexOf(ffmpeg);
+      if (processIndex >= 0) procs.splice(processIndex, 1);
       if (stopped) return;
+      if (source.type === 'iptv' && source.live && job.subs.size) {
+        if (Date.now() - ffmpegStartedAt > 30000) liveRetryAttempt = 0;
+        liveRetryAttempt++;
+        if (liveRetryAttempt > 20) return endAll('Live IPTV stream could not reconnect');
+        const delay = Math.min(15000, 750 * Math.pow(2, Math.min(liveRetryAttempt - 1, 5)));
+        setStatus('Live provider disconnected; retrying in ' + Math.ceil(delay / 1000) + 's…');
+        timers.push(setTimeout(function () { if (!stopped && job.subs.size) startFfmpeg(streamUrl); }, delay));
+        return;
+      }
       stop();
       if (code !== 0) broadcastObj({ type: 'status', message: 'Stream ended (code ' + code + ')' });
       for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
@@ -2761,26 +2819,49 @@ function streamIptvAudio(req, res, token) {
   if (!session || !iptvStreamUrlIsValid(session.url)) return res.status(410).json({ error: 'IPTV playback session expired; choose the item again' });
   if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
   res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'no-cache, no-store' });
-  const args = ['-hide_banner', '-loglevel', 'error'];
-  if (session.type === 'live') args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
-  else args.push('-re');
-  args.push('-i', session.url, '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', 'alimiter=limit=0.65:level=false:latency=true', '-f', 'mp3', '-');
-  const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-  let closed = false;
+  const procs = [];
+  let closed = false, retryTimer = null, retryAttempt = 0;
   const job = {
     stop: function () {
       if (closed) return;
       closed = true;
-      killProc(ffmpeg);
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      procs.forEach(function (p) { killProc(p); });
       activeJobs.delete(job);
     },
   };
   activeJobs.add(job);
-  ffmpeg.stdout.pipe(res);
-  ffmpeg.stderr.on('data', function () {});
-  ffmpeg.on('error', function () { job.stop(); try { res.end(); } catch (e) {} });
-  ffmpeg.on('close', function () { job.stop(); try { res.end(); } catch (e) {} });
+
+  function finish() {
+    job.stop();
+    try { res.end(); } catch (e) {}
+  }
+  function spawnAudio() {
+    if (closed) return;
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (session.type === 'live') args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    else args.push('-re');
+    args.push('-i', session.url, '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', 'alimiter=limit=0.65:level=false:latency=true', '-f', 'mp3', '-');
+    const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const startedAt = Date.now();
+    procs.push(ffmpeg);
+    ffmpeg.stdout.pipe(res, { end: false });
+    ffmpeg.stderr.on('data', function () {});
+    ffmpeg.on('error', function () { try { ffmpeg.stdout.destroy(); } catch (e) {} });
+    ffmpeg.on('close', function () {
+      const index = procs.indexOf(ffmpeg);
+      if (index >= 0) procs.splice(index, 1);
+      if (closed) return;
+      if (session.type !== 'live') return finish();
+      if (Date.now() - startedAt > 30000) retryAttempt = 0;
+      retryAttempt++;
+      if (retryAttempt > 20) return finish();
+      const delay = Math.min(15000, 750 * Math.pow(2, Math.min(retryAttempt - 1, 5)));
+      retryTimer = setTimeout(function () { retryTimer = null; spawnAudio(); }, delay);
+    });
+  }
   res.on('close', function () { job.stop(); });
+  spawnAudio();
 }
 
 // ============================================================

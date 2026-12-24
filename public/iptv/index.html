@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#101114">
 <title>IPTV — Tesla Video Drive</title>
 <style>
-*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}body{margin:0;background:#101114;color:#eee;font:14px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}[hidden]{display:none!important}button,input,select{font:inherit}button{color:inherit;cursor:pointer}.top{height:58px;position:sticky;top:0;z-index:20;background:#15161a;border-bottom:1px solid #292a30;display:flex;align-items:center;gap:14px;padding:0 18px}.brand{font-weight:800;font-size:18px;white-space:nowrap;color:#7ce6c3;text-decoration:none}.brand small{font-size:10px;font-weight:400;color:#888;margin-left:6px}.search{display:flex;max-width:620px;flex:1;margin:auto}.search input{width:100%;height:38px;border:1px solid #3a3b42;border-radius:20px 0 0 20px;background:#0d0e10;color:#eee;padding:0 14px;outline:none}.search button{border:1px solid #3a3b42;border-left:0;border-radius:0 20px 20px 0;background:#25262b;padding:0 18px}.status{max-width:210px;color:#999;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.shell{display:flex;min-height:calc(100vh - 58px)}aside.nav{width:220px;flex:none;padding:14px 10px;border-right:1px solid #292a30;background:#141519}.nav button{width:100%;height:42px;border:0;border-radius:9px;background:transparent;text-align:left;padding:0 14px;color:#c4c5cb}.nav button.active,.nav button:hover{background:#292a30;color:#fff}.nav .line{height:1px;background:#292a30;margin:12px 4px}.nav .label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#73747b;padding:10px 12px 5px}.main{flex:1;min-width:0;padding:20px 24px 60px}.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}.toolbar h1{font-size:21px;margin:0;font-weight:750}.toolbar .meta{color:#999;font-size:12px}.categories{display:flex;gap:8px;overflow:auto;padding:0 0 15px;scrollbar-width:none}.categories::-webkit-scrollbar{display:none}.chip{white-space:nowrap;border:0;border-radius:16px;background:#292a30;padding:8px 13px;color:#ddd}.chip.active{background:#7ce6c3;color:#101114;font-weight:700}.notice{padding:12px 14px;background:#1f2425;border:1px solid #31413d;border-radius:10px;color:#b8d7ce;margin-bottom:15px;line-height:1.45}.notice.error{background:#2b171a;border-color:#61333b;color:#f0b5be}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:15px}.searchHeading{grid-column:1/-1;font-size:17px;margin:12px 0 0;padding-top:12px;border-top:1px solid #303139}.card{position:relative;background:#191a1f;border:1px solid #2b2c33;border-radius:12px;overflow:hidden;min-width:0}.card .thumb{height:auto;aspect-ratio:16/9;background:#08090b;position:relative}.card .thumb img{width:100%;height:100%;object-fit:cover;display:block}.tag{position:absolute;left:8px;top:8px;background:#c5283d;color:#fff;font-size:10px;font-weight:800;border-radius:4px;padding:3px 6px}.card .body{padding:11px 12px 13px}.name{font-weight:650;line-height:1.35;min-height:2.6em;overflow:hidden}.sub{color:#aaa;font-size:12px;margin-top:5px;line-height:1.35}.actions{display:flex;gap:7px;margin-top:10px}.btn{border:1px solid #3b3c43;border-radius:8px;background:#26272d;padding:7px 10px;color:#eee;font-size:12px}.btn.primary{background:#27856f;border-color:#27856f;color:#fff}.btn.icon{padding:6px 9px}.btn.saved{color:#7ce6c3;border-color:#47786a}.more{display:block;margin:20px auto 0}.empty{padding:40px 10px;text-align:center;color:#aaa}.footer{text-align:center;color:#5d5e64;font-size:11px;line-height:1.5;margin:36px 0}.seriesPanel,.guidePanel{margin:16px 0;padding:16px;background:#191a1f;border:1px solid #303139;border-radius:12px}.seriesPanel h2,.guidePanel h2{margin:0 0 8px;font-size:18px}.episode{display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid #303139}.episode .txt{flex:1;min-width:0}.episode .txt b{display:block}.episode .txt small{color:#999}.program{border-top:1px solid #333;padding:10px 0}.program.now{color:#7ce6c3}.program time{color:#999;font-size:11px;display:block;margin-top:3px}.playerView{max-width:1180px;margin:0 auto}.player{width:100%;aspect-ratio:16/9;max-height:72vh;background:#000;position:relative;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center}.player canvas{width:100%;height:100%;display:block;object-fit:contain}.overlay{position:absolute;inset:0;background:#000b;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:20px;line-height:1.5}.spinner{width:40px;height:40px;border:4px solid #555;border-top-color:#7ce6c3;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.hud{position:absolute;right:10px;top:10px;padding:4px 8px;border-radius:5px;background:#0009;font-size:11px;color:#7ce6c3;z-index:2}.controls{display:flex;align-items:center;gap:8px;padding:11px 2px;flex-wrap:wrap}.controls .grow{flex:1}.controls input[type=range]{width:90px;accent-color:#7ce6c3}.title{font-size:21px;font-weight:750;margin:8px 0}.playerInfo{color:#aaa;display:flex;gap:12px;align-items:center;flex-wrap:wrap}.playerActions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:40;background:#eee;color:#111;padding:10px 16px;border-radius:8px;box-shadow:0 5px 25px #0009}.bar{height:3px;background:#333}.statusDot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#7ce6c3;margin-right:6px}
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}body{margin:0;background:#101114;color:#eee;font:14px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}[hidden]{display:none!important}button,input,select{font:inherit}button{color:inherit;cursor:pointer}.top{height:58px;position:sticky;top:0;z-index:20;background:#15161a;border-bottom:1px solid #292a30;display:flex;align-items:center;gap:14px;padding:0 18px}.brand{font-weight:800;font-size:18px;white-space:nowrap;color:#7ce6c3;text-decoration:none}.brand small{font-size:10px;font-weight:400;color:#888;margin-left:6px}.search{display:flex;max-width:620px;flex:1;margin:auto}.search input{width:100%;height:38px;border:1px solid #3a3b42;border-radius:20px 0 0 20px;background:#0d0e10;color:#eee;padding:0 14px;outline:none}.search button{border:1px solid #3a3b42;border-left:0;border-radius:0 20px 20px 0;background:#25262b;padding:0 18px}.status{max-width:210px;color:#999;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.shell{display:flex;min-height:calc(100vh - 58px)}aside.nav{width:220px;flex:none;padding:14px 10px;border-right:1px solid #292a30;background:#141519}.nav button{width:100%;height:42px;border:0;border-radius:9px;background:transparent;text-align:left;padding:0 14px;color:#c4c5cb}.nav button.active,.nav button:hover{background:#292a30;color:#fff}.nav .line{height:1px;background:#292a30;margin:12px 4px}.nav .label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#73747b;padding:10px 12px 5px}.main{flex:1;min-width:0;padding:20px 24px 60px}.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}.toolbar h1{font-size:21px;margin:0;font-weight:750}.toolbar .meta{color:#999;font-size:12px}.categories{display:flex;gap:8px;overflow:auto;padding:0 0 15px;scrollbar-width:none}.categories::-webkit-scrollbar{display:none}.chip{white-space:nowrap;border:0;border-radius:16px;background:#292a30;padding:8px 13px;color:#ddd}.chip.active{background:#7ce6c3;color:#101114;font-weight:700}.notice{padding:12px 14px;background:#1f2425;border:1px solid #31413d;border-radius:10px;color:#b8d7ce;margin-bottom:15px;line-height:1.45}.notice.error{background:#2b171a;border-color:#61333b;color:#f0b5be}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:15px}.searchHeading{grid-column:1/-1;font-size:17px;margin:12px 0 0;padding-top:12px;border-top:1px solid #303139}.card{position:relative;background:#191a1f;border:1px solid #2b2c33;border-radius:12px;overflow:hidden;min-width:0}.card .thumb{height:auto;aspect-ratio:16/9;background:#08090b;position:relative}.card .thumb img{width:100%;height:100%;object-fit:cover;display:block}.tag{position:absolute;left:8px;top:8px;background:#c5283d;color:#fff;font-size:10px;font-weight:800;border-radius:4px;padding:3px 6px}.card .body{padding:11px 12px 13px}.name{font-weight:650;line-height:1.35;min-height:2.6em;overflow:hidden}.sub{color:#aaa;font-size:12px;margin-top:5px;line-height:1.35}.actions{display:flex;gap:7px;margin-top:10px}.btn{border:1px solid #3b3c43;border-radius:8px;background:#26272d;padding:7px 10px;color:#eee;font-size:12px}.btn.primary{background:#27856f;border-color:#27856f;color:#fff}.btn.icon{padding:6px 9px}.btn.saved{color:#7ce6c3;border-color:#47786a}.more{display:block;margin:20px auto 0}.empty{padding:40px 10px;text-align:center;color:#aaa}.footer{text-align:center;color:#5d5e64;font-size:11px;line-height:1.5;margin:36px 0}.seriesPanel,.guidePanel{margin:16px 0;padding:16px;background:#191a1f;border:1px solid #303139;border-radius:12px}.seriesPanel h2,.guidePanel h2{margin:0 0 8px;font-size:18px}.episode{display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid #303139}.episode .txt{flex:1;min-width:0}.episode .txt b{display:block}.episode .txt small{color:#999}.program{border-top:1px solid #333;padding:10px 0}.program.now{color:#7ce6c3}.program time{color:#999;font-size:11px;display:block;margin-top:3px}.epgScroll{overflow:auto;max-height:calc(100vh - 220px);border:1px solid #303139;border-radius:10px;background:#17181d}.epgGrid{--label-width:190px;--timeline-width:1320px;width:max-content;min-width:100%}.epgHead,.epgRow{display:grid;grid-template-columns:var(--label-width) var(--timeline-width);min-height:56px}.epgHead{position:sticky;top:0;z-index:5;background:#202126;border-bottom:1px solid #3a3b42}.epgChannel{position:sticky;left:0;z-index:3;background:#191a1f;border-right:1px solid #383941;padding:8px 10px;display:flex;align-items:center;gap:8px;min-width:0}.epgHead .epgChannel{z-index:6;background:#202126;font-size:12px;font-weight:700;color:#bbb}.epgChannel img{width:32px;height:32px;object-fit:cover;border-radius:5px;flex:none}.epgChannel button{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:none;border:0;text-align:left;font-size:12px;font-weight:650}.epgTimeline{position:relative;width:var(--timeline-width);min-height:56px;background-image:repeating-linear-gradient(to right,transparent 0,transparent calc(100% / 12 - 1px),#303139 calc(100% / 12 - 1px),#303139 calc(100% / 12))}.epgHead .epgTimeline{height:42px;min-height:42px}.epgTimeLabel{position:absolute;top:12px;transform:translateX(5px);font-size:11px;color:#a6a7ad;white-space:nowrap}.epgRow{border-bottom:1px solid #303139}.epgProgram{position:absolute;top:6px;bottom:6px;min-width:8px;overflow:hidden;border:1px solid #3a6e60;border-radius:6px;background:#203d35;padding:6px 8px;text-align:left;color:#e3f7ef}.epgProgram.now{background:#286c59;border-color:#59b99b}.epgProgram b,.epgProgram small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.epgProgram b{font-size:11px}.epgProgram small{font-size:10px;color:#b9d1c9;margin-top:3px}.epgEmpty{padding:30px;text-align:center;color:#999}.playerView{max-width:1180px;margin:0 auto}.player{width:100%;aspect-ratio:16/9;max-height:72vh;background:#000;position:relative;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center}.player canvas{width:100%;height:100%;display:block;object-fit:contain}.overlay{position:absolute;inset:0;background:#000b;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:20px;line-height:1.5}.spinner{width:40px;height:40px;border:4px solid #555;border-top-color:#7ce6c3;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.hud{position:absolute;right:10px;top:10px;padding:4px 8px;border-radius:5px;background:#0009;font-size:11px;color:#7ce6c3;z-index:2}.controls{display:flex;align-items:center;gap:8px;padding:11px 2px;flex-wrap:wrap}.controls .grow{flex:1}.controls input[type=range]{width:90px;accent-color:#7ce6c3}.title{font-size:21px;font-weight:750;margin:8px 0}.playerInfo{color:#aaa;display:flex;gap:12px;align-items:center;flex-wrap:wrap}.playerActions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:40;background:#eee;color:#111;padding:10px 16px;border-radius:8px;box-shadow:0 5px 25px #0009}.bar{height:3px;background:#333}.statusDot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#7ce6c3;margin-right:6px}
 @media(max-width:760px){.top{gap:8px;padding:0 10px}.brand small{display:none}.status{max-width:80px}.shell{display:block}aside.nav{width:auto;display:flex;position:sticky;top:58px;z-index:15;border-right:0;border-bottom:1px solid #292a30;padding:6px;overflow:auto}aside.nav .line,aside.nav .label{display:none}.nav button{flex:none;width:auto;height:38px;padding:0 12px;font-size:12px}.main{padding:14px 12px 45px}.grid{grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:9px}.card .body{padding:8px}.actions{gap:5px}.btn{padding:7px 8px}.player{border-radius:0;margin:0 -12px;width:calc(100% + 24px)}.controls input[type=range]{width:58px}.title{font-size:18px}}
 </style>
 </head>
@@ -19,6 +19,7 @@
 <div class="shell">
   <aside class="nav">
     <button id="navLive" class="active" type="button">Live TV</button>
+    <button id="navGuide" type="button">Program Guide</button>
     <button id="navVod" type="button">Movies</button>
     <button id="navSeries" type="button">Series</button>
     <div class="line"></div><div class="label">Library</div>
@@ -36,6 +37,13 @@
       <div class="grid" id="grid"></div>
       <button class="btn more" id="moreBtn" hidden>Load more</button>
       <div class="footer">Only connect IPTV services and streams you are authorized to access. Credentials are stored server-side and are not sent to this page.</div>
+    </section>
+    <section id="guideView" hidden>
+      <div class="toolbar"><h1>Program Guide</h1><span class="meta" id="guideMeta">Only channels with schedule data are shown.</span><select class="btn" id="guideCategory"><option value="">All groups</option></select><button class="btn" id="guideReload" type="button">Refresh</button></div>
+      <div class="notice" id="guideNotice" hidden></div>
+      <div class="epgScroll"><div class="epgGrid" id="epgGrid"></div></div>
+      <button class="btn more" id="guideMore" hidden>Load more channels</button>
+      <div class="footer">Schedule times are provided by your Xtream provider.</div>
     </section>
     <section class="playerView" id="playerView" hidden>
       <div class="player" id="playerBox">
@@ -66,7 +74,7 @@
 (function () {
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
-  var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0 };
+  var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0, epgCategory: '', epgOffset: 0, epgHasMore: false, epgChannels: [] };
   var current = null, mediaToken = '', player = null, watch = null, sync = null, fpsCount = 0, lastFps = 0, toastTimer = null;
   var audio = $('audio'), quality = $('quality'), volume = $('volume');
   var LS_FAV = 'iptv_favorites', LS_RECENT = 'iptv_recent';
@@ -116,8 +124,8 @@
     writeList(LS_RECENT, list.slice(0, 60));
   }
   function setActiveNav() {
-    ['navLive','navVod','navSeries','navFav','navRecent'].forEach(function (id) { $(id).classList.remove('active'); });
-    var id = state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : ''));
+    ['navLive','navGuide','navVod','navSeries','navFav','navRecent'].forEach(function (id) { $(id).classList.remove('active'); });
+    var id = state.view === 'guide' ? 'navGuide' : (state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : '')));
     if (id) $(id).classList.add('active');
   }
   function renderCategories(cats) {
@@ -192,7 +200,7 @@
     var req = ++state.req;
     state.view = 'search'; state.q = q; state.category = '';
     state.items = []; state.offset = 0; state.hasMore = false;
-    $('catalogView').hidden = false; $('playerView').hidden = true; $('categories').hidden = true;
+    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('categories').hidden = true;
     $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true;
     $('listTitle').textContent = 'Searching Live TV, Movies and Series…'; $('listMeta').textContent = '';
     setNotice(''); $('grid').innerHTML = '<div class="empty">Searching all sections…</div>';
@@ -242,13 +250,13 @@
   function switchType(type) {
     stopPlayer();
     state.view = 'list'; state.type = type; state.category = ''; state.q = '';
-    $('search').value = ''; $('playerView').hidden = true; $('catalogView').hidden = false;
+    $('search').value = ''; $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false;
     setActiveNav();
     loadCategories().then(function () { loadList(false); });
   }
   function showLocal(view) {
     stopPlayer(); state.view = view; state.q = ''; $('search').value = '';
-    $('catalogView').hidden = false; $('playerView').hidden = true; $('categories').hidden = true;
+    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('categories').hidden = true;
     $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true; setNotice(''); setActiveNav();
     var items = view === 'favorites' ? favorites() : readList(LS_RECENT);
     $('listTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
@@ -289,6 +297,103 @@
     }).catch(function (e) { target.innerHTML = '<h2>Program guide</h2><div class="sub">' + escapeText(e.message) + '</div>'; });
   }
   function formatTime(ts) { if (!ts) return ''; var d = new Date(ts * 1000); return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+  function esc(s) { return escapeText(s); }
+  function guideWindow() {
+    var now = Math.floor(Date.now() / 1000);
+    var start = now - (now % 1800) - 1800;
+    return { start: start, end: start + 6 * 3600, now: now };
+  }
+  function setGuideNotice(text, error) {
+    var n = $('guideNotice'); n.textContent = text || ''; n.hidden = !text; n.className = 'notice' + (error ? ' error' : '');
+  }
+  function loadGuideCategories() {
+    return json('/api/iptv/categories?type=live').then(function (d) {
+      var sel = $('guideCategory'); var current = sel.value;
+      sel.innerHTML = '<option value="">All groups</option>';
+      (d.categories || []).forEach(function (cat) {
+        var opt = document.createElement('option'); opt.value = String(cat.id); opt.textContent = cat.name; sel.appendChild(opt);
+      });
+      if (current) sel.value = current;
+    }).catch(function () {});
+  }
+  function renderGuide(channels, append) {
+    var win = guideWindow();
+    var grid = $('epgGrid');
+    if (!append) {
+      grid.innerHTML = '';
+      var head = document.createElement('div'); head.className = 'epgHead';
+      var corner = document.createElement('div'); corner.className = 'epgChannel'; corner.textContent = 'Channel';
+      var ruler = document.createElement('div'); ruler.className = 'epgTimeline';
+      for (var t = win.start; t < win.end; t += 1800) {
+        var label = document.createElement('div'); label.className = 'epgTimeLabel';
+        label.style.left = ((t - win.start) / (win.end - win.start) * 100) + '%';
+        label.textContent = formatTime(t);
+        ruler.appendChild(label);
+      }
+      head.appendChild(corner); head.appendChild(ruler); grid.appendChild(head);
+    }
+    if (!channels.length && !append) {
+      var empty = document.createElement('div'); empty.className = 'epgEmpty';
+      empty.textContent = 'No channels with EPG schedule data were found in this range. Try another group or refresh later.';
+      grid.appendChild(empty); return;
+    }
+    channels.forEach(function (ch) {
+      var row = document.createElement('div'); row.className = 'epgRow';
+      var left = document.createElement('div'); left.className = 'epgChannel';
+      if (ch.logo) { var img = document.createElement('img'); img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer'; img.onerror = function () { img.style.display = 'none'; }; img.src = ch.logo; left.appendChild(img); }
+      var nameBtn = document.createElement('button'); nameBtn.type = 'button'; nameBtn.textContent = ch.name || 'Channel';
+      nameBtn.onclick = function () { playItem({ type: 'live', id: ch.id, name: ch.name, logo: ch.logo, epgId: ch.epgId }); };
+      left.appendChild(nameBtn); row.appendChild(left);
+
+      var timeline = document.createElement('div'); timeline.className = 'epgTimeline';
+      (ch.programs || []).forEach(function (p) {
+        if (p.end <= win.start || p.start >= win.end) return;
+        var leftPct = Math.max(0, (Math.max(p.start, win.start) - win.start) / (win.end - win.start) * 100);
+        var rightPct = Math.min(100, (Math.min(p.end, win.end) - win.start) / (win.end - win.start) * 100);
+        var width = Math.max(0.8, rightPct - leftPct);
+        var prog = document.createElement('button'); prog.type = 'button'; prog.className = 'epgProgram' + (p.start <= win.now && p.end > win.now ? ' now' : '');
+        prog.style.left = leftPct + '%'; prog.style.width = width + '%';
+        prog.title = (p.title || '') + ' (' + formatTime(p.start) + ' - ' + formatTime(p.end) + ')' + (p.description ? '\n' + p.description : '');
+        var title = document.createElement('b'); title.textContent = p.title || 'Program'; prog.appendChild(title);
+        var meta = document.createElement('small'); meta.textContent = formatTime(p.start) + '–' + formatTime(p.end); prog.appendChild(meta);
+        prog.onclick = function () { playItem({ type: 'live', id: ch.id, name: ch.name, logo: ch.logo, epgId: ch.epgId }); };
+        timeline.appendChild(prog);
+      });
+      row.appendChild(timeline); grid.appendChild(row);
+    });
+  }
+  function loadGuide(append) {
+    var req = ++state.req;
+    var offset = append ? state.epgOffset : 0;
+    if (!append) { state.epgOffset = 0; state.epgHasMore = false; state.epgChannels = []; $('guideMore').hidden = true; setGuideNotice(''); $('epgGrid').innerHTML = '<div class="epgEmpty">Loading channels with schedule data…</div>'; $('guideMeta').textContent = 'Loading schedule data…'; }
+    else { $('guideMore').disabled = true; $('guideMore').textContent = 'Loading…'; }
+    var params = new URLSearchParams({ offset: String(offset), limit: '24' });
+    if (state.epgCategory) params.set('category_id', state.epgCategory);
+    json('/api/iptv/epg/grid?' + params.toString()).then(function (d) {
+      if (req !== state.req) return;
+      var channels = d.channels || [];
+      state.epgChannels = append ? state.epgChannels.concat(channels) : channels;
+      state.epgOffset = (d.offset || 0) + (d.checked || 0);
+      state.epgHasMore = !!d.hasMore;
+      renderGuide(channels, append);
+      $('guideMore').hidden = !state.epgHasMore; $('guideMore').disabled = false; $('guideMore').textContent = 'Load more channels';
+      $('guideMeta').textContent = state.epgChannels.length + ' channels with EPG shown' + (state.epgHasMore ? ' (more available)' : '');
+      if (!state.epgChannels.length && !state.epgHasMore) setGuideNotice('No channels with EPG schedule data were found for this selection.', false);
+    }).catch(function (e) {
+      if (req !== state.req) return;
+      $('guideMore').hidden = true; $('guideMore').disabled = false; $('guideMore').textContent = 'Load more channels';
+      setGuideNotice(e.message, true);
+      if (!append) $('epgGrid').innerHTML = '<div class="epgEmpty">Could not load the program guide.</div>';
+    });
+  }
+  function showGuide() {
+    stopPlayer(); current = null;
+    state.view = 'guide'; state.q = ''; $('search').value = '';
+    $('catalogView').hidden = true; $('playerView').hidden = true; $('guideView').hidden = false;
+    setActiveNav();
+    loadGuideCategories();
+    loadGuide(false);
+  }
   function renderPlayerFavorite() {
     var on = current && isFavorite(current); $('playerFav').textContent = on ? '★ Favorite' : '☆ Favorite'; $('playerFav').classList.toggle('saved', !!on);
   }
@@ -301,16 +406,17 @@
     mediaToken = '';
   }
   function showCatalog() {
-    stopPlayer(); current = null; $('playerView').hidden = true; $('catalogView').hidden = false;
+    stopPlayer(); current = null; $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false;
     setOverlay('', false, null); setActiveNav();
     if (state.view === 'list') { loadCategories().then(function () { loadList(false); }); }
     else if (state.view === 'search') loadGlobalSearch(state.q);
+    else if (state.view === 'guide') loadGuide(false);
     else showLocal(state.view);
   }
   function playItem(item) {
     if (!item || !item.id || !item.type) return;
     stopPlayer(); current = item; addRecent(item);
-    $('catalogView').hidden = true; $('playerView').hidden = false;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = false;
     $('playerTitle').textContent = item.name || 'IPTV stream';
     $('playerChannel').textContent = item.type === 'live' ? 'LIVE TV' : (item.type === 'vod' ? 'Movie' : 'Series episode');
     $('playerMeta').textContent = item.year || item.extension || '';
@@ -363,6 +469,7 @@
   }
 
   $('navLive').onclick = function () { switchType('live'); };
+  $('navGuide').onclick = function () { showGuide(); };
   $('navVod').onclick = function () { switchType('vod'); };
   $('navSeries').onclick = function () { switchType('series'); };
   $('navFav').onclick = function () { showLocal('favorites'); };
@@ -376,6 +483,9 @@
   volume.oninput = function () { audio.volume = (parseInt(volume.value, 10) || 0) / 100; audio.muted = false; $('muteBtn').textContent = 'Mute'; };
   quality.onchange = function () { if (current) playItem(current); };
   $('moreBtn').onclick = function () { loadList(true); };
+  $('guideMore').onclick = function () { loadGuide(true); };
+  $('guideReload').onclick = function () { loadGuide(false); };
+  $('guideCategory').onchange = function () { state.epgCategory = $('guideCategory').value; loadGuide(false); };
   $('searchForm').onsubmit = function (e) {
     e.preventDefault();
     var q = $('search').value.trim();

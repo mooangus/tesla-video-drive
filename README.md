@@ -417,7 +417,7 @@ Audio and video pipes start together, then the player aligns audio to JSMpeg's d
 
 The Xtream client uses the same server-side FFmpeg → MPEG-TS over WebSocket → JSMpeg canvas flow, with a separate native MP3 audio pipe. Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` in the server's private environment; optionally set `IPTV_STREAM_BASE_URL` when the provider uses a separate streaming/CDN hostname. Do not commit provider credentials.
 
-- **Live TV**: browse provider categories, use the global search across Live TV/Movies/Series, mark favorites, view recently watched items, and open a short now/next EPG for a channel when the provider supplies it. Categories come from Xtream's category APIs.
+- **Live TV**: browse provider categories, use the global search across Live TV/Movies/Series, mark favorites, view recently watched items, and open a short now/next EPG for a channel when the provider supplies it. Categories come from Xtream's category APIs; if a live socket drops, both FFmpeg pipes reconnect with backoff while the player remains attached.
 - **Movies & Series**: browse VOD groups and movie entries; open series details and episodes, then play using the same JSMpeg + audio pipeline.
 - **Playback security**: the browser receives only an opaque, expiring playback token. The Xtream password and full stream URLs stay on the server. Configure an exact trusted stream base URL; do not broaden the general stream allowlist to arbitrary hosts.
 - **M3U playlists**: this client currently reads Xtream categories, not an uploaded or remote M3U file. M3U `group-title` filtering would require a separate playlist-import mode.

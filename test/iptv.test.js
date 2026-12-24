@@ -44,11 +44,19 @@ global.fetch = async function (input, init) {
     if (action === 'get_live_categories') return jsonResponse([{ category_id: '10', category_name: 'News', parent_id: 0 }]);
     if (action === 'get_vod_categories') return jsonResponse([{ category_id: '20', category_name: 'Movies', parent_id: 0 }]);
     if (action === 'get_series_categories') return jsonResponse([{ category_id: '30', category_name: 'Series', parent_id: 0 }]);
-    if (action === 'get_live_streams') return jsonResponse([{ stream_id: 123, name: 'Live One', stream_icon: 'https://img.example/live.png', category_id: '10', epg_channel_id: 'live.one' }]);
+    if (action === 'get_live_streams') return jsonResponse([
+      { stream_id: 123, name: 'Live One', stream_icon: 'https://img.example/live.png', category_id: '10', epg_channel_id: 'live.one' },
+      { stream_id: 124, name: 'Live No EPG', stream_icon: 'https://img.example/live2.png', category_id: '10', epg_channel_id: 'live.noepg' },
+      { stream_id: 125, name: 'Live Missing EPG id', stream_icon: 'https://img.example/live3.png', category_id: '10', epg_channel_id: '' },
+    ]);
     if (action === 'get_vod_streams') return jsonResponse([{ stream_id: 456, name: 'Movie One', stream_icon: 'https://img.example/movie.png', category_id: '20', container_extension: 'm3u8' }]);
     if (action === 'get_series') return jsonResponse([{ series_id: 789, name: 'Series One', cover: 'https://img.example/series.png', category_id: '30' }]);
     if (action === 'get_series_info') return jsonResponse({ info: { name: 'Series One', plot: 'A test series', cover: 'https://img.example/series.png' }, episodes: { '1': [{ id: 987, episode_num: 1, title: 'Episode One', container_extension: 'mp4', info: { duration: '45:00', plot: 'Pilot' } }] } });
-    if (action === 'get_short_epg') return jsonResponse({ epg_list: [{ title: 'Current Show', description: 'Now playing', start_timestamp: String(Math.floor(Date.now() / 1000) - 60), stop_timestamp: String(Math.floor(Date.now() / 1000) + 1800) }] });
+    if (action === 'get_short_epg') {
+      const streamId = url.searchParams.get('stream_id');
+      if (streamId === '124') return jsonResponse({ epg_list: [] });
+      return jsonResponse({ epg_list: [{ title: 'Current Show', description: 'Now playing', start_timestamp: String(Math.floor(Date.now() / 1000) - 60), stop_timestamp: String(Math.floor(Date.now() / 1000) + 1800) }] });
+    }
     return jsonResponse({ user_info: { auth: 1, username: username, status: 'Active', exp_date: '1900000000', max_connections: '2', allowed_output_formats: ['ts', 'm3u8'] } });
   }
   return realFetch(input, init);
@@ -75,8 +83,10 @@ function wsPlay(url) {
     const binaries = [];
     const timer = setTimeout(function () { ws.terminate(); resolve({ messages: messages, binaries: binaries, timeout: true }); }, 4000);
     ws.on('message', function (data, binary) {
-      if (binary) binaries.push(Buffer.from(data));
-      else { try { messages.push(JSON.parse(data.toString())); } catch (e) {} }
+      if (binary) {
+        binaries.push(Buffer.from(data));
+        if (binaries.length >= 3) ws.close();
+      } else { try { messages.push(JSON.parse(data.toString())); } catch (e) {} }
     });
     ws.on('close', function () { clearTimeout(timer); resolve({ messages: messages, binaries: binaries }); });
     ws.on('error', function () { clearTimeout(timer); resolve({ messages: messages, binaries: binaries, error: true }); });
@@ -88,9 +98,11 @@ test('IPTV client is served and credentials stay server-side while catalogs are 
   assert.equal(page.status, 200);
   const html = await page.text();
   assert.match(html, /Live TV/);
+  assert.match(html, /Program Guide/);
   assert.match(html, /Movies/);
   assert.match(html, /Series/);
   assert.match(html, /renderGlobalResults/);
+  assert.match(html, /epgGrid/);
   assert.match(html, /JSMpeg\.Player/);
   assert.ok(!html.includes('test-password'));
 
@@ -143,6 +155,17 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   d = await r.json();
   assert.equal(d.items[0].title, 'Current Show');
   assert.equal(d.items[0].now, true);
+
+  r = await fetch(base + '/api/iptv/epg/grid?category_id=10&offset=0&limit=24');
+  assert.equal(r.status, 200);
+  d = await r.json();
+  assert.deepEqual(d.channels.map((ch) => ch.name), ['Live One']);
+  assert.equal(d.channels[0].id, '123');
+  assert.equal(d.channels[0].programs[0].title, 'Current Show');
+  assert.equal(d.checked, 2);
+  assert.equal(d.totalCandidates, 2);
+  assert.equal(d.hasMore, false);
+  assert.ok(!JSON.stringify(d).includes('test-password'));
 });
 
 test('IPTV playback uses opaque client tokens and the existing MPEG-TS/WebSocket and MP3 flows', async () => {
@@ -154,14 +177,25 @@ test('IPTV playback uses opaque client tokens and the existing MPEG-TS/WebSocket
 
   r = await fetch(base + '/api/live-audio?iptv=' + encodeURIComponent(live.token));
   assert.equal(r.status, 200);
-  assert.equal(await r.text(), 'FAKE-IPTV-MEDIA');
+  const reader = r.body.getReader();
+  let liveAudioBytes = 0;
+  for (let i = 0; i < 6 && liveAudioBytes < 45; i++) {
+    let timer;
+    const chunk = await Promise.race([reader.read(), new Promise(function (resolve) { timer = setTimeout(function () { resolve({ timeout: true }); }, 7000); })]);
+    clearTimeout(timer);
+    if (!chunk || chunk.timeout || chunk.done) break;
+    if (chunk.value) liveAudioBytes += chunk.value.byteLength;
+  }
+  try { await reader.cancel(); } catch (e) {}
+  assert.ok(liveAudioBytes >= 45, 'live audio should recover and resume output after an ffmpeg disconnect');
   let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
   assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live audio must not be rate-throttled');
 
   const ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720');
   assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
-  assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
+  assert.ok(ws.binaries.length >= 3, 'WebSocket should stay open and deliver data across live reconnects');
+  assert.match(Buffer.concat(ws.binaries).toString(), /FAKE-IPTV-MEDIA/);
   ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
   assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live video must not be rate-throttled');
@@ -184,4 +218,6 @@ test('IPTV routes validate identifiers and deny malformed playback grants', asyn
   assert.equal(r.status, 400);
   r = await fetch(base + '/api/live-audio?iptv=not-a-valid-token');
   assert.equal(r.status, 410);
+  r = await fetch(base + '/api/iptv/epg/grid?category_id=../../bad');
+  assert.equal(r.status, 400);
 });
