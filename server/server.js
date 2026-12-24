@@ -2472,7 +2472,7 @@ function mpeg1VideoArgs(rate, scale) {
     '-c:v', 'mpeg1video',
     '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
     '-q:v', '5', '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
-    '-vf', 'fps=30,scale=' + scale + ':flags=fast_bilinear',
+    '-vf', 'fps=23,scale=' + scale + ':flags=fast_bilinear',
     '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-',
   ];
 }
@@ -2486,9 +2486,9 @@ function h264VideoArgs(rate, scale) {
     '-preset', 'veryfast', '-tune', 'zerolatency',
     '-profile:v', 'baseline', '-level:v', level,
     '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
-    '-g', '60', '-keyint_min', '60', '-sc_threshold', '0',
+    '-g', '46', '-keyint_min', '46', '-sc_threshold', '0',
     '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
-    '-vf', 'fps=30,scale=' + scale + ':flags=fast_bilinear',
+    '-vf', 'fps=23,scale=' + scale + ':flags=fast_bilinear',
     '-f', 'h264', '-',
   ];
 }

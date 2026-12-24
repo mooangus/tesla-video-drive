@@ -181,7 +181,7 @@ test('Twitch live audio/video avoid forced realtime and tiny-probe settings', as
   args = ff[ff.length - 1];
   assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch video must not be throttled with -re');
   assert.match(args, /-b:v 1000k/);
-  assert.match(args, /fps=30,scale=854:480/);
+  assert.match(args, /fps=23,scale=854:480/);
   const yt = logLines(ytLog);
   assert.ok(yt.some((line) => line.includes('best[height<=480]') && line.includes('https://www.twitch.tv/cliptest')));
 });
