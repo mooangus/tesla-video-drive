@@ -75,7 +75,7 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0, epgCategory: '', epgOffset: 0, epgHasMore: false, epgChannels: [] };
-  var current = null, mediaToken = '', player = null, watch = null, sync = null, fpsCount = 0, lastFps = 0, toastTimer = null;
+  var current = null, mediaToken = '', player = null, watch = null, sync = null, fpsCount = 0, lastFps = 0, toastTimer = null, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
   var audio = $('audio'), quality = $('quality'), volume = $('volume');
   var LS_FAV = 'iptv_favorites', LS_RECENT = 'iptv_recent';
 
@@ -398,10 +398,12 @@
     var on = current && isFavorite(current); $('playerFav').textContent = on ? '★ Favorite' : '☆ Favorite'; $('playerFav').classList.toggle('saved', !!on);
   }
   function stopPlayer() {
+    playSeq++;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (watch) { clearInterval(watch); watch = null; }
     if (sync) { clearInterval(sync); sync = null; }
     if (player) { try { player.destroy(); } catch (e) {} player = null; }
-    try { audio.onplaying = null; audio.onerror = null; audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
+    try { audio.onplaying = null; audio.onerror = null; audio.onended = null; audio.onstalled = null; audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
     $('soundBtn').hidden = true;
     mediaToken = '';
   }
@@ -413,9 +415,11 @@
     else if (state.view === 'guide') loadGuide(false);
     else showLocal(state.view);
   }
-  function playItem(item) {
+  function playItem(item, opts) {
     if (!item || !item.id || !item.type) return;
+    var keepAttempt = !!(opts && opts.keepAttempt);
     stopPlayer(); current = item; addRecent(item);
+    if (!keepAttempt) reconnectAttempt = 0;
     $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = false;
     $('playerTitle').textContent = item.name || 'IPTV stream';
     $('playerChannel').textContent = item.type === 'live' ? 'LIVE TV' : (item.type === 'vod' ? 'Movie' : 'Series episode');
@@ -423,17 +427,37 @@
     $('playerGuide').hidden = true; $('playerEpg').hidden = item.type !== 'live';
     $('hud').textContent = item.type === 'live' ? 'LIVE' : 'VOD';
     renderPlayerFavorite(); setOverlay('Requesting secure stream…', true, null);
+    var seq = playSeq;
     json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4'), { method: 'POST' }).then(function (d) {
-      if (current !== item) return;
+      if (current !== item || seq !== playSeq) return;
       mediaToken = d.token;
-      startPipes(d.token, item);
-    }).catch(function (e) { if (current === item) setOverlay(e.message, false, function () { playItem(item); }); });
+      startPipes(d.token, item, seq);
+    }).catch(function (e) { if (current === item && seq === playSeq) setOverlay(e.message, false, function () { playItem(item); }); });
   }
-  function startPipes(token, item) {
+  function startPipes(token, item, seq) {
     var id = token;
+    var openedAt = Date.now();
+    function scheduleLiveReconnect(reason) {
+      if (current !== item || seq !== playSeq || item.type !== 'live') {
+        stopPlayer(); setOverlay(reason || 'Stream ended or disconnected.', false, function () { playItem(item); });
+        return;
+      }
+      if (Date.now() - openedAt > 30000) reconnectAttempt = 0;
+      reconnectAttempt++;
+      if (reconnectAttempt > 20) { stopPlayer(); setOverlay('Live stream could not reconnect.', false, function () { playItem(item); }); return; }
+      var delay = Math.min(10000, 1000 * Math.min(reconnectAttempt, 5));
+      setOverlay((reason || 'Stream disconnected.') + ' Reconnecting in ' + Math.ceil(delay / 1000) + 's…', true, null);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(function () { reconnectTimer = null; if (current === item && seq === playSeq) playItem(item, { keepAttempt: true }); }, delay);
+    }
+
     audio.volume = (parseInt(volume.value, 10) || 0) / 100;
     audio.onplaying = function () { $('soundBtn').hidden = true; };
-    audio.onerror = function () { $('playerStatus').textContent = 'Audio stream unavailable; video may continue.'; };
+    audio.onended = function () { if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) { try { audio.src = '/api/live-audio?iptv=' + encodeURIComponent(token) + '&_=' + Date.now(); audio.load(); audio.play().catch(function () {}); } catch (e) {} } };
+    audio.onerror = function () {
+      if (item.type === 'live' && current === item && seq === playSeq && mediaToken === id) { $('playerStatus').textContent = 'Audio reconnecting…'; return; }
+      $('playerStatus').textContent = 'Audio stream unavailable; video may continue.';
+    };
     audio.src = '/api/live-audio?iptv=' + encodeURIComponent(token) + '&_=' + Date.now();
     audio.load(); audio.play().catch(function () { $('soundBtn').hidden = false; $('playerStatus').textContent = 'Audio autoplay was blocked.'; });
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720);
@@ -441,19 +465,19 @@
       player = new JSMpeg.Player(wsUrl, {
         canvas: $('canvas'), audio: false, streaming: true, autoplay: true, reconnectInterval: 0,
         maxBufferSize: 1024 * 1024, pauseWhenHidden: false, preserveDrawingBuffer: true,
-        onVideoDecode: function () { if (mediaToken === id) { $('overlay').hidden = true; fpsCount++; var now = Date.now(); if (now - lastFps >= 1000) { $('hud').textContent = (item.type === 'live' ? 'LIVE · ' : '') + fpsCount + ' FPS'; fpsCount = 0; lastFps = now; } } },
+        onVideoDecode: function () { if (mediaToken === id) { if (Date.now() - openedAt > 5000) reconnectAttempt = 0; $('overlay').hidden = true; fpsCount++; var now = Date.now(); if (now - lastFps >= 1000) { $('hud').textContent = (item.type === 'live' ? 'LIVE · ' : '') + fpsCount + ' FPS'; fpsCount = 0; lastFps = now; } } },
       });
       var sock = player.source && player.source.socket;
       if (sock && sock.onmessage) {
         var prev = sock.onmessage;
         sock.onmessage = function (ev) {
-          if (typeof ev.data === 'string') { try { var m = JSON.parse(ev.data); if (m.type === 'error') setOverlay(m.message || 'Stream failed', false, function () { playItem(item); }); else if (m.type === 'status') $('playerStatus').textContent = m.message || ''; } catch (e) {} }
+          if (typeof ev.data === 'string') { try { var m = JSON.parse(ev.data); if (m.type === 'error') { stopPlayer(); setOverlay(m.message || 'Stream failed', false, function () { playItem(item); }); } else if (m.type === 'status') $('playerStatus').textContent = m.message || ''; } catch (e) {} }
           return prev.call(this, ev);
         };
       }
       watch = setInterval(function () {
         var socket = player && player.source && player.source.socket;
-        if (socket && socket.readyState === 3 && mediaToken === id) { stopPlayer(); setOverlay('Stream ended or disconnected.', false, function () { playItem(item); }); }
+        if (socket && socket.readyState === 3 && mediaToken === id) { scheduleLiveReconnect('Live stream disconnected.'); }
       }, 500);
       sync = setInterval(function () {
         if (!player || !mediaToken || audio.paused) return;

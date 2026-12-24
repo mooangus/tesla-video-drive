@@ -2466,7 +2466,6 @@ function createMpeg1Job(key, source, scale) {
   const procs = [];
   const timers = [];
   let stopped = false;
-  let liveRetryAttempt = 0;
   const job = { key: key, subs: new Set(), status: '', stop: stop };
 
   function broadcastObj(obj) {
@@ -2512,7 +2511,6 @@ function createMpeg1Job(key, source, scale) {
       '-muxdelay', '0.1', '-muxpreload', '0',
       '-');
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const ffmpegStartedAt = Date.now();
     procs.push(ffmpeg);
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
@@ -2521,7 +2519,7 @@ function createMpeg1Job(key, source, scale) {
     ffmpeg.stderr.on('data', function () {});
     ffmpeg.on('error', function (e) {
       if (source.type === 'iptv' && source.live) {
-        setStatus('Live provider connection interrupted; reconnecting…');
+        try { ffmpeg.kill('SIGTERM'); } catch (err) {}
         return;
       }
       endAll('ffmpeg failed: ' + String(e.message || e).slice(0, 100));
@@ -2531,12 +2529,11 @@ function createMpeg1Job(key, source, scale) {
       if (processIndex >= 0) procs.splice(processIndex, 1);
       if (stopped) return;
       if (source.type === 'iptv' && source.live && job.subs.size) {
-        if (Date.now() - ffmpegStartedAt > 30000) liveRetryAttempt = 0;
-        liveRetryAttempt++;
-        if (liveRetryAttempt > 20) return endAll('Live IPTV stream could not reconnect');
-        const delay = Math.min(15000, 750 * Math.pow(2, Math.min(liveRetryAttempt - 1, 5)));
-        setStatus('Live provider disconnected; retrying in ' + Math.ceil(delay / 1000) + 's…');
-        timers.push(setTimeout(function () { if (!stopped && job.subs.size) startFfmpeg(streamUrl); }, delay));
+        // Close cleanly so the client can reconnect to a fresh MPEG-TS stream.
+        // Restarting ffmpeg into the same WebSocket corrupts JSMpeg playback.
+        stop();
+        broadcastObj({ type: 'status', message: 'Live stream reconnecting…' });
+        for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
         return;
       }
       stop();
@@ -2820,12 +2817,11 @@ function streamIptvAudio(req, res, token) {
   if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
   res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'no-cache, no-store' });
   const procs = [];
-  let closed = false, retryTimer = null, retryAttempt = 0;
+  let closed = false;
   const job = {
     stop: function () {
       if (closed) return;
       closed = true;
-      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
       procs.forEach(function (p) { killProc(p); });
       activeJobs.delete(job);
     },
@@ -2843,7 +2839,6 @@ function streamIptvAudio(req, res, token) {
     else args.push('-re');
     args.push('-i', session.url, '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', 'alimiter=limit=0.65:level=false:latency=true', '-f', 'mp3', '-');
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const startedAt = Date.now();
     procs.push(ffmpeg);
     ffmpeg.stdout.pipe(res, { end: false });
     ffmpeg.stderr.on('data', function () {});
@@ -2852,12 +2847,8 @@ function streamIptvAudio(req, res, token) {
       const index = procs.indexOf(ffmpeg);
       if (index >= 0) procs.splice(index, 1);
       if (closed) return;
-      if (session.type !== 'live') return finish();
-      if (Date.now() - startedAt > 30000) retryAttempt = 0;
-      retryAttempt++;
-      if (retryAttempt > 20) return finish();
-      const delay = Math.min(15000, 750 * Math.pow(2, Math.min(retryAttempt - 1, 5)));
-      retryTimer = setTimeout(function () { retryTimer = null; spawnAudio(); }, delay);
+      // End the response so the client can reopen a fresh audio stream cleanly.
+      finish();
     });
   }
   res.on('close', function () { job.stop(); });

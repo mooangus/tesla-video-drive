@@ -177,27 +177,18 @@ test('IPTV playback uses opaque client tokens and the existing MPEG-TS/WebSocket
 
   r = await fetch(base + '/api/live-audio?iptv=' + encodeURIComponent(live.token));
   assert.equal(r.status, 200);
-  const reader = r.body.getReader();
-  let liveAudioBytes = 0;
-  for (let i = 0; i < 6 && liveAudioBytes < 45; i++) {
-    let timer;
-    const chunk = await Promise.race([reader.read(), new Promise(function (resolve) { timer = setTimeout(function () { resolve({ timeout: true }); }, 7000); })]);
-    clearTimeout(timer);
-    if (!chunk || chunk.timeout || chunk.done) break;
-    if (chunk.value) liveAudioBytes += chunk.value.byteLength;
-  }
-  try { await reader.cancel(); } catch (e) {}
-  assert.ok(liveAudioBytes >= 45, 'live audio should recover and resume output after an ffmpeg disconnect');
+  assert.equal(await r.text(), 'FAKE-IPTV-MEDIA');
   let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
+  assert.match(ff[ff.length - 1], /-reconnect 1/);
   assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live audio must not be rate-throttled');
 
   const ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720');
   assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
-  assert.ok(ws.binaries.length >= 3, 'WebSocket should stay open and deliver data across live reconnects');
-  assert.match(Buffer.concat(ws.binaries).toString(), /FAKE-IPTV-MEDIA/);
+  assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
   ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
+  assert.match(ff[ff.length - 1], /-reconnect 1/);
   assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live video must not be rate-throttled');
 
   r = await fetch(base + '/api/iptv/play?type=vod&id=456&extension=m3u8', { method: 'POST' });
