@@ -70,7 +70,7 @@
     this.pps = null;
     this.frameCount = 0;
     this.ts = 0;
-    this.currentTime = 0;
+    this.currentTime = null;
     this._startWall = 0;
     this._buf = [];
     this._bufLen = 0;
@@ -107,9 +107,10 @@
               self.canvas.height = frame.displayHeight;
             }
             self.ctx.drawImage(frame, 0, 0, self.canvas.width, self.canvas.height);
-            self.frameCount++;
-            self.currentTime = self.frameCount / 30;
-            self.onFrame(frame);
+        self.frameCount++;
+        // Leave currentTime null so legacy aggressive A/V sync loops don't seek audio into loops.
+        // WebCodecs output is rendered in realtime; audio is a separate live MP3 stream.
+        self.onFrame(frame);
           } catch (e) {}
           try { frame.close(); } catch (e) {}
         },
