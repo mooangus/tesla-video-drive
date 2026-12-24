@@ -1,6 +1,9 @@
 services:
   tesla-video-drive:
-    image: ${TVD_IMAGE:-ghcr.io/mooangus/tesla-video-drive:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${TVD_IMAGE:-tesla-video-drive:latest}
     container_name: tesla-video-drive
     restart: unless-stopped
     ports:
@@ -13,8 +16,17 @@ services:
     environment:
       PORT: "8742"
       HOST: 0.0.0.0
+      # Google OAuth for YouTube account sign-in
+      GOOGLE_CLIENT_ID: "***REDACTED***"
+      GOOGLE_CLIENT_SECRET: "***REDACTED***"
+      YOUTUBE_REDIRECT_URI: "https://tesla.moo.pics/api/youtube/callback"
+      # Keep the server-side token store on the persistent volume below
+      YOUTUBE_OAUTH_STORE: /app/data/youtube-oauth.json
     volumes:
       - tesla-reports:/app/probe-reports
+      # Persists the optional YouTube OAuth token store (youtube-oauth.json)
+      - tesla-oauth:/app/data
 
 volumes:
   tesla-reports:
+  tesla-oauth:

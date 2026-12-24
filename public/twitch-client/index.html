@@ -214,21 +214,15 @@ h2{font-size:.7rem;color:#888;text-transform:uppercase;margin-bottom:4px;letter-
   $('btnSync').onclick = function () { try { na.currentTime = Math.min(na.currentTime + 2, na.duration || 999); } catch (e) {} };
   $('vol').oninput = function () { na.volume = this.value / 100; };
 
-  // OAuth token handling
-  var urlToken = null;
+  // OAuth follow import. The access token is stored by the server in an
+  // HttpOnly cookie; the page never sees it or puts it in the URL.
   (function () {
-    var p = window.location.search.substring(1).split('&');
-    for (var i = 0; i < p.length; i++) {
-      var kv = p[i].split('=');
-      if (kv[0] === 'token') urlToken = decodeURIComponent(kv[1]);
-    }
-  })();
-
-  if (urlToken) {
-    localStorage.setItem('twitch_token', urlToken);
+    try { localStorage.removeItem('twitch_token'); } catch (e) {}
+    if (!/[?&]login=success/.test(window.location.search)) return;
+    window.history.replaceState({}, '', '/twitch-client/');
     $('st').textContent = 'Login successful! Importing follows...';
     var x = new XMLHttpRequest();
-    x.open('GET', '/api/twitch/follows?token=' + encodeURIComponent(urlToken), true);
+    x.open('GET', '/api/twitch/follows', true);
     x.onload = function () {
       try {
         var d = JSON.parse(x.responseText);
@@ -240,12 +234,12 @@ h2{font-size:.7rem;color:#888;text-transform:uppercase;margin-bottom:4px;letter-
           if (n) { save(); $('st').textContent = 'Imported ' + n + ' channels!'; }
           else $('st').textContent = 'Already in your list';
           render();
-          window.history.replaceState({}, '', '/twitch-client/');
         } else $('st').textContent = 'Error: ' + (d.error || '?');
       } catch (e) { $('st').textContent = 'Error parsing response'; }
     };
+    x.onerror = function () { $('st').textContent = 'Network error importing follows'; };
     x.send();
-  }
+  })();
 
   $('add').onclick = function () { addCh($('inp').value); $('inp').value = ''; };
   $('inp').onkeydown = function (e) { if (e.key === 'Enter') $('add').click(); };

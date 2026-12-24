@@ -1,17 +1,68 @@
 const express = require('express');
 const path = require('path');
 const fs = require('fs');
+const http = require('http');
+const crypto = require('crypto');
+const { execFile, spawn } = require('child_process');
+const { WebSocketServer } = require('ws');
+
+// Load `.env` from the repo root when present, without overriding variables
+// already set in the process environment (works on Node 18+ with `npm start`).
+(function loadDotEnv() {
+  try {
+    const envFile = path.join(__dirname, '..', '.env');
+    if (!fs.existsSync(envFile)) return;
+    for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      let s = line.trim();
+      if (!s || s.startsWith('#')) continue;
+      if (s.startsWith('export ')) s = s.slice(7).trim();
+      const eq = s.indexOf('=');
+      if (eq <= 0) continue;
+      const key = s.slice(0, eq).trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+      if (Object.prototype.hasOwnProperty.call(process.env, key)) continue;
+      let value = s.slice(eq + 1).trim();
+      if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1);
+      } else {
+        const hash = value.indexOf(' #');
+        if (hash >= 0) value = value.slice(0, hash).trim();
+      }
+      process.env[key] = value;
+    }
+  } catch (e) {
+    console.error('Failed to load .env:', e.message);
+  }
+})();
 
 const app = express();
-const PORT = process.env.PORT || 8742;
-const HOST = process.env.HOST || '127.0.0.1';
+
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const PROBE_DIR = process.env.PROBE_REPORTS_DIR || path.join(__dirname, '..', 'probe-reports');
 const YT_DLP = process.env.YT_DLP || 'yt-dlp';
+const PORT = process.env.PORT != null && process.env.PORT !== '' ? parseInt(process.env.PORT, 10) || 0 : 8742;
+const HOST = process.env.HOST || '127.0.0.1';
+// Cap concurrent transcode pipelines (shared Twitch jobs, YouTube video and all
+// audio streams) so a stuck or abusive pipeline cannot exhaust the machine.
+const MAX_STREAMS = (function () { var n = parseInt(process.env.MAX_STREAMS, 10); return n > 0 ? n : 8; })();
+
+// Optional shared-secret access control. When set, every page/API/WebSocket
+// requires a session cookie obtained from /auth (or ?auth=TOKEN once).
+const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
+const AUTH_COOKIE = 'tvd_auth';
 
 // Twitch OAuth
 const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || '';
 const TWITCH_CLIENT_SECRET = process.env.TWITCH_CLIENT_SECRET || '';
 const TWITCH_REDIRECT_URI = process.env.TWITCH_REDIRECT_URI || 'http://localhost:8742/api/twitch/callback';
+const TWITCH_TOKEN_COOKIE = 'tvd_twitch';
+
+// Google OAuth (read-only YouTube account data: subscriptions, playlists, likes)
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
+const YOUTUBE_REDIRECT_URI = process.env.YOUTUBE_REDIRECT_URI || 'http://localhost:8742/api/youtube/callback';
+const YOUTUBE_OAUTH_STORE = process.env.YOUTUBE_OAUTH_STORE || path.join(__dirname, '..', 'youtube-oauth.json');
+const YOUTUBE_FEED_CHANNELS = Math.max(1, Math.min(200, parseInt(process.env.YOUTUBE_FEED_CHANNELS, 10) || 50));
 
 // YouTube (catalog browsing uses the official Data API v3 when a key is set,
 // otherwise falls back to yt-dlp search scraping — no key required)
@@ -28,27 +79,227 @@ if (!fs.existsSync(PUBLIC_DIR)) {
   fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 }
 
+// ============================================================
+// Small shared helpers
+// ============================================================
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+  });
+}
+
+function parseCookies(req) {
+  const out = {};
+  const header = req && req.headers && req.headers.cookie;
+  if (!header) return out;
+  for (const part of String(header).split(';')) {
+    const i = part.indexOf('=');
+    if (i < 0) continue;
+    const k = part.slice(0, i).trim();
+    const v = part.slice(i + 1).trim();
+    if (!k) continue;
+    try { out[k] = decodeURIComponent(v); } catch (e) { out[k] = v; }
+  }
+  return out;
+}
+
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a));
+  const bb = Buffer.from(String(b));
+  if (ba.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function isSecureReq(req) {
+  return !!(req && (req.secure || req.headers['x-forwarded-proto'] === 'https'));
+}
+
+// Only known streaming CDN hosts may be handed to ffmpeg. This keeps the
+// `?url=` playback parameter (and yt-dlp output) from being used as an SSRF
+// primitive against localhost / private networks, or to probe arbitrary hosts.
+const ALLOWED_STREAM_HOSTS = ['twitch.tv', 'ttvnw.net', 'youtube.com', 'googlevideo.com', 'ytimg.com'];
+function isAllowedStreamUrl(raw) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 2048) return false;
+  let u;
+  try { u = new URL(raw); } catch (e) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  if (u.username || u.password) return false;
+  const host = u.hostname.toLowerCase();
+  const hostOk = ALLOWED_STREAM_HOSTS.some(function (d) { return host === d || host.endsWith('.' + d); });
+  if (!hostOk) return false;
+  if (u.port && u.port !== '80' && u.port !== '443') return false;
+  return true;
+}
+
+function sanitizeChannel(v) {
+  return String(v || '').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 80);
+}
+
+// ============================================================
+// ACCESS CONTROL (optional AUTH_TOKEN)
+// ============================================================
+function authCookieValue() {
+  return crypto.createHash('sha256').update(String(AUTH_TOKEN)).digest('hex');
+}
+
+function tokenMatches(candidate) {
+  return !!AUTH_TOKEN && typeof candidate === 'string' && safeEqual(candidate, AUTH_TOKEN);
+}
+
+function isAuthed(req) {
+  if (!AUTH_TOKEN) return true;
+  const cookies = parseCookies(req);
+  if (cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
+  const headerToken = req.headers && req.headers['x-auth-token'];
+  if (typeof headerToken === 'string' && tokenMatches(headerToken)) return true;
+  return false;
+}
+
+function isAuthedUpgrade(req, authParam) {
+  if (!AUTH_TOKEN) return true;
+  const cookies = parseCookies(req);
+  if (cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
+  if (typeof authParam === 'string' && tokenMatches(authParam)) return true;
+  return false;
+}
+
+function setAuthCookie(res, req) {
+  res.append('Set-Cookie', AUTH_COOKIE + '=' + authCookieValue()
+    + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000' + (isSecureReq(req) ? '; Secure' : ''));
+}
+
+function safeNext(next) {
+  const s = typeof next === 'string' ? next : '';
+  // Only allow local, absolute-path redirects (no protocol-relative //host).
+  return /^\/(?!\/)/.test(s) ? s : '/';
+}
+
+function loginPage(next, error) {
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+    + '<meta name="theme-color" content="#0f0f0f"><title>Sign in — Tesla Video Drive</title>'
+    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;'
+    + 'background:#0a0a0f;color:#e0e0e0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}'
+    + 'form{width:min(360px,90vw);background:#0f0f1a;border:1px solid #2a2a3a;border-radius:12px;padding:24px}'
+    + 'h1{font-size:18px;margin:0 0 14px;color:#00d4ff}p{margin:0 0 12px;font-size:13px;color:#888}'
+    + 'input{width:100%;box-sizing:border-box;height:44px;padding:0 12px;border-radius:8px;border:1px solid #333;'
+    + 'background:#050510;color:#e0e0e0;font-size:16px;margin-bottom:12px}'
+    + 'button{width:100%;height:44px;border:none;border-radius:8px;background:#c00;color:#fff;font-size:15px;'
+    + 'font-weight:600;cursor:pointer}.err{background:#3a0d13;border:1px solid #7a2430;color:#f0b4bf;padding:8px 10px;'
+    + 'border-radius:8px;font-size:13px;margin-bottom:12px}</style></head><body><form method="POST" action="/auth">'
+    + '<h1>Tesla Video Drive</h1>'
+    + (error ? '<div class="err">' + escapeHtml(error) + '</div>' : '')
+    + '<p>Enter the server access token (AUTH_TOKEN).</p>'
+    + '<input type="password" name="token" autocomplete="current-password" autofocus aria-label="Access token">'
+    + '<input type="hidden" name="next" value="' + escapeHtml(safeNext(next)) + '">'
+    + '<button type="submit">Sign in</button></form></body></html>';
+}
+
+function authMiddleware(req, res, next) {
+  if (!AUTH_TOKEN) return next();
+  if (req.path === '/auth' || req.path === '/auth/') return next();
+  if (isAuthed(req)) return next();
+
+  // One-time ?auth=TOKEN login: set the cookie and strip the token from the URL.
+  if (req.method === 'GET' && req.query && typeof req.query.auth === 'string') {
+    if (tokenMatches(req.query.auth)) {
+      setAuthCookie(res, req);
+      const u = new URL(req.originalUrl, 'http://localhost');
+      u.searchParams.delete('auth');
+      const qs = u.searchParams.toString();
+      return res.redirect(302, u.pathname + (qs ? '?' + qs : '') + (u.hash || ''));
+    }
+    if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Unauthorized' });
+    return res.status(401).type('html').send(loginPage(req.originalUrl, 'Invalid access token'));
+  }
+
+  if (req.path.startsWith('/api/')) return res.status(401).json({ error: 'Unauthorized' });
+  return res.status(401).type('html').send(loginPage(req.originalUrl, ''));
+}
+
+app.get('/auth', (req, res) => {
+  if (!AUTH_TOKEN || isAuthed(req)) return res.redirect(302, safeNext(req.query.next));
+  res.type('html').send(loginPage(req.query.next, ''));
+});
+
+app.post('/auth', express.urlencoded({ extended: false, limit: '16kb' }), (req, res) => {
+  if (!AUTH_TOKEN) return res.redirect(302, safeNext(req.body && req.body.next));
+  const token = req.body && typeof req.body.token === 'string' ? req.body.token : '';
+  const target = safeNext(req.body && req.body.next);
+  if (!tokenMatches(token)) {
+    return res.status(401).type('html').send(loginPage(target, 'Incorrect access token'));
+  }
+  setAuthCookie(res, req);
+  res.redirect(302, target);
+});
+
+app.use(authMiddleware);
 app.use(express.static(PUBLIC_DIR));
 
 // ============================================================
 // PROBE: diagnostic report receiver
 // ============================================================
-app.post('/api/probe-report', express.json({ limit: '1mb' }), (req, res) => {
-  const data = req.body || {};
+app.post('/api/probe-report', express.json({ limit: '256kb', type: ['application/json', 'text/plain'] }), (req, res) => {
+  const data = req.body;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return res.status(400).json({ error: 'Report must be a JSON object' });
+  }
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const reportsDir = path.join(__dirname, '..', 'probe-reports');
-  const filename = path.join(reportsDir, `probe-${timestamp}.json`);
-  fs.mkdirSync(reportsDir, { recursive: true });
-  fs.writeFileSync(filename, JSON.stringify(data, null, 2));
-  console.log(`Probe report saved: ${filename}`);
-  res.json({ ok: true, file: filename });
+  const suffix = crypto.randomBytes(3).toString('hex');
+  const filename = path.join(PROBE_DIR, 'probe-' + timestamp + '-' + suffix + '.json');
+  try {
+    fs.mkdirSync(PROBE_DIR, { recursive: true });
+    fs.writeFileSync(filename, JSON.stringify(data, null, 2));
+  } catch (e) {
+    console.error('Failed to save probe report:', e.message);
+    return res.status(500).json({ error: 'Failed to save report' });
+  }
+  console.log('Probe report saved: probe-' + timestamp + '-' + suffix + '.json');
+  // Never expose the filesystem path to the client.
+  res.json({ ok: true });
 });
+
+// ============================================================
+// CHILD PROCESS HELPERS / JOB TRACKING
+// ============================================================
+// Every long-running transcode job registers here so it can be counted
+// against MAX_STREAMS and torn down on shutdown.
+const activeJobs = new Set();
+// Short-lived helper commands (yt-dlp metadata / resolve) tracked for cleanup.
+const helperProcs = new Set();
+
+function capacityAvailable() { return activeJobs.size < MAX_STREAMS; }
+
+function killProc(p, signal) {
+  try { p.kill(signal || 'SIGKILL'); } catch (e) {}
+}
+
+function execFileP(cmd, args, opts) {
+  return new Promise(function (resolve, reject) {
+    const options = Object.assign({ timeout: 20000, maxBuffer: 4 * 1024 * 1024, killSignal: 'SIGKILL' }, opts || {});
+    let child;
+    try {
+      child = execFile(cmd, args, options, function (err, stdout, stderr) {
+        helperProcs.delete(child);
+        if (err) {
+          const msg = lastLine(stderr) || err.message;
+          const e = new Error(msg);
+          e.code = err.code;
+          e.stderr = String(stderr || '');
+          return reject(e);
+        }
+        resolve(String(stdout || ''));
+      });
+    } catch (e) {
+      return reject(e);
+    }
+    helperProcs.add(child);
+  });
+}
 
 // ============================================================
 // YOUTUBE: catalog browsing, search, metadata
 // ============================================================
-const { execFile, spawn } = require('child_process');
-
 // Curated categories for the keyless catalog. Each maps to a YouTube search
 // sorted by view count + uploaded this week ("popular this week").
 const YT_CATEGORIES = [
@@ -69,26 +320,18 @@ const YT_CATEGORIES = [
 ];
 const YT_TRENDING = { id: 'trending', name: 'Trending', query: '' };
 const YT_MAX_DURATION = 3 * 60 * 60; // skip multi-hour mixes/streams in browse grids
+const YT_CATALOG_FETCH = 48;
 
 function isYouTubeId(s) {
   return /^[A-Za-z0-9_-]{11}$/.test(s || '');
 }
 
 function ytdlp(args, opts) {
-  return new Promise((resolve, reject) => {
-    execFile(YT_DLP, args, Object.assign({ timeout: 45000, maxBuffer: 32 * 1024 * 1024 }, opts || {}), (err, stdout, stderr) => {
-      if (err) {
-        const e = new Error(lastLine(stderr) || err.message);
-        e.code = err.code;
-        return reject(e);
-      }
-      resolve(String(stdout || ''));
-    });
-  });
+  return execFileP(YT_DLP, args, Object.assign({ timeout: 45000, maxBuffer: 32 * 1024 * 1024 }, opts || {}));
 }
 
 function lastLine(text) {
-  const lines = String(text || '').trim().split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = String(text || '').trim().split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
   return lines.length ? lines[lines.length - 1].replace(/^ERROR:\s*/i, '').slice(0, 180) : '';
 }
 
@@ -137,7 +380,7 @@ async function youtubeApi(endpoint, params) {
   const r = await fetch('https://www.googleapis.com/youtube/v3/' + endpoint + '?' + qs.toString(), {
     signal: AbortSignal.timeout(15000),
   });
-  const body = await r.json().catch(() => ({}));
+  const body = await r.json().catch(function () { return {}; });
   if (!r.ok) throw new Error((body.error && body.error.message) || ('YouTube API error ' + r.status));
   return body;
 }
@@ -147,11 +390,11 @@ async function youtubeApiSearch(query, order, publishedAfter, maxResults) {
   if (order) params.order = order;
   if (publishedAfter) params.publishedAfter = publishedAfter;
   const sr = await youtubeApi('search', params);
-  const ids = (sr.items || []).map((i) => i.id && i.id.videoId).filter(Boolean);
+  const ids = (sr.items || []).map(function (i) { return i.id && i.id.videoId; }).filter(Boolean);
   if (!ids.length) return [];
   const vr = await youtubeApi('videos', { part: 'snippet,contentDetails,statistics', id: ids.join(','), maxResults: '50' });
-  const byId = new Map((vr.items || []).map((v) => [v.id, v]));
-  return ids.map((id) => byId.get(id)).filter(Boolean).map(ytItemFromApi);
+  const byId = new Map((vr.items || []).map(function (v) { return [v.id, v]; }));
+  return ids.map(function (id) { return byId.get(id); }).filter(Boolean).map(ytItemFromApi);
 }
 
 // Small in-memory TTL cache with in-flight request dedupe
@@ -161,9 +404,9 @@ function cachedYt(key, ttlMs, fn) {
   const hit = ytCache.get(key);
   if (hit && hit.expires > now) return hit.promise;
   const promise = Promise.resolve().then(fn);
-  const entry = { expires: now + ttlMs, promise };
+  const entry = { expires: now + ttlMs, promise: promise };
   ytCache.set(key, entry);
-  promise.catch(() => { if (ytCache.get(key) === entry) ytCache.delete(key); });
+  promise.catch(function () { if (ytCache.get(key) === entry) ytCache.delete(key); });
   while (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
   return promise;
 }
@@ -178,7 +421,7 @@ function ytSource() {
 
 function dedupeItems(items) {
   const seen = new Set();
-  return items.filter((it) => {
+  return items.filter(function (it) {
     if (!it || seen.has(it.id)) return false;
     seen.add(it.id);
     return true;
@@ -187,11 +430,10 @@ function dedupeItems(items) {
 
 // Fetch enough entries per category that the first page shows 24 and "Load more"
 // can extend to 48 without another yt-dlp/API round-trip.
-const YT_CATALOG_FETCH = 48;
 function getCatalog(categoryId) {
   const cats = ytCategories();
-  const cat = cats.find((c) => c.id === categoryId) || cats[0];
-  return cachedYt('catalog:' + cat.id + ':' + ytSource(), 10 * 60 * 1000, async () => {
+  const cat = cats.find(function (c) { return c.id === categoryId; }) || cats[0];
+  return cachedYt('catalog:' + cat.id + ':' + ytSource(), 10 * 60 * 1000, async function () {
     let items;
     if (YOUTUBE_API_KEY) {
       if (cat.id === 'trending') {
@@ -207,14 +449,14 @@ function getCatalog(categoryId) {
       const url = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(cat.query) + '&sp=CAMSAhAB';
       const out = await ytdlp(YTDLP_YT_ARGS.concat(['--flat-playlist', '--dump-json', '--playlist-end', String(YT_CATALOG_FETCH), url]));
       items = parseYtdlpJsonLines(out).map(ytItem)
-        .filter((x) => x && x.duration != null && x.duration <= YT_MAX_DURATION);
+        .filter(function (x) { return x && x.duration != null && x.duration <= YT_MAX_DURATION; });
     }
     return { category: cat.id, items: dedupeItems(items).slice(0, YT_CATALOG_FETCH) };
   });
 }
 
 function searchYouTube(q) {
-  return cachedYt('search:' + q.toLowerCase() + ':' + ytSource(), 5 * 60 * 1000, async () => {
+  return cachedYt('search:' + q.toLowerCase() + ':' + ytSource(), 5 * 60 * 1000, async function () {
     let items;
     if (YOUTUBE_API_KEY) {
       items = await youtubeApiSearch(q);
@@ -227,9 +469,9 @@ function searchYouTube(q) {
 }
 
 function getYouTubeVideo(id) {
-  return cachedYt('video:' + id + ':' + ytSource(), 10 * 60 * 1000, async () => {
+  return cachedYt('video:' + id + ':' + ytSource(), 10 * 60 * 1000, async function () {
     if (YOUTUBE_API_KEY) {
-      const r = await youtubeApi('videos', { part: 'snippet,contentDetails,statistics', id });
+      const r = await youtubeApi('videos', { part: 'snippet,contentDetails,statistics', id: id });
       const v = (r.items || [])[0];
       if (!v) throw new Error('Video not found');
       return ytItemFromApi(v);
@@ -247,7 +489,7 @@ function getYouTubeVideo(id) {
   });
 }
 
-app.get('/api/youtube/catalog', async (req, res) => {
+app.get('/api/youtube/catalog', async function (req, res) {
   try {
     const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
     const limit = Math.min(YT_CATALOG_FETCH, Math.max(1, parseInt(req.query.limit, 10) || 24));
@@ -255,9 +497,9 @@ app.get('/api/youtube/catalog', async (req, res) => {
     res.json({
       source: ytSource(),
       category: data.category,
-      categories: ytCategories().map((c) => ({ id: c.id, name: c.name })),
+      categories: ytCategories().map(function (c) { return { id: c.id, name: c.name }; }),
       total: data.items.length,
-      offset,
+      offset: offset,
       items: data.items.slice(offset, offset + limit),
       hasMore: offset + limit < data.items.length,
     });
@@ -266,18 +508,18 @@ app.get('/api/youtube/catalog', async (req, res) => {
   }
 });
 
-app.get('/api/youtube/search', async (req, res) => {
+app.get('/api/youtube/search', async function (req, res) {
   const q = String(req.query.q || '').trim().slice(0, 120);
   if (!q) return res.status(400).json({ error: 'Missing search query' });
   try {
     const items = await searchYouTube(q);
-    res.json({ source: ytSource(), query: q, items });
+    res.json({ source: ytSource(), query: q, items: items });
   } catch (e) {
     res.status(502).json({ error: e.message || 'Search failed' });
   }
 });
 
-app.get('/api/youtube/video', async (req, res) => {
+app.get('/api/youtube/video', async function (req, res) {
   const id = String(req.query.id || '');
   if (!isYouTubeId(id)) return res.status(400).json({ error: 'Invalid video id' });
   try {
@@ -288,408 +530,1297 @@ app.get('/api/youtube/video', async (req, res) => {
 });
 
 // ============================================================
-// TWITCH: live check
+// YOUTUBE ACCOUNT: Google OAuth 2.0 (read-only Data API access)
+// A long-lived refresh token is stored server-side (0600 file) keyed by a
+// hash of an opaque HttpOnly session cookie. Access tokens are refreshed
+// automatically and never sent to the browser. The OAuth state is bound to
+// a short-lived HttpOnly cookie to prevent CSRF.
 // ============================================================
-app.get('/api/twitch/live', (req, res) => {
-  var ch = (req.query.channel || '').replace(/[^a-zA-Z0-9_]/g, '');
-  if (!ch) return res.json({ live: false, error: 'Missing channel' });
-  const { exec } = require('child_process');
-  exec(`${YT_DLP} --format 'best[height<=720]' -g 'https://www.twitch.tv/${ch}'`, {
-    timeout: 15000,
-  }, (err, stdout) => {
-    var live = !err && stdout && stdout.trim().length > 0;
-    res.json({ channel: ch, live: live });
-  });
-});
+const YOUTUBE_OAUTH_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
+const YOUTUBE_OAUTH_COOKIE = 'tvd_yt_session';
+const YOUTUBE_OAUTH_STATE_COOKIE = 'tvd_yt_state';
+const YOUTUBE_OAUTH_NEXT_COOKIE = 'tvd_yt_next';
+const YOUTUBE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const YOUTUBE_FEED_TTL_MS = 30 * 60 * 1000;
 
-// ============================================================
-// TWITCH: channel status (title, viewers)
-// ============================================================
-app.get('/api/twitch/status', (req, res) => {
-  const { execSync } = require('child_process');
-  const channel = (req.query.channel || '').replace(/[^a-zA-Z0-9_]/g, '');
-  if (!channel) return res.json({ error: 'Missing channel' });
-  try {
-    const out = execSync(
-      `${YT_DLP} --print "%(title)s|%(view_count)s" "https://www.twitch.tv/${channel}"`,
-      { timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] }
-    ).toString().trim();
-    const parts = out.split('|');
-    res.json({ live: true, channel, title: parts[0] || 'Live', viewers: parseInt(parts[1]) || 0 });
-  } catch (e) {
-    const stderr = e.stderr ? e.stderr.toString() : '';
-    if (stderr.includes('not currently live') || stderr.includes('offline')) {
-      res.json({ live: false, channel });
-    } else {
-      res.json({ live: false, channel, error: stderr.slice(0, 80) });
-    }
-  }
-});
+const ytOauthSessions = new Map();      // sha256(cookie) -> token record
+const ytOauthRefreshPending = new Map(); // sha256(cookie) -> refresh promise
+let ytOauthLoaded = false;
 
-// ============================================================
-// TWITCH: audio stream (MP3)
-// ============================================================
-app.get('/api/live-audio', (req, res) => {
-  if (req.query.video) return streamYouTubeAudio(req, res);
-  const { spawn, execSync } = require('child_process');
-  const channel = (req.query.channel || '').replace(/[^a-zA-Z0-9_]/g, '');
-  res.writeHead(200, {
-    'Content-Type': 'audio/mpeg',
-    'Cache-Control': 'no-cache, no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  try {
-    const streamUrl = execSync(
-      `${YT_DLP} -g --format "best[height<=720]" "https://www.twitch.tv/${channel}"`,
-      { timeout: 20000 }
-    ).toString().trim().split('\n')[0];
-    if (streamUrl && streamUrl.startsWith('http')) {
-      const ffmpeg = spawn('ffmpeg', [
-        '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
-        '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
-        '-i', streamUrl, '-vn',
-        '-fflags', 'nobuffer', '-flags', 'low_delay',
-        '-analyzeduration', '0', '-probesize', '32',
-        '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
-        '-af', 'alimiter=limit=0.65:level=false:latency=true',
-        '-f', 'mp3', '-',
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
-      ffmpeg.stdout.pipe(res);
-      ffmpeg.stderr.on('data', () => {});
-      ffmpeg.on('exit', () => { try { res.end(); } catch (e) {} });
-      req.on('close', () => ffmpeg.kill());
-    } else {
-      res.end();
-    }
-  } catch (e) {
-    res.status(500).end();
-  }
-});
-
-// ============================================================
-// YOUTUBE: audio stream (MP3)
-// yt-dlp fetches the audio-only stream to stdout, piped into ffmpeg.
-// ============================================================
-function streamYouTubeAudio(req, res) {
-  const videoId = String(req.query.video || '');
-  if (!isYouTubeId(videoId)) return res.status(400).json({ error: 'Invalid video id' });
-
-  res.writeHead(200, {
-    'Content-Type': 'audio/mpeg',
-    'Cache-Control': 'no-cache, no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-
-  let closed = false, done = false, attempt = null;
-
-  function finish() {
-    if (done) return;
-    done = true;
-    if (!closed) { try { res.end(); } catch (e) {} }
-  }
-
-  function start(withJs) {
-    if (closed) return;
-    const ytdlp = spawn(YT_DLP, (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat([
-      '-f', 'bestaudio[protocol^=http]/bestaudio/best',
-      '-o', '-', 'https://www.youtube.com/watch?v=' + videoId,
-    ]), { stdio: ['ignore', 'pipe', 'pipe'] });
-    // No -re here: let ffmpeg push audio to the browser as fast as it arrives.
-    // The browser buffers ahead and plays at 1x, and this fills Chrome's initial
-    // (~5s) media buffer in well under a second instead of 5 real seconds.
-    const ffmpeg = spawn('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error',
-      '-i', 'pipe:0', '-vn',
-      '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
-      '-af', 'alimiter=limit=0.65:level=false:latency=true',
-      '-f', 'mp3', '-',
-    ], { stdio: ['pipe', 'pipe', 'pipe'] });
-    attempt = { ytdlp: ytdlp, ffmpeg: ffmpeg };
-    let produced = false;
-
-    ytdlp.stdout.pipe(ffmpeg.stdin);
-    ffmpeg.stdin.on('error', () => {});
-    ytdlp.stdout.on('error', () => {});
-    ytdlp.stderr.resume();
-    ffmpeg.stderr.resume();
-    ffmpeg.stdout.on('data', (chunk) => {
-      produced = true;
-      if (!closed) res.write(chunk);
-    });
-    ytdlp.on('error', () => { try { ytdlp.kill('SIGKILL'); } catch (e) {} });
-    ffmpeg.on('error', finish);
-    ffmpeg.on('close', () => {
-      if (closed || attempt.ffmpeg !== ffmpeg) return;
-      if (!produced && !withJs) {
-        // Fast attempt produced no audio: retry with the JS challenge solver
-        try { ytdlp.kill('SIGKILL'); } catch (e) {}
-        start(true);
-        return;
-      }
-      finish();
-    });
-  }
-
-  res.on('close', () => {
-    closed = true;
-    if (attempt) {
-      try { attempt.ffmpeg.kill('SIGKILL'); } catch (e) {}
-      try { attempt.ytdlp.kill('SIGKILL'); } catch (e) {}
-    }
-  });
-
-  start(false);
+function hashOpaque(value) {
+  return crypto.createHash('sha256').update(String(value)).digest('hex');
 }
 
-// ============================================================
-// TWITCH: OAuth login
-// ============================================================
-app.get('/api/twitch/login', (req, res) => {
-  if (!TWITCH_CLIENT_ID) {
-    return res.send(`<html><body style="background:#0a0a0f;color:#e0e0e0;font-family:sans-serif;padding:20px;">
-      <h1 style="color:#9146ff;">Twitch Login</h1>
-      <p>Set <b>TWITCH_CLIENT_ID</b> and <b>TWITCH_CLIENT_SECRET</b> in your .env file.</p>
-      <ol>
-        <li>Go to <a href="https://dev.twitch.tv/console/apps" style="color:#9146ff;">dev.twitch.tv</a></li>
-        <li>Register an Application (redirect URI: <b>${TWITCH_REDIRECT_URI}</b>)</li>
-        <li>Copy Client ID and Client Secret into .env</li>
-      </ol>
-      <p style="color:#888;">No payment info required — it's free.</p>
-    </body></html>`);
+function tokenExpiryMs(expiresIn) {
+  const n = parseInt(expiresIn, 10);
+  return (isFinite(n) && n >= 0 ? n : 3600) * 1000;
+}
+
+function loadYouTubeOAuthStore() {
+  if (ytOauthLoaded) return;
+  ytOauthLoaded = true;
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(YOUTUBE_OAUTH_STORE, 'utf8'));
+  } catch (e) {
+    return;
   }
-  var url = 'https://id.twitch.tv/oauth2/authorize'
-    + '?client_id=' + TWITCH_CLIENT_ID
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  const now = Date.now();
+  Object.keys(data).forEach(function (key) {
+    const rec = data[key];
+    if (!rec || typeof rec !== 'object' || typeof rec.refreshToken !== 'string' || !rec.refreshToken) return;
+    if (rec.createdAt && now - rec.createdAt > YOUTUBE_SESSION_TTL_MS) return;
+    ytOauthSessions.set(key, rec);
+  });
+}
+
+function saveYouTubeOAuthStore() {
+  try {
+    fs.mkdirSync(path.dirname(YOUTUBE_OAUTH_STORE), { recursive: true });
+    const out = {};
+    ytOauthSessions.forEach(function (rec, key) { out[key] = rec; });
+    const tmp = YOUTUBE_OAUTH_STORE + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+    fs.renameSync(tmp, YOUTUBE_OAUTH_STORE);
+    try { fs.chmodSync(YOUTUBE_OAUTH_STORE, 0o600); } catch (e) {}
+  } catch (e) {
+    console.error('Failed to save YouTube OAuth store:', e.message);
+  }
+}
+
+function pruneYouTubeOAuthSessions() {
+  const now = Date.now();
+  ytOauthSessions.forEach(function (rec, key) {
+    if (!rec || (rec.createdAt && now - rec.createdAt > YOUTUBE_SESSION_TTL_MS)) ytOauthSessions.delete(key);
+  });
+  while (ytOauthSessions.size > 50) ytOauthSessions.delete(ytOauthSessions.keys().next().value);
+}
+
+function appendOAuthCookie(res, name, value, maxAgeSec, req) {
+  res.append('Set-Cookie', name + '=' + value
+    + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + maxAgeSec
+    + (isSecureReq(req) ? '; Secure' : ''));
+}
+
+function setYouTubeSessionCookie(res, req, token) {
+  appendOAuthCookie(res, YOUTUBE_OAUTH_COOKIE, token, Math.floor(YOUTUBE_SESSION_TTL_MS / 1000), req);
+}
+
+function clearYouTubeSessionCookie(res, req) {
+  appendOAuthCookie(res, YOUTUBE_OAUTH_COOKIE, '', 0, req);
+}
+
+function clearYouTubeOAuthFlowCookies(res, req) {
+  appendOAuthCookie(res, YOUTUBE_OAUTH_STATE_COOKIE, '', 0, req);
+  appendOAuthCookie(res, YOUTUBE_OAUTH_NEXT_COOKIE, '', 0, req);
+}
+
+function getYouTubeSession(req) {
+  loadYouTubeOAuthStore();
+  const token = parseCookies(req)[YOUTUBE_OAUTH_COOKIE];
+  if (!token) return null;
+  const key = hashOpaque(token);
+  const record = ytOauthSessions.get(key);
+  if (!record) return null;
+  if (record.createdAt && Date.now() - record.createdAt > YOUTUBE_SESSION_TTL_MS) {
+    ytOauthSessions.delete(key);
+    saveYouTubeOAuthStore();
+    return null;
+  }
+  return { key: key, record: record };
+}
+
+function deleteYouTubeSessionByKey(key) {
+  if (ytOauthSessions.delete(key)) saveYouTubeOAuthStore();
+}
+
+async function refreshYouTubeAccessToken(session, force) {
+  const rec = session.record;
+  if (!force && rec.accessToken && rec.expiresAt && rec.expiresAt > Date.now() + 60000) {
+    return rec.accessToken;
+  }
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    const e = new Error('YouTube sign-in is not configured (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)');
+    e.httpStatus = 503;
+    throw e;
+  }
+  if (!rec.refreshToken) {
+    const e = new Error('YouTube login expired \u2014 sign in again');
+    e.invalidGrant = true;
+    throw e;
+  }
+  const pending = ytOauthRefreshPending.get(session.key);
+  if (pending) return pending;
+
+  const self = (async function () {
+    const body = new URLSearchParams({
+      client_id: GOOGLE_CLIENT_ID,
+      client_secret: GOOGLE_CLIENT_SECRET,
+      refresh_token: rec.refreshToken,
+      grant_type: 'refresh_token',
+    });
+    let r;
+    try {
+      r = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      const err = new Error('Google token refresh request failed');
+      err.httpStatus = 502;
+      throw err;
+    }
+    const data = await r.json().catch(function () { return {}; });
+    if (!r.ok || !data.access_token) {
+      const msg = data.error_description || data.error || ('Google token refresh failed (' + r.status + ')');
+      const e = new Error(String(msg).slice(0, 180));
+      e.invalidGrant = r.status === 400 && (data.error === 'invalid_grant' || /invalid_grant/.test(String(data.error || '')));
+      e.httpStatus = e.invalidGrant ? 401 : 502;
+      throw e;
+    }
+    rec.accessToken = data.access_token;
+    rec.expiresAt = Date.now() + tokenExpiryMs(data.expires_in);
+    rec.updatedAt = Date.now();
+    if (data.refresh_token) rec.refreshToken = data.refresh_token;
+    if (data.scope) rec.scope = data.scope;
+    saveYouTubeOAuthStore();
+    return rec.accessToken;
+  })();
+
+  ytOauthRefreshPending.set(session.key, self);
+  try {
+    return await self;
+  } finally {
+    if (ytOauthRefreshPending.get(session.key) === self) ytOauthRefreshPending.delete(session.key);
+  }
+}
+
+async function youtubeOAuthApi(session, endpoint, params) {
+  let attempt = 0;
+  while (true) {
+    let token;
+    try {
+      token = await refreshYouTubeAccessToken(session, attempt > 0);
+    } catch (e) {
+      if (e.invalidGrant) {
+        deleteYouTubeSessionByKey(session.key);
+        const err = new Error('YouTube login expired \u2014 sign in again');
+        err.httpStatus = 401;
+        err.clearSessionCookie = true;
+        throw err;
+      }
+      throw e;
+    }
+    const qs = params instanceof URLSearchParams ? params : new URLSearchParams(params || {});
+    let r;
+    try {
+      r = await fetch('https://www.googleapis.com/youtube/v3/' + endpoint + (qs.toString() ? '?' + qs.toString() : ''), {
+        headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      const err = new Error('YouTube API request failed');
+      err.httpStatus = 502;
+      throw err;
+    }
+    const body = await r.json().catch(function () { return {}; });
+    if (r.status === 401 && attempt === 0) {
+      attempt++;
+      continue;
+    }
+    if (r.status === 401) {
+      deleteYouTubeSessionByKey(session.key);
+      const err = new Error('YouTube login expired \u2014 sign in again');
+      err.httpStatus = 401;
+      err.clearSessionCookie = true;
+      throw err;
+    }
+    if (!r.ok) {
+      const err = new Error((body && body.error && body.error.message) || ('YouTube API error ' + r.status));
+      err.httpStatus = 502;
+      err.googleStatus = r.status;
+      throw err;
+    }
+    return body;
+  }
+}
+
+function sendYouTubeError(req, res, e) {
+  if (e && e.clearSessionCookie) clearYouTubeSessionCookie(res, req);
+  if (res.headersSent) return;
+  res.status((e && e.httpStatus) || 502).json({ error: lastLine(e && e.message) || 'YouTube request failed' });
+}
+
+async function youtubeSessionOr401(req, res) {
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    res.status(503).json({ error: 'YouTube sign-in is not configured (set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)' });
+    return null;
+  }
+  const session = getYouTubeSession(req);
+  if (!session) {
+    res.status(401).json({ error: 'Not signed in to YouTube' });
+    return null;
+  }
+  return session;
+}
+
+function ytSnippetThumbnail(snippet) {
+  const t = (snippet && snippet.thumbnails) || {};
+  const best = t.high || t.medium || t.default || t.standard || t.maxres;
+  return best && best.url ? String(best.url) : '';
+}
+
+function youtubeSubscriptionFromApi(s) {
+  const sn = s.snippet || {};
+  const id = (sn.resourceId && sn.resourceId.channelId) || '';
+  if (!id) return null;
+  return {
+    id: id,
+    title: sn.title || id,
+    description: sn.description || '',
+    thumbnail: ytSnippetThumbnail(sn),
+  };
+}
+
+function youtubePlaylistFromApi(p) {
+  const sn = p.snippet || {};
+  const cd = p.contentDetails || {};
+  return {
+    id: p.id,
+    title: sn.title || p.id,
+    description: sn.description || '',
+    channel: sn.channelTitle || '',
+    thumbnail: ytSnippetThumbnail(sn),
+    itemCount: typeof cd.itemCount === 'number' ? cd.itemCount : (parseInt(cd.itemCount, 10) || 0),
+    publishedAt: sn.publishedAt || '',
+  };
+}
+
+async function youtubeSubscriptionsPage(session, opts) {
+  opts = opts || {};
+  const max = Math.max(1, Math.min(50, parseInt(opts.maxResults, 10) || 50));
+  const params = { part: 'snippet', mine: 'true', maxResults: String(max), order: 'alphabetical' };
+  if (opts.pageToken) params.pageToken = String(opts.pageToken);
+  const body = await youtubeOAuthApi(session, 'subscriptions', params);
+  const items = (body.items || []).map(youtubeSubscriptionFromApi).filter(Boolean);
+  return {
+    items: items,
+    nextPageToken: body.nextPageToken || null,
+    total: (body.pageInfo && body.pageInfo.totalResults) || items.length,
+  };
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const i = next++;
+      try { out[i] = await fn(items[i], i); } catch (e) { out[i] = null; }
+    }
+  }
+  const workers = [];
+  for (let i = 0; i < Math.min(limit, items.length); i++) workers.push(worker());
+  await Promise.all(workers);
+  return out;
+}
+
+async function fetchYouTubeFeed(session) {
+  const subs = await youtubeSubscriptionsPage(session, { maxResults: YOUTUBE_FEED_CHANNELS });
+  const channels = subs.items;
+  const uploads = {};
+  if (channels.length) {
+    const chBody = await youtubeOAuthApi(session, 'channels', {
+      part: 'contentDetails',
+      id: channels.map(function (c) { return c.id; }).join(','),
+    });
+    (chBody.items || []).forEach(function (ch) {
+      const u = ch.contentDetails && ch.contentDetails.relatedPlaylists && ch.contentDetails.relatedPlaylists.uploads;
+      if (u) uploads[ch.id] = u;
+    });
+  }
+  const channelTitle = {};
+  channels.forEach(function (c) {
+    channelTitle[c.id] = c.title || '';
+    if (!uploads[c.id] && /^UC/.test(c.id)) uploads[c.id] = 'UU' + c.id.slice(2);
+  });
+  const playlists = channels.map(function (c) {
+    return { channelId: c.id, playlistId: uploads[c.id] };
+  }).filter(function (x) { return !!x.playlistId; });
+
+  const lists = await mapLimit(playlists, 6, async function (p) {
+    const body = await youtubeOAuthApi(session, 'playlistItems', {
+      part: 'snippet,contentDetails',
+      playlistId: p.playlistId,
+      maxResults: '2',
+    });
+    return (body.items || []).map(function (it) {
+      const vid = (it.contentDetails && it.contentDetails.videoId) || '';
+      const sn = it.snippet || {};
+      return {
+        id: vid,
+        title: sn.title || '',
+        channel: sn.videoOwnerChannelTitle || sn.channelTitle || channelTitle[p.channelId] || '',
+        publishedAt: sn.publishedAt || '',
+        thumbnail: ytSnippetThumbnail(sn),
+      };
+    }).filter(function (x) { return isYouTubeId(x.id); });
+  });
+
+  const seen = new Set();
+  const candidates = [];
+  lists.forEach(function (list) {
+    (list || []).forEach(function (it) {
+      if (seen.has(it.id)) return;
+      seen.add(it.id);
+      candidates.push(it);
+    });
+  });
+  candidates.sort(function (a, b) { return String(b.publishedAt).localeCompare(String(a.publishedAt)); });
+  const top = candidates.slice(0, 48);
+  const detailById = new Map();
+  for (let i = 0; i < top.length; i += 50) {
+    const chunk = top.slice(i, i + 50);
+    const body = await youtubeOAuthApi(session, 'videos', {
+      part: 'snippet,contentDetails,statistics',
+      id: chunk.map(function (x) { return x.id; }).join(','),
+    });
+    (body.items || []).forEach(function (v) {
+      const item = ytItemFromApi(v);
+      if (item) detailById.set(item.id, item);
+    });
+  }
+  const items = top.map(function (c) {
+    const d = detailById.get(c.id);
+    const item = d ? Object.assign({}, d) : { id: c.id, title: c.title || c.id, channel: c.channel || '', duration: null, views: null };
+    if (!item.channel) item.channel = c.channel || '';
+    item.publishedAt = c.publishedAt;
+    return item;
+  }).filter(function (it) { return it.duration != null && it.duration > 0 && it.duration <= YT_MAX_DURATION; });
+
+  return {
+    items: items,
+    channels: channels.length,
+    truncated: !!subs.nextPageToken || subs.total > channels.length,
+  };
+}
+
+function youtubeOAuthSetupPage() {
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>YouTube sign-in setup</title>'
+    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0f;color:#e0e0e0;'
+    + 'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}main{width:min(560px,92vw);background:#0f0f1a;border:1px solid #2a2a3a;'
+    + 'border-radius:12px;padding:24px;line-height:1.5}h1{font-size:20px;margin:0 0 12px;color:#f00}p,li{font-size:14px;color:#ccc}'
+    + 'code{background:#1c1c2b;padding:2px 6px;border-radius:4px;color:#fff;word-break:break-all}a{color:#ff6b6b}</style></head><body><main>'
+    + '<h1>YouTube sign-in setup</h1>'
+    + '<p>Google OAuth is not configured. Set <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> in your <code>.env</code> file, then restart the server.</p>'
+    + '<ol>'
+    + '<li>Open <a href="https://console.cloud.google.com/" rel="noopener">Google Cloud Console</a> and create/select a project.</li>'
+    + '<li>Enable <b>YouTube Data API v3</b> (APIs &amp; Services &rarr; Library).</li>'
+    + '<li>Configure the OAuth consent screen (External), add scope <code>' + YOUTUBE_OAUTH_SCOPE + '</code>, and add your Google account as a test user (or publish the app).</li>'
+    + '<li>Create an OAuth client ID of type <b>Web application</b> with authorized redirect URI <code>' + escapeHtml(YOUTUBE_REDIRECT_URI) + '</code>.</li>'
+    + '<li>Add <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code> and <code>YOUTUBE_REDIRECT_URI</code> to <code>.env</code>, restart, and reload this page.</li>'
+    + '</ol>'
+    + '<p style="color:#888">Non-localhost redirect URIs must use HTTPS (put the server behind an HTTPS reverse proxy).</p>'
+    + '<p><a href="/youtube/">Back to YouTube</a></p></main></body></html>';
+}
+
+function oauthMessagePage(title, message) {
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + '</title>'
+    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0f;color:#e0e0e0;'
+    + 'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}main{width:min(480px,92vw);background:#0f0f1a;border:1px solid #2a2a3a;'
+    + 'border-radius:12px;padding:24px;line-height:1.5}h1{font-size:18px;margin:0 0 10px;color:#f00}p{font-size:14px;color:#ccc}a{color:#ff6b6b}</style></head><body><main>'
+    + '<h1>' + escapeHtml(title) + '</h1><p>' + escapeHtml(message) + '</p>'
+    + '<p><a href="/youtube/">Back to YouTube</a></p></main></body></html>';
+}
+
+app.get('/api/youtube/login', function (req, res) {
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return res.type('html').send(youtubeOAuthSetupPage());
+  }
+  const state = crypto.randomBytes(24).toString('hex');
+  const next = safeNext(typeof req.query.next === 'string' && req.query.next ? req.query.next : '/youtube/?youtube_login=success');
+  appendOAuthCookie(res, YOUTUBE_OAUTH_STATE_COOKIE, state, 600, req);
+  appendOAuthCookie(res, YOUTUBE_OAUTH_NEXT_COOKIE, encodeURIComponent(next), 600, req);
+  const qs = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: YOUTUBE_REDIRECT_URI,
+    response_type: 'code',
+    scope: YOUTUBE_OAUTH_SCOPE,
+    access_type: 'offline',
+    include_granted_scopes: 'true',
+    prompt: 'consent',
+    state: state,
+  });
+  res.redirect(302, 'https://accounts.google.com/o/oauth2/v2/auth?' + qs.toString());
+});
+
+app.get('/api/youtube/callback', async function (req, res) {
+  const cookies = parseCookies(req);
+  const expectedState = cookies[YOUTUBE_OAUTH_STATE_COOKIE] || '';
+  const next = safeNext(cookies[YOUTUBE_OAUTH_NEXT_COOKIE] || '/youtube/?youtube_login=success');
+  clearYouTubeOAuthFlowCookies(res, req);
+
+  if (req.query.error) {
+    const msg = req.query.error === 'access_denied'
+      ? 'Sign-in was cancelled or access was denied.'
+      : 'Google sign-in failed. Please try again.';
+    return res.status(400).type('html').send(oauthMessagePage('YouTube sign-in cancelled', msg));
+  }
+  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
+    return res.status(500).type('html').send(oauthMessagePage('YouTube sign-in not configured',
+      'Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your .env file and restart the server.'));
+  }
+  const state = String(req.query.state || '');
+  if (!expectedState || !state || !safeEqual(expectedState, state)) {
+    return res.status(400).type('html').send(oauthMessagePage('YouTube sign-in expired',
+      'The sign-in request expired or was invalid. Go back and try again.'));
+  }
+  const code = String(req.query.code || '');
+  if (!code) {
+    return res.status(400).type('html').send(oauthMessagePage('YouTube sign-in failed', 'Missing authorization code.'));
+  }
+  try {
+    const body = new URLSearchParams({
+      client_id: GOOGLE_CLIENT_ID,
+      client_secret: GOOGLE_CLIENT_SECRET,
+      code: code,
+      grant_type: 'authorization_code',
+      redirect_uri: YOUTUBE_REDIRECT_URI,
+    });
+    const r = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(15000),
+    });
+    const token = await r.json().catch(function () { return {}; });
+    if (!r.ok || !token.access_token) {
+      return res.status(502).type('html').send(oauthMessagePage('YouTube sign-in failed',
+        'Google rejected the sign-in request. Check the OAuth client configuration and try again.'));
+    }
+    if (!token.refresh_token) {
+      return res.status(502).type('html').send(oauthMessagePage('YouTube sign-in failed',
+        'Google did not return a refresh token. Try again and approve offline access.'));
+    }
+
+    const user = { id: '', title: 'YouTube account', thumbnail: '' };
+    try {
+      const chRes = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+        headers: { Authorization: 'Bearer ' + token.access_token, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15000),
+      });
+      const ch = await chRes.json().catch(function () { return {}; });
+      const item = ch && ch.items && ch.items[0];
+      if (item) {
+        const sn = item.snippet || {};
+        user.id = item.id || '';
+        user.title = sn.title || 'YouTube account';
+        user.thumbnail = ytSnippetThumbnail(sn);
+      }
+    } catch (e) { /* profile is optional; data endpoints still work */ }
+
+    loadYouTubeOAuthStore();
+    pruneYouTubeOAuthSessions();
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    const key = hashOpaque(sessionToken);
+    const now = Date.now();
+    ytOauthSessions.set(key, {
+      refreshToken: token.refresh_token,
+      accessToken: token.access_token,
+      expiresAt: now + tokenExpiryMs(token.expires_in),
+      scope: token.scope || YOUTUBE_OAUTH_SCOPE,
+      user: user,
+      createdAt: now,
+      updatedAt: now,
+    });
+    saveYouTubeOAuthStore();
+    setYouTubeSessionCookie(res, req, sessionToken);
+    res.redirect(302, next);
+  } catch (e) {
+    res.status(502).type('html').send(oauthMessagePage('YouTube sign-in failed',
+      'Could not reach Google to complete sign-in. Please try again.'));
+  }
+});
+
+app.post('/api/youtube/logout', function (req, res) {
+  const session = getYouTubeSession(req);
+  if (session) deleteYouTubeSessionByKey(session.key);
+  clearYouTubeSessionCookie(res, req);
+  res.json({ ok: true });
+});
+
+app.get('/api/youtube/account', async function (req, res) {
+  const configured = !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
+  if (!configured) return res.json({ configured: false, loggedIn: false });
+  const session = getYouTubeSession(req);
+  if (!session) return res.json({ configured: true, loggedIn: false });
+  try {
+    await refreshYouTubeAccessToken(session);
+    res.json({ configured: true, loggedIn: true, user: session.record.user || null });
+  } catch (e) {
+    if (e.invalidGrant) {
+      deleteYouTubeSessionByKey(session.key);
+      clearYouTubeSessionCookie(res, req);
+      return res.json({ configured: true, loggedIn: false, expired: true });
+    }
+    res.json({ configured: true, loggedIn: true, user: session.record.user || null, warning: 'token refresh failed' });
+  }
+});
+
+app.get('/api/youtube/subscriptions', async function (req, res) {
+  const session = await youtubeSessionOr401(req, res);
+  if (!session) return;
+  try {
+    const pageToken = String(req.query.pageToken || '');
+    const maxResults = String(req.query.maxResults || '');
+    const data = await cachedYt('yt-account:subs:' + session.key + ':' + pageToken + ':' + maxResults, 10 * 60 * 1000, function () {
+      return youtubeSubscriptionsPage(session, { pageToken: pageToken, maxResults: maxResults });
+    });
+    res.json(Object.assign({ source: 'youtube-api' }, data));
+  } catch (e) {
+    sendYouTubeError(req, res, e);
+  }
+});
+
+app.get('/api/youtube/subscriptions/videos', async function (req, res) {
+  const session = await youtubeSessionOr401(req, res);
+  if (!session) return;
+  try {
+    const data = await cachedYt('yt-account:feed:' + session.key + ':' + YOUTUBE_FEED_CHANNELS, YOUTUBE_FEED_TTL_MS, function () {
+      return fetchYouTubeFeed(session);
+    });
+    res.json(Object.assign({ source: 'youtube-api', total: data.items.length }, data));
+  } catch (e) {
+    sendYouTubeError(req, res, e);
+  }
+});
+
+app.get('/api/youtube/playlists', async function (req, res) {
+  const session = await youtubeSessionOr401(req, res);
+  if (!session) return;
+  try {
+    const data = await cachedYt('yt-account:playlists:' + session.key, 5 * 60 * 1000, async function () {
+      const body = await youtubeOAuthApi(session, 'playlists', { part: 'snippet,contentDetails', mine: 'true', maxResults: '50' });
+      const items = (body.items || []).map(youtubePlaylistFromApi).filter(function (p) { return !!p.id; });
+      return {
+        items: items,
+        total: (body.pageInfo && body.pageInfo.totalResults) || items.length,
+        nextPageToken: body.nextPageToken || null,
+      };
+    });
+    res.json(Object.assign({ source: 'youtube-api' }, data));
+  } catch (e) {
+    sendYouTubeError(req, res, e);
+  }
+});
+
+app.get('/api/youtube/playlist', async function (req, res) {
+  const playlistId = String(req.query.playlistId || req.query.id || '');
+  if (!/^[A-Za-z0-9_-]{2,64}$/.test(playlistId)) return res.status(400).json({ error: 'Invalid playlist id' });
+  const session = await youtubeSessionOr401(req, res);
+  if (!session) return;
+  try {
+    const data = await cachedYt('yt-account:playlist:' + session.key + ':' + playlistId, 5 * 60 * 1000, async function () {
+      const body = await youtubeOAuthApi(session, 'playlistItems', {
+        part: 'snippet,contentDetails', playlistId: playlistId, maxResults: '50',
+      });
+      const entries = (body.items || []).map(function (it) {
+        return {
+          id: (it.contentDetails && it.contentDetails.videoId) || '',
+          publishedAt: (it.snippet && it.snippet.publishedAt) || '',
+        };
+      }).filter(function (x) { return isYouTubeId(x.id); });
+      const details = new Map();
+      for (let i = 0; i < entries.length; i += 50) {
+        const chunk = entries.slice(i, i + 50);
+        const vb = await youtubeOAuthApi(session, 'videos', {
+          part: 'snippet,contentDetails,statistics',
+          id: chunk.map(function (x) { return x.id; }).join(','),
+        });
+        (vb.items || []).forEach(function (v) {
+          const item = ytItemFromApi(v);
+          if (item) details.set(item.id, item);
+        });
+      }
+      const items = [];
+      const seen = new Set();
+      entries.forEach(function (entry) {
+        if (seen.has(entry.id)) return;
+        seen.add(entry.id);
+        const detail = details.get(entry.id);
+        if (detail) {
+          detail.publishedAt = entry.publishedAt;
+          items.push(detail);
+        }
+      });
+      return {
+        playlistId: playlistId,
+        items: items,
+        total: (body.pageInfo && body.pageInfo.totalResults) || items.length,
+        nextPageToken: body.nextPageToken || null,
+      };
+    });
+    res.json(Object.assign({ source: 'youtube-api' }, data));
+  } catch (e) {
+    sendYouTubeError(req, res, e);
+  }
+});
+
+app.get('/api/youtube/liked', async function (req, res) {
+  const session = await youtubeSessionOr401(req, res);
+  if (!session) return;
+  try {
+    const data = await cachedYt('yt-account:liked:' + session.key, 5 * 60 * 1000, async function () {
+      const body = await youtubeOAuthApi(session, 'videos', {
+        part: 'snippet,contentDetails,statistics', myRating: 'like', maxResults: '50',
+      });
+      const items = (body.items || []).map(ytItemFromApi).filter(function (x) { return x && isYouTubeId(x.id); });
+      return {
+        items: items,
+        total: (body.pageInfo && body.pageInfo.totalResults) || items.length,
+        nextPageToken: body.nextPageToken || null,
+      };
+    });
+    res.json(Object.assign({ source: 'youtube-api' }, data));
+  } catch (e) {
+    sendYouTubeError(req, res, e);
+  }
+});
+
+// ============================================================
+// TWITCH: live check / channel status (async, no shell interpolation)
+// ============================================================
+app.get('/api/twitch/live', async function (req, res) {
+  const ch = sanitizeChannel(req.query.channel || '');
+  if (!ch) return res.json({ live: false, error: 'Missing channel' });
+  try {
+    const out = await execFileP(YT_DLP, ['--format', 'best[height<=720]', '-g', 'https://www.twitch.tv/' + ch], { timeout: 15000 });
+    res.json({ channel: ch, live: out.trim().length > 0 });
+  } catch (e) {
+    res.json({ channel: ch, live: false });
+  }
+});
+
+app.get('/api/twitch/status', async function (req, res) {
+  const channel = sanitizeChannel(req.query.channel || '');
+  if (!channel) return res.json({ error: 'Missing channel' });
+  try {
+    const out = await execFileP(YT_DLP, ['--print', '%(title)s|%(view_count)s', 'https://www.twitch.tv/' + channel], { timeout: 15000 });
+    const parts = out.trim().split('|');
+    res.json({ live: true, channel: channel, title: parts[0] || 'Live', viewers: parseInt(parts[1], 10) || 0 });
+  } catch (e) {
+    if (/not currently live|offline/i.test(e.stderr || '')) return res.json({ live: false, channel: channel });
+    res.json({ live: false, channel: channel, error: String(e.stderr || e.message || '').slice(0, 80) });
+  }
+});
+
+// ============================================================
+// TWITCH: OAuth login / callback / follows
+// The access token is kept in an HttpOnly cookie set by the callback; it is
+// never placed in a redirect URL, localStorage, or any readable location.
+// ============================================================
+function setTwitchCookie(res, req, token) {
+  res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=' + encodeURIComponent(token)
+    + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + (60 * 60 * 24 * 30)
+    + (isSecureReq(req) ? '; Secure' : ''));
+}
+
+function clearTwitchCookie(res, req) {
+  res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+    + (isSecureReq(req) ? '; Secure' : ''));
+}
+
+app.get('/api/twitch/login', function (req, res) {
+  if (!TWITCH_CLIENT_ID) {
+    return res.send('<html><body style="background:#0a0a0f;color:#e0e0e0;font-family:sans-serif;padding:20px;">'
+      + '<h1 style="color:#9146ff;">Twitch Login</h1>'
+      + '<p>Set <b>TWITCH_CLIENT_ID</b> and <b>TWITCH_CLIENT_SECRET</b> in your .env file.</p><ol>'
+      + '<li>Go to <a href="https://dev.twitch.tv/console/apps" style="color:#9146ff;">dev.twitch.tv</a></li>'
+      + '<li>Register an Application (redirect URI: <b>' + escapeHtml(TWITCH_REDIRECT_URI) + '</b>)</li>'
+      + '<li>Copy Client ID and Client Secret into .env</li></ol>'
+      + '<p style="color:#888;">No payment info required — it\'s free.</p></body></html>');
+  }
+  const url = 'https://id.twitch.tv/oauth2/authorize'
+    + '?client_id=' + encodeURIComponent(TWITCH_CLIENT_ID)
     + '&redirect_uri=' + encodeURIComponent(TWITCH_REDIRECT_URI)
     + '&response_type=code'
     + '&scope=user:read:follows';
   res.redirect(url);
 });
 
-// ============================================================
-// TWITCH: OAuth callback
-// ============================================================
-app.get('/api/twitch/callback', (req, res) => {
-  var code = req.query.code;
+app.get('/api/twitch/callback', async function (req, res) {
+  const code = req.query.code;
   if (!code) return res.status(400).send('Missing code');
-  const https = require('https');
-  var data = 'client_id=' + TWITCH_CLIENT_ID
-    + '&client_secret=' + TWITCH_CLIENT_SECRET
-    + '&code=' + encodeURIComponent(code)
-    + '&grant_type=authorization_code'
-    + '&redirect_uri=' + encodeURIComponent(TWITCH_REDIRECT_URI);
-  var req2 = https.request({
-    hostname: 'id.twitch.tv',
-    method: 'POST',
-    path: '/oauth2/token',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-  }, (res2) => {
-    var body = '';
-    res2.on('data', (chunk) => body += chunk);
-    res2.on('end', () => {
-      try {
-        var token = JSON.parse(body);
-        if (token.access_token) {
-          res.redirect('/twitch-client/?token=' + token.access_token + '&login=success');
-        } else {
-          res.send('OAuth error: ' + JSON.stringify(token));
-        }
-      } catch (e) {
-        res.send('Parse error: ' + body);
-      }
+  if (!TWITCH_CLIENT_ID || !TWITCH_CLIENT_SECRET) {
+    return res.status(500).send('Twitch OAuth is not configured (set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET)');
+  }
+  try {
+    const body = new URLSearchParams({
+      client_id: TWITCH_CLIENT_ID,
+      client_secret: TWITCH_CLIENT_SECRET,
+      code: String(code),
+      grant_type: 'authorization_code',
+      redirect_uri: TWITCH_REDIRECT_URI,
     });
-  });
-  req2.write(data);
-  req2.end();
-});
-
-// ============================================================
-// TWITCH: followed channels
-// ============================================================
-app.get('/api/twitch/follows', (req, res) => {
-  var token = req.query.token;
-  if (!token) return res.json({ error: 'Missing token' });
-  const https = require('https');
-  https.get({
-    hostname: 'api.twitch.tv',
-    path: '/helix/users',
-    headers: {
-      'Client-ID': TWITCH_CLIENT_ID,
-      'Authorization': 'Bearer ' + token,
-    },
-  }, (res2) => {
-    var body = '';
-    res2.on('data', (c) => body += c);
-    res2.on('end', () => {
-      try {
-        var user = JSON.parse(body);
-        if (!user.data || !user.data[0]) return res.json({ error: 'No user' });
-        var userId = user.data[0].id;
-        https.get({
-          hostname: 'api.twitch.tv',
-          path: '/helix/channels/followed?user_id=' + userId + '&first=100',
-          headers: {
-            'Client-ID': TWITCH_CLIENT_ID,
-            'Authorization': 'Bearer ' + token,
-          },
-        }, (res3) => {
-          var body2 = '';
-          res3.on('data', (c) => body2 += c);
-          res3.on('end', () => {
-            try {
-              var follows = JSON.parse(body2);
-              var channels = (follows.data || []).map(function (f) {
-                return f.broadcaster_name ? f.broadcaster_name.toLowerCase() : null;
-              }).filter(Boolean);
-              res.json({ ok: true, channels: channels, total: follows.total || channels.length });
-            } catch (e) {
-              res.json({ error: 'Parse error', data: body2.slice(0, 200) });
-            }
-          });
-        });
-      } catch (e) {
-        res.json({ error: 'Parse error', data: body.slice(0, 200) });
-      }
+    const r = await fetch('https://id.twitch.tv/oauth2/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: AbortSignal.timeout(15000),
     });
-  });
-});
-
-// ============================================================
-// WEBSOCKET: MPEG1 stream
-// ============================================================
-const { WebSocketServer } = require('ws');
-const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
-
-const server = app.listen(PORT, HOST, () => {
-  console.log(`Tesla Browser Bypass running on http://${HOST}:${PORT}`);
-  console.log(`Static files served from: ${PUBLIC_DIR}`);
-  console.log(`YouTube catalog source: ${ytSource()}`);
-  // Warm the default YouTube catalog so the first page load is instant
-  getCatalog('').catch(() => {});
-});
-
-server.on('upgrade', (req, socket, head) => {
-  const url = require('url').parse(req.url, true);
-  if (url.pathname === '/ws/mpeg1') {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req);
-    });
-  } else {
-    socket.destroy();
+    const token = await r.json().catch(function () { return {}; });
+    if (!r.ok || !token.access_token) {
+      return res.status(502).type('html').send('<p>Twitch OAuth error. Please try logging in again.</p>');
+    }
+    setTwitchCookie(res, req, token.access_token);
+    res.redirect(302, '/twitch-client/?login=success');
+  } catch (e) {
+    res.status(502).type('html').send('<p>Twitch OAuth request failed. Please try again.</p>');
   }
 });
 
-wss.on('connection', (ws, req) => {
-  const url = require('url').parse(req.url, true);
-  var channelOrUrl = url.query.channel || url.query.url || '';
-  var videoId = String(url.query.video || '');
-  var quality = parseInt(url.query.quality) || 720;
-  var qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
-  var scale = qualMap[quality] || '1280:720';
+app.post('/api/twitch/logout', function (req, res) {
+  clearTwitchCookie(res, req);
+  res.json({ ok: true });
+});
 
-  if (videoId) {
-    if (!isYouTubeId(videoId)) {
-      ws.send(JSON.stringify({ type: 'error', message: 'Invalid ?video= id' }));
-      ws.close();
+app.get('/api/twitch/follows', async function (req, res) {
+  const cookies = parseCookies(req);
+  let token = cookies[TWITCH_TOKEN_COOKIE] || '';
+  const auth = req.headers.authorization || '';
+  if (!token && /^Bearer\s+/i.test(auth)) token = auth.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return res.status(401).json({ error: 'Not logged in' });
+  if (!TWITCH_CLIENT_ID) return res.status(500).json({ error: 'Twitch client ID not configured' });
+
+  const headers = { 'Client-ID': TWITCH_CLIENT_ID, Authorization: 'Bearer ' + token };
+  try {
+    const uRes = await fetch('https://api.twitch.tv/helix/users', { headers: headers, signal: AbortSignal.timeout(15000) });
+    if (uRes.status === 401) return res.status(401).json({ error: 'Twitch login expired — log in again' });
+    const user = await uRes.json().catch(function () { return {}; });
+    const userId = user.data && user.data[0] && user.data[0].id;
+    if (!userId) return res.status(401).json({ error: 'Not logged in' });
+
+    const channels = [];
+    let cursor = '';
+    let total = 0;
+    for (let page = 0; page < 10; page++) {
+      const qs = new URLSearchParams({ user_id: userId, first: '100' });
+      if (cursor) qs.set('after', cursor);
+      const fRes = await fetch('https://api.twitch.tv/helix/channels/followed?' + qs.toString(), { headers: headers, signal: AbortSignal.timeout(15000) });
+      if (!fRes.ok) return res.status(502).json({ error: 'Twitch API error ' + fRes.status });
+      const body = await fRes.json().catch(function () { return {}; });
+      if (body.total != null) total = body.total;
+      (body.data || []).forEach(function (f) {
+        if (f.broadcaster_login) channels.push(String(f.broadcaster_login).toLowerCase());
+        else if (f.broadcaster_name) channels.push(String(f.broadcaster_name).toLowerCase());
+      });
+      cursor = (body.pagination && body.pagination.cursor) || '';
+      if (!cursor) break;
+    }
+    res.json({ ok: true, channels: Array.from(new Set(channels)), total: total || channels.length });
+  } catch (e) {
+    res.status(502).json({ error: 'Twitch API request failed' });
+  }
+});
+
+// ============================================================
+// STREAMING: shared helpers, capacity, MPEG1 hub
+// ============================================================
+function safeSend(ws, data) {
+  if (!ws || ws.readyState !== 1) return false;
+  try {
+    if (typeof data === 'string') {
+      if (ws.bufferedAmount > 8 * 1024 * 1024) return false;
+      ws.send(data);
+    } else {
+      // Drop a chunk for a client that has fallen far behind; MPEG-TS can resync.
+      if (ws.bufferedAmount > 4 * 1024 * 1024) return false;
+      ws.send(data);
+    }
+    return true;
+  } catch (e) { return false; }
+}
+
+function sendJson(ws, obj) { return safeSend(ws, JSON.stringify(obj)); }
+
+function parseStart(v) {
+  const n = parseInt(v, 10);
+  if (!isFinite(n) || n <= 0) return 0;
+  return Math.min(n, 6 * 60 * 60); // cap at 6 hours
+}
+
+function scaleBitrate(scale) {
+  if (scale.endsWith('360')) return '700k';
+  if (scale.endsWith('480')) return '800k';
+  if (scale.endsWith('720')) return '1500k';
+  return '2500k';
+}
+
+// One ffmpeg transcode is shared by every WebSocket viewer of the same
+// Twitch channel (or direct URL) + scale. The job lives until the last
+// subscriber disconnects, then all its processes are killed.
+const mpeg1Hub = new Map();
+
+function createMpeg1Job(key, source, scale) {
+  const bitrate = scaleBitrate(scale);
+  const procs = [];
+  const timers = [];
+  let stopped = false;
+  const job = { key: key, subs: new Set(), status: '', stop: stop };
+
+  function broadcastObj(obj) {
+    const str = JSON.stringify(obj);
+    for (const sub of job.subs) safeSend(sub.ws, str);
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    timers.forEach(clearTimeout);
+    procs.forEach(function (p) { killProc(p); });
+    if (mpeg1Hub.get(key) === job) mpeg1Hub.delete(key);
+    activeJobs.delete(job);
+  }
+
+  function setStatus(msg) {
+    job.status = msg;
+    broadcastObj({ type: 'status', message: msg });
+  }
+
+  function endAll(errMsg) {
+    if (stopped) return;
+    if (errMsg) broadcastObj({ type: 'error', message: errMsg });
+    stop();
+    for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
+  }
+
+  function startFfmpeg(streamUrl) {
+    if (stopped) return;
+    setStatus('Starting MPEG1 stream...');
+    const ffmpeg = spawn('ffmpeg', [
+      '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
+      '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
+      '-i', streamUrl, '-an',
+      '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate,
+      '-bf', '0',
+      '-vf', 'fps=30,scale=' + scale,
+      '-f', 'mpegts',
+      '-muxdelay', '0.1', '-muxpreload', '0',
+      '-',
+    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(ffmpeg);
+    ffmpeg.stdout.on('data', function (chunk) {
+      if (stopped) return;
+      for (const sub of job.subs) safeSend(sub.ws, chunk);
+    });
+    ffmpeg.stderr.on('data', function () {});
+    ffmpeg.on('error', function (e) {
+      endAll('ffmpeg failed: ' + String(e.message || e).slice(0, 100));
+    });
+    ffmpeg.on('close', function (code) {
+      if (stopped) return;
+      stop();
+      if (code !== 0) broadcastObj({ type: 'status', message: 'Stream ended (code ' + code + ')' });
+      for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
+    });
+  }
+
+  if (source.type === 'url') {
+    startFfmpeg(source.url);
+  } else {
+    job.status = 'Resolving ' + source.channel + '...';
+    const ytdlp = spawn(YT_DLP, ['--format', 'best[height<=720]', '-g', 'https://www.twitch.tv/' + source.channel], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    procs.push(ytdlp);
+    let out = '';
+    ytdlp.stdout.on('data', function (d) { out += d.toString(); if (out.length > 64000) out = out.slice(-32000); });
+    ytdlp.stderr.on('data', function () {});
+    ytdlp.on('error', function (e) {
+      endAll('yt-dlp failed: ' + String(e.message || e).slice(0, 100));
+    });
+    let ffmpegStarted = false;
+    const origStartFfmpeg = startFfmpeg;
+    // wait: startFfmpeg defined above; mark flag via closure wrapper
+    timers.push(setTimeout(function () {
+      if (!stopped && !ffmpegStarted) {
+        killProc(ytdlp);
+        endAll('Timed out resolving channel');
+      }
+    }, 20000));
+    ytdlp.on('close', function (code) {
+      if (stopped) return;
+      const first = out.trim().split('\n')[0] || '';
+      if (code !== 0 || !first) return endAll('Channel offline or not found');
+      if (!isAllowedStreamUrl(first)) return endAll('Stream URL not allowed');
+      ffmpegStarted = true;
+      origStartFfmpeg(first);
+    });
+  }
+
+  return job;
+}
+
+function subscribeMpeg1(ws, source, scale) {
+  const key = source.type === 'url' ? ('url:' + source.url + '|' + scale) : ('twitch:' + source.channel + '|' + scale);
+  let job = mpeg1Hub.get(key);
+  if (!job) {
+    if (!capacityAvailable()) {
+      sendJson(ws, { type: 'error', message: 'Server busy: too many active streams' });
+      try { ws.close(); } catch (e) {}
       return;
     }
-    streamYouTube(ws, videoId, quality);
+    job = createMpeg1Job(key, source, scale);
+    mpeg1Hub.set(key, job);
+    activeJobs.add(job);
+  }
+  const sub = { ws: ws };
+  job.subs.add(sub);
+  if (job.status) sendJson(ws, { type: 'status', message: job.status });
+  let detached = false;
+  function detach() {
+    if (detached) return;
+    detached = true;
+    job.subs.delete(sub);
+    if (job.subs.size === 0) job.stop();
+  }
+  ws.on('close', detach);
+  ws.on('error', detach);
+}
+
+function streamMpeg1(ws, channelOrUrl, scale) {
+  scale = scale || '1280:720';
+  if (/^https?:\/\//i.test(channelOrUrl)) {
+    if (!isAllowedStreamUrl(channelOrUrl)) {
+      sendJson(ws, { type: 'error', message: 'Stream URL not allowed' });
+      try { ws.close(); } catch (e) {}
+      return;
+    }
+    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl }, scale);
     return;
   }
-
-  if (!channelOrUrl) {
-    ws.send(JSON.stringify({ type: 'error', message: 'Missing ?channel=, ?url= or ?video=' }));
-    ws.close();
+  if (channelOrUrl.indexOf('://') >= 0) {
+    sendJson(ws, { type: 'error', message: 'Stream URL not allowed' });
+    try { ws.close(); } catch (e) {}
     return;
   }
+  const channel = sanitizeChannel(channelOrUrl);
+  if (!channel) {
+    sendJson(ws, { type: 'error', message: 'Invalid channel' });
+    try { ws.close(); } catch (e) {}
+    return;
+  }
+  subscribeMpeg1(ws, { type: 'twitch', channel: channel }, scale);
+}
 
-  streamMpeg1(ws, channelOrUrl, scale);
+// ============================================================
+// YOUTUBE: direct stream URL resolution (cached) + seeking
+// yt-dlp resolves the H.264 video-only / audio-only URLs once per video
+// (+ quality for video) and the URLs are cached. Playback and every seek
+// then run ffmpeg directly against the CDN URL with `-ss <seconds>` (HTTP
+// range seek), so scrubbing does not spawn yt-dlp again.
+// ============================================================
+const YT_DIRECT_TTL_MS = 60 * 60 * 1000; // googlevideo URLs are valid for hours; refresh hourly
+const ytDirectCache = new Map();         // key -> { url, expiresAt }
+const ytDirectPending = new Map();       // key -> in-flight resolution promise
+
+function videoFormat(q) {
+  return 'bestvideo[height<=' + q + '][vcodec^=avc1][protocol^=http]'
+    + '/bestvideo[height<=' + q + '][protocol^=http]'
+    + '/best[height<=' + q + '][protocol^=http]'
+    + '/best[height<=' + q + ']/best';
+}
+const YT_AUDIO_FORMAT = 'bestaudio[protocol^=http]/bestaudio/best';
+
+function ytDirectKey(videoId, kind, quality) {
+  return videoId + '|' + kind + (kind === 'video' ? '|' + quality : '');
+}
+
+function invalidateYouTubeDirect(key, url) {
+  const cached = ytDirectCache.get(key);
+  if (cached && (!url || cached.url === url)) ytDirectCache.delete(key);
+}
+
+// Resolve a direct CDN URL for the video or audio stream.
+// opts.refresh: ignore cached URL (expired/rejected URL)
+// opts.forceJs: skip the fast path and use yt-dlp's JS challenge solver
+function resolveYouTubeDirect(videoId, kind, quality, opts) {
+  opts = opts || {};
+  const key = ytDirectKey(videoId, kind, quality);
+  if (opts.refresh) {
+    ytDirectCache.delete(key);
+  } else {
+    const cached = ytDirectCache.get(key);
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve({ url: cached.url, key: key });
+    if (cached) ytDirectCache.delete(key);
+    const inflight = ytDirectPending.get(key);
+    if (inflight) return inflight;
+  }
+
+  const fmt = kind === 'audio' ? YT_AUDIO_FORMAT : videoFormat(quality);
+  const watchUrl = 'https://www.youtube.com/watch?v=' + videoId;
+  async function get(withJs) {
+    const args = (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat(['-g', '-f', fmt, watchUrl]);
+    const out = await execFileP(YT_DLP, args, { timeout: 45000 });
+    const first = out.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean)[0] || '';
+    if (!isAllowedStreamUrl(first)) throw new Error('Could not resolve a playable stream URL');
+    return first;
+  }
+
+  let promise;
+  if (opts.forceJs) {
+    promise = get(true).catch(function () { return get(false); });
+  } else {
+    promise = get(false).catch(function () { return get(true); });
+  }
+  promise = promise.then(function (streamUrl) {
+    ytDirectCache.set(key, { url: streamUrl, expiresAt: Date.now() + YT_DIRECT_TTL_MS });
+    while (ytDirectCache.size > 200) ytDirectCache.delete(ytDirectCache.keys().next().value);
+    return { url: streamUrl, key: key };
+  });
+
+  if (!opts.forceJs) {
+    ytDirectPending.set(key, promise);
+    const clear = function () { if (ytDirectPending.get(key) === promise) ytDirectPending.delete(key); };
+    promise.then(clear, clear);
+  }
+  return promise;
+}
+
+// ============================================================
+// YOUTUBE: audio stream (MP3)
+// ffmpeg reads the cached direct audio URL and transcodes to MP3.
+// Optional ?start=<seconds> seeks with `-ss` before `-i`.
+// ============================================================
+async function streamYouTubeAudio(req, res) {
+  const videoId = String(req.query.video || '');
+  if (!isYouTubeId(videoId)) return res.status(400).json({ error: 'Invalid video id' });
+  const requestedStart = parseStart(req.query.start);
+  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
+
+  let info;
+  try {
+    info = await resolveYouTubeDirect(videoId, 'audio', null);
+  } catch (e) {
+    return res.status(502).json({ error: lastLine(e.message) || 'Could not resolve audio stream' });
+  }
+  if (req.destroyed || res.destroyed) return;
+  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
+
+  res.writeHead(200, {
+    'Content-Type': 'audio/mpeg',
+    'Cache-Control': 'no-cache, no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+
+  const procs = [];
+  let closed = false;
+  const job = {
+    stop: function () {
+      if (closed) return;
+      closed = true;
+      procs.forEach(function (p) { killProc(p); });
+      activeJobs.delete(job);
+    },
+  };
+  activeJobs.add(job);
+
+  function finish() {
+    job.stop();
+    try { res.end(); } catch (e) {}
+  }
+
+  function spawnPipe(url, from, retried) {
+    if (closed) return;
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (from > 0) args.push('-ss', String(from));
+    // No -re here: let ffmpeg push audio to the browser as fast as it arrives.
+    args.push('-i', url, '-vn',
+      '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
+      '-af', 'alimiter=limit=0.65:level=false:latency=true',
+      '-f', 'mp3', '-');
+    const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(ffmpeg);
+    let produced = false, errText = '';
+    ffmpeg.stdout.on('data', function (chunk) {
+      if (closed) return;
+      produced = true;
+      try { res.write(chunk); } catch (e) {}
+    });
+    ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
+    ffmpeg.on('error', function (e) {
+      errText = e.message;
+      try { ffmpeg.stdout.destroy(); } catch (err) {}
+    });
+    ffmpeg.on('close', function (code) {
+      if (closed) return;
+      if (!produced) {
+        // Cached URL may have expired or been rejected: get a fresh URL
+        // (with the JS solver) and try once more.
+        invalidateYouTubeDirect(info.key, url);
+        if (!retried) {
+          resolveYouTubeDirect(videoId, 'audio', null, { refresh: true, forceJs: true })
+            .then(function (fresh) { if (!closed) spawnPipe(fresh.url, from, true); })
+            .catch(function () { finish(); });
+          return;
+        }
+      } else if (code !== 0) {
+        invalidateYouTubeDirect(info.key, url);
+      }
+      finish();
+    });
+  }
+
+  res.on('close', function () { job.stop(); });
+  spawnPipe(info.url, requestedStart, false);
+}
+
+// ============================================================
+// TWITCH: audio stream (MP3)
+// ============================================================
+app.get('/api/live-audio', async function (req, res) {
+  if (req.query.video) return streamYouTubeAudio(req, res);
+  const channel = sanitizeChannel(req.query.channel || '');
+  if (!channel) return res.status(400).json({ error: 'Missing channel' });
+  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
+
+  let streamUrl;
+  try {
+    const out = await execFileP(YT_DLP, ['-g', '--format', 'best[height<=720]', 'https://www.twitch.tv/' + channel], { timeout: 20000 });
+    streamUrl = out.trim().split('\n')[0];
+    if (!isAllowedStreamUrl(streamUrl)) throw new Error('Channel offline or not found');
+  } catch (e) {
+    return res.status(502).json({ error: e.message || 'Channel offline or not found' });
+  }
+  if (res.destroyed || req.destroyed) return;
+  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
+
+  res.writeHead(200, {
+    'Content-Type': 'audio/mpeg',
+    'Cache-Control': 'no-cache, no-store',
+    'Access-Control-Allow-Origin': '*',
+  });
+  const ffmpeg = spawn('ffmpeg', [
+    '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
+    '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
+    '-i', streamUrl, '-vn',
+    '-fflags', 'nobuffer', '-flags', 'low_delay',
+    '-analyzeduration', '0', '-probesize', '32',
+    '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
+    '-af', 'alimiter=limit=0.65:level=false:latency=true',
+    '-f', 'mp3', '-',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  let closed = false;
+  const job = {
+    stop: function () {
+      if (closed) return;
+      closed = true;
+      killProc(ffmpeg);
+      activeJobs.delete(job);
+    },
+  };
+  activeJobs.add(job);
+
+  ffmpeg.stdout.pipe(res);
+  ffmpeg.stderr.on('data', function () {});
+  ffmpeg.on('error', function () { job.stop(); try { res.end(); } catch (e) {} });
+  ffmpeg.on('close', function () { job.stop(); try { res.end(); } catch (e) {} });
+  res.on('close', function () { job.stop(); });
 });
 
 // ============================================================
 // YOUTUBE: MPEG1 stream over WebSocket
-// yt-dlp fetches the video-only stream to stdout, piped into ffmpeg.
+// ffmpeg reads the cached direct video-only URL, seeks with `-ss N` and
+// encodes to MPEG1-TS. Only one yt-dlp resolution is needed per video+quality.
 // ============================================================
-function streamYouTube(ws, videoId, quality) {
+async function streamYouTube(ws, videoId, quality, startAt) {
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
   const bitrate = ({ 360: '700k', 480: '1000k', 720: '1500k', 1080: '2800k' })[q];
-  // Prefer H.264 video-only DASH streams up to the requested height; fall back
-  // to any codec / any format so older videos without DASH still play.
-  const fmt = 'bestvideo[height<=' + q + '][vcodec^=avc1][protocol^=http]'
-    + '/bestvideo[height<=' + q + '][protocol^=http]'
-    + '/best[height<=' + q + '][protocol^=http]'
-    + '/best[height<=' + q + ']/best';
+  const requestedStart = parseStart(startAt);
 
-  ws.send(JSON.stringify({ type: 'status', message: 'Resolving YouTube video...' }));
-
-  let started = false, closed = false, attempt = null;
-
-  function cleanup() {
-    if (closed) return;
-    closed = true;
-    if (attempt) {
-      try { attempt.ytdlp.kill('SIGKILL'); } catch (e) {}
-      try { attempt.ffmpeg.kill('SIGKILL'); } catch (e) {}
-    }
+  if (!capacityAvailable()) {
+    sendJson(ws, { type: 'error', message: 'Server busy: too many active streams' });
+    try { ws.close(); } catch (e) {}
+    return;
   }
+
+  let closed = false, attempt = null;
+  const procs = [];
+  const job = {
+    stop: function () {
+      if (closed) return;
+      closed = true;
+      procs.forEach(function (p) { killProc(p); });
+      activeJobs.delete(job);
+    },
+  };
+  activeJobs.add(job);
+
+  function cleanup() { job.stop(); }
+
   function fail(message) {
     if (closed) return;
-    if (ws.readyState === 1) {
-      try { ws.send(JSON.stringify({ type: 'error', message: message })); } catch (e) {}
-    }
+    sendJson(ws, { type: 'error', message: message });
     cleanup();
     try { ws.close(); } catch (e) {}
   }
 
-  function start(withJs) {
+  function spawnStream(info, from, retried) {
     if (closed) return;
-    const ytdlp = spawn(YT_DLP, (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat([
-      '-f', fmt, '-o', '-', 'https://www.youtube.com/watch?v=' + videoId,
-    ]), { stdio: ['ignore', 'pipe', 'pipe'] });
-    const ffmpeg = spawn('ffmpeg', [
-      '-hide_banner', '-loglevel', 'error',
-      '-re', '-i', 'pipe:0', '-an',
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    if (from > 0) args.push('-ss', String(from));
+    args.push('-re', '-i', info.url, '-an',
       '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate, '-bf', '0',
       '-vf', 'fps=30,scale=' + scale,
-      '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-',
-    ], { stdio: ['pipe', 'pipe', 'pipe'] });
-    attempt = { ytdlp: ytdlp, ffmpeg: ffmpeg };
-    let ytdlpErr = '', ffmpegErr = '';
+      '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-');
+    const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(ffmpeg);
+    const a = { ffmpeg: ffmpeg, from: from, started: false };
+    attempt = a;
+    let errText = '';
 
-    ytdlp.stdout.pipe(ffmpeg.stdin);
-    ffmpeg.stdin.on('error', () => {});
-    ytdlp.stdout.on('error', () => {});
-    ytdlp.stderr.on('data', (d) => { ytdlpErr = (ytdlpErr + d.toString()).slice(-2000); });
-    ffmpeg.stderr.on('data', (d) => { ffmpegErr = (ffmpegErr + d.toString()).slice(-2000); });
-
-    ffmpeg.stdout.on('data', (chunk) => {
-      if (!started) {
-        started = true;
-        try { ws.send(JSON.stringify({ type: 'status', message: 'Streaming' })); } catch (e) {}
+    ffmpeg.stdout.on('data', function (chunk) {
+      if (closed || attempt !== a) return;
+      if (!a.started) {
+        a.started = true;
+        // Tell the client where this stream actually begins (N seconds in).
+        sendJson(ws, { type: 'offset', offset: from });
+        sendJson(ws, { type: 'status', message: 'Streaming' });
       }
-      if (ws.readyState === 1) ws.send(chunk);
+      safeSend(ws, chunk);
     });
-
-    ytdlp.on('error', (e) => { if (attempt.ytdlp === ytdlp) fail('yt-dlp failed to start: ' + e.message); });
-    ffmpeg.on('error', (e) => { if (attempt.ffmpeg === ffmpeg) fail('ffmpeg failed to start: ' + e.message); });
-
-    ffmpeg.on('close', (code) => {
-      if (closed || attempt.ffmpeg !== ffmpeg) return;
-      if (!started && !withJs) {
-        // Fast attempt produced no video: retry with the JS challenge solver
-        try { ytdlp.kill('SIGKILL'); } catch (e) {}
-        start(true);
-        return;
+    ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
+    ffmpeg.on('error', function (e) {
+      errText = e.message;
+      try { ffmpeg.stdout.destroy(); } catch (err) {}
+    });
+    ffmpeg.on('close', function (code) {
+      if (closed || attempt !== a) return;
+      if (!a.started) {
+        // Cached URL may have expired or been rejected: re-resolve once
+        // with the JS solver and retry from the same offset.
+        invalidateYouTubeDirect(info.key, info.url);
+        if (!retried) {
+          resolveYouTubeDirect(videoId, 'video', q, { refresh: true, forceJs: true })
+            .then(function (fresh) { if (!closed) spawnStream(fresh, from, true); })
+            .catch(function (e) {
+              fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
+            });
+          return;
+        }
+        return fail(lastLine(errText) || ('Could not start YouTube video stream (ffmpeg code ' + code + ')'));
       }
-      if (!started && code !== 0) {
-        fail(lastLine(ytdlpErr) || lastLine(ffmpegErr) || ('ffmpeg exited with code ' + code));
-        return;
-      }
-      if (started && code !== 0 && ws.readyState === 1) {
-        // Stream cut short mid-playback: tell the client so it doesn't look like
-        // a normal end-of-video close.
-        const msg = lastLine(ytdlpErr) || lastLine(ffmpegErr) || ('video stream interrupted (code ' + code + ')');
-        try { ws.send(JSON.stringify({ type: 'error', message: msg })); } catch (e) {}
+      if (code !== 0) {
+        invalidateYouTubeDirect(info.key, info.url);
+        sendJson(ws, { type: 'error', message: lastLine(errText) || ('Video stream interrupted (code ' + code + ')') });
       }
       cleanup();
       try { ws.close(); } catch (e) {}
@@ -698,68 +1829,153 @@ function streamYouTube(ws, videoId, quality) {
 
   ws.on('close', cleanup);
   ws.on('error', cleanup);
-  start(false);
+  sendJson(ws, { type: 'status', message: 'Resolving YouTube video...' });
+
+  let info;
+  try {
+    info = await resolveYouTubeDirect(videoId, 'video', q);
+  } catch (e) {
+    fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
+    return;
+  }
+  if (closed) return;
+  spawnStream(info, requestedStart, false);
 }
 
-function streamMpeg1(ws, channelOrUrl, scale) {
-  const { spawn, exec } = require('child_process');
-  scale = scale || '1280:720';
-  var bitrate = scale.endsWith('480') ? '800k' : scale.endsWith('720') ? '1500k' : '2500k';
+// ============================================================
+// WEBSOCKET: upgrade handling
+// ============================================================
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
+let server = null;
 
-  var isDirect = channelOrUrl.startsWith('http');
-  if (isDirect) {
-    doStream(channelOrUrl);
-  } else {
-    var channel = channelOrUrl.replace(/[^a-zA-Z0-9_]/g, '');
-    ws.send(JSON.stringify({ type: 'status', message: 'Resolving ' + channel + '...' }));
-    var cmd = `${YT_DLP} --format "best[height<=720]" -g "https://www.twitch.tv/${channel}"`;
-    exec(cmd, { timeout: 20000, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      if (err || !stdout || !stdout.trim()) {
-        ws.send(JSON.stringify({ type: 'error', message: 'Channel offline or not found' }));
-        ws.close();
-        return;
-      }
-      doStream(stdout.trim().split('\n')[0]);
-    });
+function handleUpgrade(req, socket, head) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch (e) { socket.destroy(); return; }
+  if (url.pathname !== '/ws/mpeg1') { socket.destroy(); return; }
+  if (!isAuthedUpgrade(req, url.searchParams.get('auth'))) {
+    try { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); } catch (e) {}
+    return;
   }
+  wss.handleUpgrade(req, socket, head, function (ws) { wss.emit('connection', ws, req); });
+}
 
-  function doStream(streamUrl) {
-    ws.send(JSON.stringify({ type: 'status', message: 'Starting MPEG1 stream...' }));
-    try {
-      const ffmpeg = spawn('ffmpeg', [
-        '-re', '-reconnect', '1', '-reconnect_at_eof', '1',
-        '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
-        '-i', streamUrl, '-an',
-        '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate,
-        '-bf', '0',
-        '-vf', 'fps=30,scale=' + scale,
-        '-f', 'mpegts',
-        '-muxdelay', '0.1', '-muxpreload', '0',
-        '-',
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+wss.on('connection', function (ws, req) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch (e) { try { ws.close(); } catch (err) {} return; }
+  const channelOrUrl = String(url.searchParams.get('channel') || url.searchParams.get('url') || '');
+  const videoId = String(url.searchParams.get('video') || '');
+  const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
+  const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
+  const scale = qualMap[quality] || '1280:720';
 
-      ffmpeg.stdout.on('data', (chunk) => {
-        if (ws.readyState === 1) ws.send(chunk);
-      });
-
-      ffmpeg.stderr.on('data', () => {});
-
-      ffmpeg.on('close', (code) => {
-        if (code !== 0) {
-          try { ws.send(JSON.stringify({ type: 'status', message: 'Stream ended (code ' + code + ')' })); } catch (e) {}
-        }
-        try { ws.close(); } catch (e) {}
-      });
-      ffmpeg.on('error', (e) => {
-        ws.send(JSON.stringify({ type: 'error', message: e.message.slice(0, 100) }));
-      });
-
-      ws.on('close', () => {
-        try { ffmpeg.kill(); } catch (e) {}
-      });
-    } catch (e) {
-      ws.send(JSON.stringify({ type: 'error', message: e.message.slice(0, 100) }));
-      ws.close();
+  if (videoId) {
+    if (!isYouTubeId(videoId)) {
+      sendJson(ws, { type: 'error', message: 'Invalid ?video= id' });
+      try { ws.close(); } catch (e) {}
+      return;
     }
+    streamYouTube(ws, videoId, quality, url.searchParams.get('start'));
+    return;
   }
+
+  if (!channelOrUrl) {
+    sendJson(ws, { type: 'error', message: 'Missing ?channel=, ?url= or ?video=' });
+    try { ws.close(); } catch (e) {}
+    return;
+  }
+
+  streamMpeg1(ws, channelOrUrl, scale);
+});
+
+// ============================================================
+// LIFECYCLE
+// ============================================================
+function start(port, host, opts) {
+  if (server) return Promise.resolve(server);
+  opts = opts || {};
+  const listenPort = port != null ? port : PORT;
+  const listenHost = host != null ? host : HOST;
+  return new Promise(function (resolve, reject) {
+    const s = http.createServer(app);
+    s.on('upgrade', handleUpgrade);
+    function onError(err) {
+      s.removeListener('listening', onListening);
+      reject(err);
+    }
+    function onListening() {
+      s.removeListener('error', onError);
+      server = s;
+      const addr = s.address();
+      const actualPort = typeof addr === 'string' ? '' : addr.port;
+      console.log('Tesla Browser Bypass running on http://' + listenHost + ':' + actualPort);
+      console.log('Static files served from: ' + PUBLIC_DIR);
+      console.log('YouTube catalog source: ' + ytSource() + (AUTH_TOKEN ? ' | auth enabled' : '') + ' | max streams: ' + MAX_STREAMS);
+      if (opts.warm !== false) getCatalog('').catch(function () {});
+      resolve(s);
+    }
+    s.once('error', onError);
+    s.once('listening', onListening);
+    s.listen(listenPort, listenHost);
+  });
 }
+
+function stop() {
+  return new Promise(function (resolve) {
+    for (const job of Array.from(activeJobs)) { try { job.stop(); } catch (e) {} }
+    for (const p of Array.from(helperProcs)) killProc(p);
+    mpeg1Hub.clear();
+    for (const ws of wss.clients) { try { ws.terminate(); } catch (e) {} }
+    if (!server) return resolve();
+    const s = server;
+    server = null;
+    let done = false;
+    function finish() { if (done) return; done = true; resolve(); }
+    try { s.close(finish); } catch (e) { return finish(); }
+    if (typeof s.closeAllConnections === 'function') { try { s.closeAllConnections(); } catch (e) {} }
+    const t = setTimeout(finish, 2000);
+    if (t.unref) t.unref();
+  });
+}
+
+if (require.main === module) {
+  let stopping = false;
+  function shutdown(signal) {
+    if (stopping) return;
+    stopping = true;
+    console.log('Received ' + signal + ', shutting down...');
+    const t = setTimeout(function () { process.exit(0); }, 3000);
+    if (t.unref) t.unref();
+    stop().then(function () { process.exit(0); }, function () { process.exit(0); });
+  }
+  process.on('SIGTERM', function () { shutdown('SIGTERM'); });
+  process.on('SIGINT', function () { shutdown('SIGINT'); });
+  process.on('unhandledRejection', function (err) { console.error('Unhandled rejection:', err); });
+  start().catch(function (e) { console.error('Failed to start:', e); process.exit(1); });
+}
+
+// ============================================================
+// ERROR HANDLER (body parser / unexpected errors)
+// ============================================================
+app.use(function (err, req, res, next) {
+  if (err && (err.type === 'entity.parse.failed' || err instanceof SyntaxError)) {
+    return res.status(400).json({ error: 'Invalid JSON body' });
+  }
+  if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'Body too large' });
+  console.error('Request error:', err && err.message);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
+module.exports = {
+  app: app,
+  wss: wss,
+  start: start,
+  stop: stop,
+  isYouTubeId: isYouTubeId,
+  isAllowedStreamUrl: isAllowedStreamUrl,
+  sanitizeChannel: sanitizeChannel,
+  parseStart: parseStart,
+  scaleBitrate: scaleBitrate,
+  authCookieValue: authCookieValue,
+  parseCookies: parseCookies,
+};

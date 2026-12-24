@@ -220,7 +220,8 @@ if (isTesla && navigator.sendBeacon) {
         screen: screen.width + 'x' + screen.height,
         ts: new Date().toISOString()
       });
-      navigator.sendBeacon('/api/probe-report', data);
+      var blob = new Blob([data], { type: 'application/json' });
+      navigator.sendBeacon('/api/probe-report', blob);
     } catch (e) {}
   }, 3000);
 }

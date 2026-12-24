@@ -34,8 +34,8 @@ RUN npm install --omit=dev --no-audit --no-fund \
 COPY --chown=node:node server ./server
 COPY --chown=node:node public ./public
 
-# Probe reports are written here at runtime
-RUN mkdir -p /app/probe-reports && chown node:node /app/probe-reports
+# Probe reports and the optional YouTube OAuth token store are written at runtime
+RUN mkdir -p /app/probe-reports /app/data && chown node:node /app/probe-reports /app/data
 
 # Pre-seed yt-dlp's YouTube challenge-solver cache (normally downloaded from
 # GitHub on first use) so the container works at runtime without that fetch.
@@ -45,7 +45,8 @@ RUN yt-dlp --js-runtimes node --remote-components ejs:github --skip-download --n
 
 ENV NODE_ENV=production \
     PORT=8742 \
-    HOST=0.0.0.0
+    HOST=0.0.0.0 \
+    YOUTUBE_OAUTH_STORE=/app/data/youtube-oauth.json
 
 EXPOSE 8742
 

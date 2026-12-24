@@ -117,12 +117,12 @@ Copy `.env.example` to `.env` if you want Twitch or YouTube Data API credentials
 docker compose up -d
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest`, maps host port `8742` (override with `TVD_PORT=8080`), stores probe reports in the `tesla-reports` named volume, and restarts unless stopped. The image can be overridden with `TVD_IMAGE` (e.g. `TVD_IMAGE=tesla-video-drive:latest` to run a local build).
+The [`docker-compose.yml`](docker-compose.yml) builds the image from the local `Dockerfile`, maps host port `8742` (override with `TVD_PORT=8080`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
 
 ```bash
-docker compose pull && docker compose up -d   # update to the latest image
-docker compose logs -f                        # follow logs
-docker compose down                           # stop and remove the container (volume is kept)
+docker compose up -d --build              # build the local image and start/update
+docker compose logs -f                    # follow logs
+docker compose down                       # stop and remove the container (volumes are kept)
 ```
 
 #### Docker run
@@ -131,6 +131,7 @@ docker compose down                           # stop and remove the container (v
 docker run -d --name tesla-video-drive -p 8742:8742 \
   --env-file .env \
   -v tesla-reports:/app/probe-reports \
+  -v tesla-oauth:/app/data \
   ghcr.io/mooangus/tesla-video-drive:latest
 ```
 
@@ -141,10 +142,11 @@ docker build --platform linux/arm64 -t tesla-video-drive:latest .
 docker run -d --name tesla-video-drive -p 8742:8742 \
   --env-file .env \
   -v tesla-reports:/app/probe-reports \
+  -v tesla-oauth:/app/data \
   tesla-video-drive:latest
 ```
 
-Use a named volume (not a bind mount) for `/app/probe-reports` — the container runs as the unprivileged `node` user. If you want a YouTube Data API key, add `YOUTUBE_API_KEY=...` to `.env` (or pass `-e YOUTUBE_API_KEY=...`).
+Use named volumes (not bind mounts) for `/app/probe-reports` and `/app/data` — the container runs as the unprivileged `node` user. The `/app/data` volume holds `youtube-oauth.json` (the optional YouTube account token store); in Docker, `YOUTUBE_OAUTH_STORE` defaults to `/app/data/youtube-oauth.json`. If you want a YouTube Data API key, add `YOUTUBE_API_KEY=...` to `.env` (or pass `-e YOUTUBE_API_KEY=...`).
 
 ### Apache reverse proxy (optional)
 
@@ -167,9 +169,34 @@ ProxyTimeout 300
 | `TWITCH_CLIENT_ID` | Twitch app client ID |
 | `TWITCH_CLIENT_SECRET` | Twitch app client secret |
 | `TWITCH_REDIRECT_URI` | OAuth redirect URI (default: `http://localhost:8742/api/twitch/callback`) |
+| `GOOGLE_CLIENT_ID` | Optional Google OAuth Web client ID — enables YouTube account sign-in (subscriptions, playlists, liked videos) |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth Web client secret (server-side only) |
+| `YOUTUBE_REDIRECT_URI` | Google OAuth redirect URI (default: `http://localhost:8742/api/youtube/callback`; must match the Google Cloud client exactly) |
+| `YOUTUBE_OAUTH_STORE` | Path for the server-side YouTube OAuth token store (default: `./youtube-oauth.json`; Docker: `/app/data/youtube-oauth.json`) |
+| `YOUTUBE_FEED_CHANNELS` | Max subscribed channels checked for the latest-uploads feed, 1–200 (default: `50`) |
 | `YT_DLP` | yt-dlp binary path (default: `yt-dlp`) |
 | `YOUTUBE_API_KEY` | Optional YouTube Data API v3 key — enables real **Trending** and faster/cleaner search. Without it the YouTube browser works keyless via yt-dlp |
 | `YOUTUBE_REGION` | Region code for the YouTube Data API (default: `US`, only used with `YOUTUBE_API_KEY`) |
+| `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
+| `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch jobs, YouTube video, audio streams). Default `8` |
+| `PROBE_REPORTS_DIR` | Directory for probe reports (default: `./probe-reports`, i.e. `/app/probe-reports` in Docker) |
+
+### Access control (`AUTH_TOKEN`)
+
+By default the server trusts everyone who can reach it. Set `AUTH_TOKEN` in `.env` (or pass `-e AUTH_TOKEN=...`) to require a login:
+
+- Visiting any page without a session shows a small sign-in form (`/auth`); the submitted token is exchanged for an `HttpOnly`, `SameSite=Lax` cookie (marked `Secure` over HTTPS).
+- Opening `https://your-server/?auth=TOKEN` once sets the cookie and redirects to the same URL with the token removed, so you can bookmark a one-click link on the Tesla browser.
+- APIs return `401 {"error":"Unauthorized"}` without a valid cookie, `X-Auth-Token` header or `?auth=TOKEN`; WebSocket upgrades are rejected with `401` unless the cookie or `?auth=TOKEN` is present.
+- WebSocket clients on the Tesla browser send the same-origin cookie automatically, so playback keeps working with no URL changes.
+
+### Stream security notes
+
+- `?url=` on `/ws/mpeg1` (direct stream passthrough) is restricted to the streaming CDN allowlist (`twitch.tv`, `ttvnw.net`, `youtube.com`, `googlevideo.com`, `ytimg.com`) on standard ports; `file://`, localhost/private IPs, arbitrary hosts and URLs with credentials are rejected. Resolved yt-dlp URLs are checked against the same allowlist before ffmpeg sees them.
+- yt-dlp/ffmpeg are always launched with argument arrays (no shell interpolation), and channel names are sanitized to `[A-Za-z0-9_]`.
+- The Twitch OAuth access token is kept in an `HttpOnly` cookie set by the callback; it is not placed in redirect URLs, `localStorage`, or any page-readable location. `/api/twitch/follows` reads it from the cookie (or an `Authorization: Bearer` header). `/api/twitch/logout` clears it.
+- YouTube account tokens (access + refresh) are stored **server-side** in `youtube-oauth.json` with mode `0600`, keyed by the SHA-256 of an opaque `HttpOnly`, `SameSite=Lax` session cookie (`tvd_yt_session`, 30 days, `Secure` over HTTPS). Tokens are never sent to the browser or placed in `localStorage`; OAuth CSRF state is bound to a short-lived `HttpOnly` cookie and redirect targets are restricted to local paths. Access tokens are refreshed automatically; a revoked/expired refresh token deletes the session. `/api/youtube/logout` removes the stored session and clears the cookie. Set `YOUTUBE_OAUTH_STORE` to a private path/volume and restrict filesystem access on the host.
+- Probe reports accept only JSON objects up to 256 KB, are written with random suffixes, and the response no longer leaks the server-side file path.
 
 ### Setting up Twitch OAuth
 
@@ -180,41 +207,140 @@ ProxyTimeout 300
 5. Category: **Application Integration**
 6. Copy **Client ID** and **Client Secret** into `.env`
 
+### Setting up Google OAuth (YouTube account)
+
+This optional integration lets you sign in with Google to browse your own **subscriptions** (latest uploads feed), **playlists** and **liked videos** inside `/youtube/`. It uses the official YouTube Data API v3 with the read-only scope `https://www.googleapis.com/auth/youtube.readonly` — the app cannot modify your account.
+
+#### 1. Create/select a Google Cloud project
+
+1. Open the [Google Cloud Console](https://console.cloud.google.com/) and sign in with the Google account that owns the YouTube subscription/playlist data you want to browse.
+2. At the top bar, click the project selector → **New Project** (or pick an existing project). Give it a name such as `Tesla Video Drive` and click **Create**.
+3. Make sure the new project is selected.
+
+#### 2. Enable the YouTube Data API v3
+
+1. Go to **APIs & Services → Library** (or search "API Library" in the top search bar).
+2. Search for **YouTube Data API v3**, open it, and click **Enable**.
+3. Wait until it shows **Manage** (enabled). Billing is not required for normal personal use within the free daily quota (10,000 units/day by default).
+
+#### 3. Configure the OAuth consent screen
+
+The console labels move occasionally between **APIs & Services → OAuth consent screen** and **Google Auth Platform → Branding/Audience**.
+
+1. Open the OAuth consent screen / Google Auth Platform setup.
+2. Choose **External** user type (unless you have a Google Workspace organization and want **Internal**, which avoids the 7-day testing refresh-token expiry).
+3. Fill in the required fields: **App name** (e.g. `Tesla Video Drive`), **User support email**, **Developer contact email**. Save and continue.
+4. On **Scopes** / **Data access**, click **Add or remove scopes**, add `https://www.googleapis.com/auth/youtube.readonly` (you can paste it into the "Manually add scopes" box), and save.
+5. On **Test users** (Audience), click **Add users** and add the Google account(s) that will sign in while the app is in **Testing** mode.
+6. For long-lived sign-in, publish the app: on the **Audience** / **Publishing status** section click **Publish app** (or **Back to testing** to revert). While unpublished in **Testing**, Google expires refresh tokens after **7 days**, so you will need to sign in again weekly. Google may show an "unverified app" warning or require verification/sensitive-scope review before allowing external users beyond your test users; the app only requests read-only access.
+
+#### 4. Create the OAuth client credentials
+
+1. Go to **APIs & Services → Credentials → Create credentials → OAuth client ID**.
+2. Application type: **Web application**.
+3. Name: e.g. `Tesla Video Drive Web`.
+4. Under **Authorized redirect URIs**, click **Add URI** and enter the exact redirect URI:
+   - Local server: `http://localhost:8742/api/youtube/callback` (or the port/host you actually use).
+   - If you open the app from another device/Tesla over LAN or a domain, add that exact URI too (e.g. `https://your-domain.example/api/youtube/callback`) and set `YOUTUBE_REDIRECT_URI` to it. Google requires **HTTPS** for non-localhost redirect URIs — terminate HTTPS with a reverse proxy such as Apache/Caddy/nginx.
+   - The URI here must match `YOUTUBE_REDIRECT_URI` **character-for-character** (scheme, host, port, path, no trailing slash differences), otherwise Google returns `redirect_uri_mismatch`.
+5. (Optional, not required for this server-side flow) **Authorized JavaScript origins** can be left empty or set to `http://localhost:8742`.
+6. Click **Create** and copy the **Client ID** and **Client secret**.
+
+#### 5. Put the credentials in `.env`
+
+```dotenv
+GOOGLE_CLIENT_ID=1234567890-abc.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=GOCSPX-your-secret
+YOUTUBE_REDIRECT_URI=http://localhost:8742/api/youtube/callback
+# Optional:
+# YOUTUBE_OAUTH_STORE=./youtube-oauth.json
+# YOUTUBE_FEED_CHANNELS=50
+```
+
+Restart the server (`npm start`, or `docker compose up -d` for Docker). In Docker the token store lives in the `tesla-oauth` volume, so sign-ins survive container restarts.
+
+#### 6. Sign in and use it
+
+1. Open `/youtube/` and find the **You** section at the top of the sidebar.
+2. Click **Sign in with Google**, choose the account you added as a test user, and approve the read-only YouTube permission.
+3. You are redirected back to `/youtube/`; the sidebar shows your channel and **Subscriptions**, **Playlists**, **Liked videos** and **Sign out**.
+4. **Subscriptions** loads the latest uploads across your subscribed channels (first `YOUTUBE_FEED_CHANNELS`, 2 recent videos each, cached in memory for 30 minutes). **Playlists** lists your playlists; click one to open its videos. **Liked videos** lists your liked videos. All of these play through the same player, queue, resume and seek pipeline as the rest of the app.
+5. **Sign out** deletes the stored session on the server and clears the cookie. If a refresh token is revoked or expires, the next request clears the session and the page asks you to sign in again.
+
+The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` are missing.
+
+#### Troubleshooting Google sign-in
+
+| Symptom | Fix |
+|---------|-----|
+| `redirect_uri_mismatch` | The **Authorized redirect URI** in Google Cloud must exactly equal `YOUTUBE_REDIRECT_URI` including scheme/host/port/path. Localhost can use `http://`; other hosts need `https://`. |
+| "Access blocked: This app's request is invalid" / app not verified | Add the Google account to **Test users** while in Testing, or publish the app. External unverified apps show a warning you can bypass via **Advanced → Go to app**. |
+| You must sign in again every 7 days | The OAuth app is still in **Testing**; refresh tokens from Testing apps expire after 7 days. Publish the app (or use an Internal Workspace app) to keep long-lived sessions. |
+| `403` quota exceeded in the UI | The YouTube Data API v3 default quota is 10,000 units/day per project. The subscriptions feed uses roughly one unit per subscription plus playlist/video lookups (up to ~100 units per refresh, cached 30 minutes); lower `YOUTUBE_FEED_CHANNELS` if needed or request more quota in Google Cloud. |
+| API not enabled errors | Enable **YouTube Data API v3** for the same Google Cloud project that owns the OAuth client. |
+| Works on desktop but not from Tesla | Use the same hostname/port to open the app as the redirect URI; non-localhost needs HTTPS via a reverse proxy, and any `AUTH_TOKEN` login must be completed on the device first. |
+
 ## API Endpoints
 
 ### Probe
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/api/probe-report` | Receive browser diagnostic data (JSON body) |
+| `GET`/`POST` | `/auth` | Sign-in form / token exchange when `AUTH_TOKEN` is set |
+| `POST` | `/api/probe-report` | Receive browser diagnostic data (JSON object body, max 256 KB; responds `{ok:true}`, never returns a file path) |
 
 ### Twitch
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `WS` | `/ws/mpeg1?channel=X&quality=720` | MPEG1-TS video stream via WebSocket |
+| `WS` | `/ws/mpeg1?channel=X&quality=720` | MPEG1-TS video stream via WebSocket (one shared ffmpeg per channel+quality, fanned out to all viewers) |
 | `GET` | `/api/live-audio?channel=X` | MP3 audio stream |
 | `GET` | `/api/twitch/live?channel=X` | Check if channel is live |
 | `GET` | `/api/twitch/status?channel=X` | Channel title and viewer count |
 | `GET` | `/api/twitch/login` | OAuth login redirect |
-| `GET` | `/api/twitch/callback` | OAuth callback |
-| `GET` | `/api/twitch/follows?token=X` | Fetch followed channels |
+| `GET` | `/api/twitch/callback` | OAuth callback (sets HttpOnly token cookie and redirects to `/twitch-client/?login=success`) |
+| `GET` | `/api/twitch/follows` | Fetch followed channels (cookie or `Authorization: Bearer` token) |
+| `POST` | `/api/twitch/logout` | Clear the Twitch token cookie |
 
 ### YouTube
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `WS` | `/ws/mpeg1?video=ID&quality=720` | MPEG1-TS video stream via WebSocket for a YouTube video (text frames carry JSON `status` / `error` messages) |
-| `GET` | `/api/live-audio?video=ID` | MP3 audio stream for a YouTube video |
+| `WS` | `/ws/mpeg1?video=ID&quality=720[&start=SECONDS]` | MPEG1-TS video stream via WebSocket for a YouTube video (text frames carry JSON `status`, `offset` and `error` messages) |
+| `GET` | `/api/live-audio?video=ID[&start=SECONDS]` | MP3 audio stream for a YouTube video |
 | `GET` | `/api/youtube/catalog?category=music&offset=0&limit=24` | Popular videos this week in a category (`category` optional, defaults to `music`); returns `{source, category, categories, total, offset, items, hasMore}` |
 | `GET` | `/api/youtube/search?q=QUERY` | Search YouTube |
 | `GET` | `/api/youtube/video?id=ID` | Video metadata (title, channel, duration, views) |
+
+#### YouTube account (Google OAuth, read-only)
+
+Requires `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` and a signed-in `tvd_yt_session` cookie. Tokens stay server-side; responses contain only public account/video metadata. Errors are `401` when not signed in or the session expired, `503` when OAuth is not configured, and `502` for upstream YouTube API failures.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/youtube/account` | `{configured, loggedIn, user?}` account status (refreshes an expired access token if needed) |
+| `GET` | `/api/youtube/login` | Redirects to Google OAuth consent (`youtube.readonly`, `access_type=offline`, `prompt=consent`); shows setup instructions if unconfigured |
+| `GET` | `/api/youtube/callback` | Validates OAuth state cookie, exchanges the code, stores tokens in `youtube-oauth.json`, sets the HttpOnly session cookie and redirects to `/youtube/?youtube_login=success` |
+| `POST` | `/api/youtube/logout` | Deletes the stored session and clears the session cookie |
+| `GET` | `/api/youtube/subscriptions` | Subscribed channels (`subscriptions.list`, supports `maxResults`, `pageToken`) |
+| `GET` | `/api/youtube/subscriptions/videos` | Latest uploads across subscribed channels (`YOUTUBE_FEED_CHANNELS`, 2 latest per channel, cached 30 min) |
+| `GET` | `/api/youtube/playlists` | The signed-in user's playlists (`playlists.list`, first 50) |
+| `GET` | `/api/youtube/playlist?playlistId=ID` | Videos in one playlist (`playlistItems.list` + `videos.list`, first 50) |
+| `GET` | `/api/youtube/liked` | Videos the user liked (`videos.list?myRating=like`, first 50) |
+
+### Resume offsets, seeking, concurrency and shutdown
+
+- `start=SECONDS` (video and audio) seeks with ffmpeg `-ss SECONDS` before the input (HTTP range seek). Both pipes start at the same offset; the video WebSocket emits `{"type":"offset","offset":N}` when output begins.
+- Direct stream URLs are resolved once per YouTube video (per quality for video) with `yt-dlp -g` and cached in memory for an hour. Playback and every seek/scrub then run ffmpeg directly against the cached CDN URL, so yt-dlp is not spawned again on each seek. If ffmpeg rejects a cached URL (expired/403), the server invalidates it, re-resolves once with the JS challenge solver, and retries from the same offset.
+- Twitch channel streams are shared: all viewers of the same channel+quality receive chunks from a single `yt-dlp → ffmpeg` pipeline, which is killed when the last viewer disconnects. Direct-URL streams are shared the same way.
+- `MAX_STREAMS` caps the total number of concurrent transcode jobs; extra requests get a `503` (audio) or a WebSocket `error` frame. Slow WebSocket clients that fall far behind have chunks dropped rather than buffering unbounded data.
+- Errors are reported cleanly and every child process is tracked: `SIGTERM`/`SIGINT` stops all jobs, kills helper processes, terminates WebSocket clients and closes the HTTP server (with a 3s forced-exit fallback). Control connections send `status`/`error` JSON frames; ffmpeg is spawned with `SIGKILL` cleanup.
 
 ### Quality presets
 
 `?quality=360|480|720|1080` maps to ffmpeg scale `640:360|854:480|1280:720|1920:1080`.
 
-For YouTube, `source` in catalog responses is `"api"` when `YOUTUBE_API_KEY` is set and `"yt-dlp"` in keyless mode. Playback goes through the same `yt-dlp → ffmpeg` pipe for both Twitch and YouTube: `yt-dlp -o -` streams the selected format to stdout and ffmpeg transcodes it (the direct googlevideo URLs from `yt-dlp -g` are rejected by ffmpeg with HTTP 403). The server first tries a fast yt-dlp resolve (~1.5s, no JS runtime) and automatically retries with the Node-based JS challenge solver for videos that need it.
+For YouTube, `source` in catalog responses is `"api"` when `YOUTUBE_API_KEY` is set and `"yt-dlp"` in keyless mode. Audio and video are separate direct CDN URLs resolved with `yt-dlp -g` (fast attempt ~1–3 s, automatically retried with the Node-based JS challenge solver for videos that need it) and cached for an hour; ffmpeg then reads the direct URLs, transcoding video to MPEG1-TS and audio to MP3. Twitch live streams still use `yt-dlp -g` per shared channel+quality job and pipe the resolved URL into ffmpeg.
 
 ## How it works
 
@@ -234,7 +360,7 @@ A standalone diagnostic page that systematically tests the Tesla browser's capab
 
 Uses a two-pipe architecture to bypass the `<video>` restriction:
 
-**Video**: `yt-dlp` resolves the Twitch stream URL → `ffmpeg` encodes to MPEG1-TS → WebSocket binary → **JSMpeg** (pure JS + WebGL decoder) → canvas at 30fps
+**Video**: `yt-dlp` resolves the Twitch stream URL → `ffmpeg` encodes to MPEG1-TS → WebSocket binary → **JSMpeg** (pure JS + WebGL decoder) → canvas at 30fps. The transcode is shared per channel+quality, so additional viewers join the existing pipeline instead of spawning another ffmpeg.
 
 **Audio**: Separate HTTP stream → `ffmpeg` encodes to low-bitrate MP3 → native `<audio>` element (Tesla doesn't block audio). A fast peak limiter keeps hot source audio below full scale to reduce crackle/clipping during MP3 encoding/playback.
 
@@ -245,9 +371,13 @@ The video waits for audio to start playing before launching, then compensates fo
 The same two-pipe pipeline, driven by yt-dlp:
 
 - **Layout (YouTube-style dark UI)**: masthead with search bar (recent-search suggestions), left guide with Home + Explore categories and icons on wide screens (hamburger collapses it to an icon rail), an off-canvas drawer on narrow screens, rounded category chips, 16:9 thumbnail cards with channel avatars on a borderless grid, and loading skeletons while fetching. Search results render as horizontal rows like YouTube search.
-- **Browse**: category chips / sidebar (Music, Gaming, News, Tech, …) load "popular this week" videos; the search box queries anything. Thumbnails come from `i.ytimg.com`, click a card to play. The catalog scroll position is restored when you come back from a video.
-- **Watch page**: `#v=<id>` deep-linkable. The player has a YouTube-style control bar (back, restart, elapsed/total time with progress bar, audio −0.5s/+0.5s, mute + volume, quality gear, fullscreen). Below it: title, channel avatar/name, views + duration, action pills (**Like** stored locally, **Share** copies the deep link, **Open on YouTube**), an info box with stream status, and an **Up next** column of other videos from the current list that you can click to switch to.
-- **Play**: `yt-dlp` pipes the H.264 video-only stream into ffmpeg → MPEG1-TS → WebSocket → JSMpeg canvas; a second `yt-dlp` fetches the audio-only stream → ffmpeg → MP3 over `/api/live-audio?video=...` → native `<audio>`.
+- **Google account ("You")**: the sidebar includes a **You** section. Signed out, it offers **Sign in with Google**; signed in, it shows your channel avatar/name plus **Subscriptions** (latest uploads across your subscriptions), **Playlists** (open a playlist to play its videos, with a back button), **Liked videos** and **Sign out**. Account views play through the same player, queue, resume and seek pipeline. Setup is optional — see [Setting up Google OAuth](#setting-up-google-oauth-youtube-account).
+- **Browse**: category chips / sidebar (Music, Gaming, News, Tech, …) load "popular this week" videos; the search box queries anything. Thumbnails come from `i.ytimg.com`, click a card to play. The catalog scroll position is restored when you come back from a video. Every thumbnail has a **+ queue** button, and a **Continue watching** row above the catalog shows recently played videos with their progress.
+- **Watch page**: `#v=<id>` deep-linkable. The player has a YouTube-style control bar (back, restart, elapsed/total time with progress bar, audio −0.5s/+0.5s, mute + volume, quality gear, fullscreen). Below it: title, channel avatar/name, views + duration, action pills (**Like** stored locally, **Share** copies the deep link, **Open on YouTube**), an info box with stream status, and a side column with the **Queue** (reorder ▲▼, remove ✕, tap to play now) and **Up next** suggestions (each with a + queue button).
+- **Queue & auto-advance**: queued videos play before the rest of the current list. When a video finishes, a 5-second countdown shows the next title with **Play now** / **Cancel**; without a queue the next item from the current category/search list plays automatically. Queue and history persist in `localStorage` (`yt_queue`, `yt_history`).
+- **Resume playback**: progress is saved every couple of seconds (`yt_positions`) and on tab hide/unload, so reloading, returning after the car sleeps, or opening from **Continue watching** resumes where you left off (the player sends `start=` to the audio and video pipes; **Restart** always starts from 0).
+- **Scrubbing / seek**: drag or tap the progress bar in the player controls (a thumb tracks the position, the time preview follows your finger, and taps within 1.5 s of the current position are ignored to avoid accidental restarts). Releasing restarts both pipes at the chosen offset using the cached direct URLs and ffmpeg `-ss`, showing **Seeking to m:ss…** until the first frame decodes. The focused progress bar also supports ←/→ (or ↑/↓) to jump ±10 s. Works from the finished state too (restarts from the chosen point).
+- **Play**: `yt-dlp -g` resolves the H.264 video-only and audio-only direct URLs once per video (cached for an hour), then ffmpeg reads each URL directly — video → MPEG1-TS → WebSocket → JSMpeg canvas, audio → MP3 over `/api/live-audio?video=...` → native `<audio>`.
 - **Audio sync**: the page continuously compares `audio.currentTime` with JSMpeg's decoded video clock (`player.currentTime`) and keeps them aligned:
   - Audio is not paced (`-re` removed) so it usually starts a little before the first video frame; on the first decoded frame it is rewound to the video position.
   - If audio starts *later* than the video (slow audio resolve, or autoplay blocked until you tap **Tap to enable sound**), it is advanced to the video position, or fast-forwarded in steps to the edge of the buffered range until it catches up.
@@ -293,7 +423,25 @@ The `<video>` element is hooked by Tesla's system — they call `video.pause()` 
 - **Audio latency**: ~5s delay between video and audio (separate HTTP endpoint buffering)
 - **No native controls**: Volume, playback, and sync must be controlled via the custom UI
 - **ffmpeg dependency**: The server requires ffmpeg on the path with mpeg1video and libmp3lame support
-- **YouTube**: playback starts from the beginning of the video (no arbitrary seek), live streams are not supported, and the keyless catalog can only show popular *searches* (not the Trending feed). Some videos still need yt-dlp's JS challenge solver, adding a few seconds to startup. Audio fine-tuning is limited to the buffered range.
+- **YouTube**: scrubbing/seek and resume restart the pipes at the target offset (`ffmpeg -ss` HTTP range seek on cached direct URLs); expect roughly 1–4 s before playback resumes, and seeking lands on the nearest keyframe, so the actual restart point can be a few seconds off. Live streams are not supported, and the keyless catalog can only show popular *searches* (not the Trending feed). Some videos still need yt-dlp's JS challenge solver, adding a few seconds to the first play of that video. Audio fine-tuning is limited to the buffered range.
+- **Resume accuracy**: seeking cuts at a keyframe near the requested offset, so the actual restart point can be a few seconds off; audio/video sync still aligns both pipes automatically.
+
+## Testing
+
+Tests run with Node's built-in runner and need no network, ffmpeg, or yt-dlp:
+
+```bash
+npm install
+npm test
+```
+
+- `test/helpers.test.js` — URL allowlist (SSRF/private-host rejection), YouTube ID validation, channel sanitizing, resume-offset parsing, bitrate mapping.
+- `test/api.test.js` — boots the server on an ephemeral port and checks static serving, probe-report validation/persistence (no path leak), input validation, and WebSocket rejection of missing/invalid/SSRF URL parameters.
+- `test/auth.test.js` — with `AUTH_TOKEN` set: page/API `401`s, login form, HttpOnly cookie, `?auth=` one-time login, open-redirect protection, and WebSocket auth via cookie/query.
+- `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: direct URL resolution caching for video (per quality) and audio, `-ss` seek arguments passed to ffmpeg, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
+- `test/youtube-oauth.test.js` — with a mocked Google OAuth/YouTube Data API (`global.fetch`) and a temp token store: login redirect/scope/state cookie, callback state validation and 0600 token persistence, account status, signed-in subscriptions feed (aggregation/cache), playlists, playlist videos, liked videos, automatic access-token refresh, revoked-refresh-token cleanup, and logout.
+
+CI runs the same suite on Node 20 and 22 via [`.github/workflows/test.yml`](.github/workflows/test.yml). The Docker image build remains in its own workflow.
 
 ## License
 

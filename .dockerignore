@@ -8,6 +8,8 @@ npm-debug.log
 probe-reports
 .live
 youtube-cookies.txt
+youtube-oauth.json
+youtube-oauth.json.*
 Dockerfile
 .dockerignore
 .github
