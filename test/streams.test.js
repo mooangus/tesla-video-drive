@@ -58,6 +58,7 @@ process.env.FAKE_YTDLP_COUNT = ytCount;
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 delete process.env.AUTH_TOKEN;
 delete process.env.MAX_STREAMS;
+process.env.YOUTUBE_API_KEY = '';
 
 const srv = require('../server/server');
 let server, base, wsBase;
@@ -183,6 +184,27 @@ test('Twitch live audio/video avoid forced realtime and tiny-probe settings', as
   assert.match(args, /fps=30,scale=854:480/);
   const yt = logLines(ytLog);
   assert.ok(yt.some((line) => line.includes('best[height<=480]') && line.includes('https://www.twitch.tv/cliptest')));
+});
+
+test('YouTube live mode uses live reconnect inputs without VOD seeking or realtime throttling', async () => {
+  const audio = await fetch(base + '/api/live-audio?video=LIVEabc1234&live=1');
+  assert.equal(audio.status, 200);
+  assert.equal(await audio.text(), 'FAKE-MEDIA');
+  let ff = logLines(ffLog);
+  let args = ff[ff.length - 1];
+  assert.match(args, /-reconnect 1 -reconnect_at_eof 1/);
+  assert.ok(!/(^| )-re( |$)/.test(args));
+  assert.ok(!args.includes('-ss'), 'live audio must not receive VOD offsets');
+
+  const live = await runVideoWs(wsBase + '/ws/mpeg1?video=LIVEabc1234&quality=720&live=1');
+  assert.equal(live.closed, true, JSON.stringify(live));
+  assert.ok(live.texts.some((m) => m.type === 'offset' && m.offset === 0));
+  assert.equal(Buffer.concat(live.binaries).toString(), 'FAKE-MEDIA');
+  ff = logLines(ffLog);
+  args = ff[ff.length - 1];
+  assert.match(args, /-reconnect 1 -reconnect_at_eof 1/);
+  assert.ok(!/(^| )-re( |$)/.test(args));
+  assert.ok(!args.includes('-ss'), 'live video must not receive VOD offsets');
 });
 
 test('resolution failures and non-allowlisted URLs are rejected', async () => {

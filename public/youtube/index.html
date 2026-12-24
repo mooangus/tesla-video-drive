@@ -290,7 +290,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   <div class="searchwrap">
     <form class="searchform" id="searchForm" role="search">
       <div class="sbox">
-        <input id="q" type="search" placeholder="Search" autocomplete="off" enterkeyhint="search" aria-label="Search">
+        <input id="q" type="search" placeholder="Search videos or paste a YouTube live channel link" autocomplete="off" enterkeyhint="search" aria-label="Search videos or open a YouTube live channel">
         <button type="button" class="clearbtn" id="clearBtn" title="Clear" aria-label="Clear search" hidden><span class="ic" data-icon="close"></span></button>
       </div>
       <button type="submit" class="searchbtn" title="Search" aria-label="Search"><span class="ic" data-icon="search"></span></button>
@@ -501,6 +501,12 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (n >= 1e3) return Math.round(n / 1e3) + 'K views';
     return n + ' views';
   }
+  function fmtViewers(n) {
+    if (n == null) return '';
+    if (n >= 1e6) return trimZero((n / 1e6).toFixed(1)) + 'M watching';
+    if (n >= 1e3) return trimZero((n / 1e3).toFixed(1)) + 'K watching';
+    return n + ' watching';
+  }
   function sourceLabel(src) { return src === 'youtube-api' ? 'YouTube Data API' : 'yt-dlp'; }
   function getJSON(url) {
     return fetch(url, { headers: { Accept: 'application/json' } }).then(function (r) {
@@ -536,7 +542,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     img.onerror = function () { img.style.display = 'none'; thumb.classList.add('noimg'); };
     img.src = thumbUrl(it.id);
     thumb.appendChild(img);
-    thumb.appendChild(el('span', 'badge' + (it.duration == null ? ' live' : ''), it.duration == null ? 'LIVE' : fmtDur(it.duration)));
+    var live = !!it.live || it.duration == null;
+    thumb.appendChild(el('span', 'badge' + (live ? ' live' : ''), live ? 'LIVE' : fmtDur(it.duration)));
   }
 
   var state = { categories: [], category: null, homeCategory: null, query: '', items: [], total: 0, hasMore: false, source: '', reqId: 0, scrollY: 0, view: 'catalog', playlistId: null };
@@ -892,7 +899,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     var text = el('div', 'ctext');
     text.appendChild(el('div', 'ctitle', it.title || it.id));
     text.appendChild(el('div', 'cchan', it.channel || '\u00a0'));
-    text.appendChild(el('div', 'cmeta', fmtViews(it.views) || (it.duration == null ? 'Live now' : '')));
+    text.appendChild(el('div', 'cmeta', (it.live && it.viewers != null ? fmtViewers(it.viewers) : fmtViews(it.views)) || (it.live || it.duration == null ? 'Live now' : '')));
     body.appendChild(text);
     card.appendChild(body);
     card.onclick = function () { playItem(it); };
@@ -962,12 +969,17 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       renderSidebar();
       renderItems(newItems, append);
       var cat = state.categories.filter(function (c) { return c.id === state.category; })[0];
-      var title = state.category === 'trending' ? 'Trending' : 'Popular this week \u00b7 ' + (cat ? cat.name : state.category);
-      setList(title, state.items.length + (state.total > state.items.length ? ' of ' + state.total : '') + ' videos \u00b7 ' + sourceLabel(d.source));
+      var title = state.category === 'trending' ? 'Trending'
+        : (state.category === 'live' ? 'Top live channels' : 'Popular this week \u00b7 ' + (cat ? cat.name : state.category));
+      var noun = state.category === 'live' ? 'live channels' : 'videos';
+      setList(title, state.items.length + (state.total > state.items.length ? ' of ' + state.total : '') + ' ' + noun + ' \u00b7 ' + sourceLabel(d.source));
       $('moreBtn').textContent = 'Show more';
       $('moreBtn').disabled = false;
       $('moreBtn').hidden = !state.hasMore;
-      if (!state.items.length) { gridEl.className = 'grid'; setMsg('No videos found for this category.'); }
+      if (!state.items.length) {
+        gridEl.className = 'grid';
+        setMsg(state.category === 'live' ? 'No live channels found right now. Try again shortly.' : 'No videos found for this category.');
+      }
       if (current) renderUpNext();
     }).catch(function (e) {
       if (reqId !== state.reqId) return;
@@ -985,9 +997,61 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     });
   }
 
+  function normalizeLiveChannelUrl(value) {
+    var s = String(value || '').trim();
+    if (!s) return '';
+    if (/^@[A-Za-z0-9_.-]+$/.test(s)) s = 'https://www.youtube.com/' + s + '/live';
+    else if (!/^https?:\/\//i.test(s)) s = 'https://' + s.replace(/^\/+/, '');
+    var u;
+    try { u = new URL(s); } catch (e) { return ''; }
+    if (['youtube.com', 'www.youtube.com', 'm.youtube.com'].indexOf(u.hostname.toLowerCase()) < 0 || u.username || u.password) return '';
+    var p = u.pathname.replace(/\/+$/, '') || '/';
+    var root = /^\/(?:@[A-Za-z0-9_.-]+|channel\/[A-Za-z0-9_-]{20,32}|c\/[A-Za-z0-9_.-]+|user\/[A-Za-z0-9_.-]+)$/.test(p);
+    var channelLive = /^\/(?:@[A-Za-z0-9_.-]+|channel\/[A-Za-z0-9_-]{20,32}|c\/[A-Za-z0-9_.-]+|user\/[A-Za-z0-9_.-]+)\/live$/.test(p);
+    var videoLive = /^\/live\/[A-Za-z0-9_-]{11}$/.test(p);
+    if (root) p += '/live';
+    else if (p === '/watch' && isYTId(u.searchParams.get('v'))) return 'https://www.youtube.com/watch?v=' + encodeURIComponent(u.searchParams.get('v'));
+    else if (!channelLive && !videoLive) return '';
+    return 'https://www.youtube.com' + p;
+  }
+
+  function openLiveChannel(liveUrl, fromRoute) {
+    if (current && current.live && current.liveUrl === liveUrl && !$('playerView').hidden) return;
+    if (current || session || !$('playerView').hidden) {
+      if (fromRoute) { stopPlayback(); current = null; }
+      else leavePlayer();
+    }
+    var reqId = ++state.reqId;
+    state.query = '';
+    state.category = null;
+    state.items = [];
+    qInput.value = '';
+    $('clearBtn').hidden = true;
+    hideSugg();
+    showPlayerView();
+    $('watchSide').hidden = true;
+    $('upList').innerHTML = '';
+    renderNowPlaying({ id: 'LIVE', title: 'Opening live channel…', channel: 'YouTube', live: true, liveUrl: liveUrl });
+    setPStatus('Resolving current live stream…');
+    setOverlay('Resolving live channel…', true);
+    getJSON('/api/youtube/live/resolve?url=' + encodeURIComponent(liveUrl)).then(function (d) {
+      if (reqId !== state.reqId) return;
+      if (!d.item || !d.item.live) throw new Error('No active live stream was found for this channel.');
+      playItem(d.item, { fresh: true, liveResolved: true });
+    }).catch(function (e) {
+      if (reqId !== state.reqId) return;
+      setPStatus(e.message || 'Could not open this live channel.');
+      setOverlay(e.message || 'Could not open this live channel.', false, 'Retry', function () {
+        openLiveChannel(liveUrl, true);
+      }, 'Browse', function () { goCatalog(); });
+    });
+  }
+
   function doSearch(q) {
     q = (q || '').trim();
     if (!q) return;
+    var liveUrl = normalizeLiveChannelUrl(q);
+    if (liveUrl) { openLiveChannel(liveUrl, false); return; }
     if (current || session || !$('playerView').hidden) leavePlayer();
     saveRecent(q);
     hideSugg();
@@ -1064,6 +1128,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       channel: String(it.channel || '').slice(0, 120),
       duration: (typeof it.duration === 'number' && isFinite(it.duration)) ? Math.round(it.duration) : null,
       views: (typeof it.views === 'number' && isFinite(it.views)) ? it.views : null,
+      live: !!it.live,
+      viewers: (typeof it.viewers === 'number' && isFinite(it.viewers)) ? it.viewers : null,
+      liveUrl: typeof it.liveUrl === 'string' ? it.liveUrl.slice(0, 500) : '',
     };
   }
   function historyItem(it) {
@@ -1193,7 +1260,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
   function addHistory(v) {
     var item = itemFromAny(v);
-    if (!item) return;
+    if (!item || item.live) return;
     item.at = Date.now();
     var h = getHistory().filter(function (x) { return x.id !== item.id; });
     h.unshift(item);
@@ -1212,8 +1279,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     var o = getPositions();
     if (o[id]) { delete o[id]; savePositions(o); }
   }
-  function savePos(id, t, d) {
-    if (!isYTId(id) || !(t > 3) || !isFinite(t)) return;
+  function savePos(id, t, d, live) {
+    if (live || !isYTId(id) || !(t > 3) || !isFinite(t)) return;
     if (d != null && isFinite(d) && t >= d - 10) { clearPos(id); return; }
     var o = getPositions();
     o[id] = { t: Math.floor(t), d: (d != null && isFinite(d)) ? Math.round(d) : null, at: Date.now() };
@@ -1225,7 +1292,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     savePositions(o);
   }
   function getResumeStart(item) {
-    if (!item || !item.id) return 0;
+    if (!item || !item.id || item.live) return 0;
     var p = getPositions()[item.id];
     if (!p || !(p.t > 3)) return 0;
     var dur = item.duration != null ? item.duration : p.d;
@@ -1233,7 +1300,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     return Math.floor(p.t);
   }
   function saveProgress(s, force) {
-    if (!s || !s.started || s.ended || !s.video) return;
+    if (!s || !s.started || s.ended || !s.video || s.video.live) return;
     var rel = videoTime(s);
     if (rel == null) return;
     var abs = rel + (s.offset || 0);
@@ -1327,11 +1394,19 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
   function setClockZero(v) {
     lastClock = '';
-    $('pTime').textContent = '0:00 / ' + (v && v.duration != null ? fmtDur(v.duration) : '--:--');
+    pBar.hidden = !!(v && v.live);
+    $('pTime').textContent = v && v.live ? 'LIVE' : ('0:00 / ' + (v && v.duration != null ? fmtDur(v.duration) : '--:--'));
     setProgressUi(0);
   }
   function updateClock(s) {
     if (scrub.active) return;
+    if ((s && s.video && s.video.live) || (current && current.live)) {
+      pBar.hidden = true;
+      if ($('pTime').textContent !== 'LIVE') $('pTime').textContent = 'LIVE';
+      setProgressUi(0);
+      return;
+    }
+    pBar.hidden = false;
     var abs = absTime(s);
     // While a resumed/seeking stream is still resolving, show the target offset.
     var elapsed = abs != null ? abs : ((s && s.offset) ? s.offset : 0);
@@ -1344,6 +1419,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
   // ---------- scrubbing (seek = restart pipes at the target offset) ----------
   function playerDuration() {
+    if (current && current.live) return null;
     if (current && current.duration != null && current.duration > 0) return current.duration;
     if (session && session.video && session.video.duration != null && session.video.duration > 0) return session.video.duration;
     return null;
@@ -1448,17 +1524,31 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     $('pChannel').textContent = v.channel || 'YouTube';
     setAvatar($('pAvatar'), v.channel || v.id);
     var parts = [];
-    if (v.views != null) parts.push(fmtViews(v.views));
-    if (v.duration != null) parts.push(fmtDur(v.duration));
+    if (v.live) {
+      parts.push('LIVE');
+      if (v.viewers != null) parts.push(fmtViewers(v.viewers));
+    } else {
+      if (v.views != null) parts.push(fmtViews(v.views));
+      if (v.duration != null) parts.push(fmtDur(v.duration));
+    }
     $('pMeta').textContent = parts.join(' \u00b7 ');
-    $('ytLink').href = 'https://www.youtube.com/watch?v=' + encodeURIComponent(v.id);
+    $('ytLink').href = v.liveUrl || ('https://www.youtube.com/watch?v=' + encodeURIComponent(v.id));
     setLikeBtn(getLiked().indexOf(v.id) >= 0);
     var dm = [];
-    if (v.views != null) dm.push(fmtViews(v.views));
-    if (v.duration != null) dm.push(fmtDur(v.duration));
+    if (v.live) {
+      dm.push('LIVE');
+      if (v.viewers != null) dm.push(fmtViewers(v.viewers));
+    } else {
+      if (v.views != null) dm.push(fmtViews(v.views));
+      if (v.duration != null) dm.push(fmtDur(v.duration));
+    }
     dm.push(quality + 'p');
     if (state.source) dm.push(sourceLabel(state.source));
     $('descMeta').textContent = dm.join(' \u00b7 ');
+    $('pBar').hidden = !!v.live;
+    $('restartBtn').title = v.live ? 'Reconnect to live stream' : 'Restart from the beginning';
+    $('restartBtn').setAttribute('aria-label', v.live ? 'Reconnect to live stream' : 'Restart');
+    if (v.live) $('pTime').textContent = 'LIVE';
     document.title = (v.title || v.id) + ' \u2014 Tesla Video Drive';
   }
 
@@ -1674,6 +1764,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       s.closedHandled = true;
       if (s.errorMessage) {
         failPlayback(s, (s.started ? 'Stream interrupted: ' : 'Can\u2019t play this video: ') + s.errorMessage);
+      } else if (s.video.live) {
+        failPlayback(s, 'The live stream ended or disconnected. Retry to reconnect.');
       } else if (s.started) finishPlayback(s);
       else failPlayback(s, 'Stream ended before video started. The video may be unavailable or restricted.');
     }
@@ -1785,8 +1877,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
   function startPlayback(video, startAt, seeking) {
     stopPlayback();
-    var start = (typeof startAt === 'number' && isFinite(startAt) && startAt > 0) ? Math.floor(startAt) : 0;
-    if (start <= 0) clearPos(video.id);
+    var start = video.live ? 0 : ((typeof startAt === 'number' && isFinite(startAt) && startAt > 0) ? Math.floor(startAt) : 0);
+    if (start <= 0 && !video.live) clearPos(video.id);
     var s = {
       video: video, player: null, started: false, frames: 0, fpsCount: 0, lastFps: 0,
       audioPlaying: false, audioFailed: false, audioBlocked: false,
@@ -1826,7 +1918,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       s.audioFailed = true;
       setPStatus('Audio stream unavailable \u2014 playing video only');
     };
-    audio.src = '/api/live-audio?video=' + encodeURIComponent(video.id) + (start > 0 ? '&start=' + start : '') + '&_=' + Date.now();
+    audio.src = '/api/live-audio?video=' + encodeURIComponent(video.id) + (video.live ? '&live=1' : (start > 0 ? '&start=' + start : '')) + '&_=' + Date.now();
     audio.load();
     var pr = audio.play();
     if (pr && pr.catch) {
@@ -1842,7 +1934,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
     // --- Video pipe (MPEG1 over WebSocket \u2192 JSMpeg canvas) ---
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality + (start > 0 ? '&start=' + start : '');
+      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality
+      + (video.live ? '&live=1' : (start > 0 ? '&start=' + start : ''));
     try {
       s.player = new JSMpeg.Player(wsUrl, {
         canvas: canvas,
@@ -1893,6 +1986,10 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (!$('catalogView').hidden) state.scrollY = window.scrollY || 0;
     var video = itemFromAny(item);
     if (!video) return;
+    if (video.live && !opts.liveResolved) {
+      var liveUrl = normalizeLiveChannelUrl(video.liveUrl || ('https://www.youtube.com/watch?v=' + encodeURIComponent(video.id)));
+      if (liveUrl) { openLiveChannel(liveUrl, false); return; }
+    }
     current = video;
     clearNextTimers();
     if (queueHas(video.id)) {
@@ -1902,14 +1999,21 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     renderNowPlaying(video);
     renderUpNext();
     window.scrollTo(0, 0);
-    var hash = '#v=' + video.id;
+    var hash = video.live
+      ? '#live=' + encodeURIComponent(video.liveUrl || ('https://www.youtube.com/watch?v=' + encodeURIComponent(video.id)))
+      : '#v=' + video.id;
     if (location.hash !== hash) location.hash = hash;
-    addHistory(video);
-    var start = opts.fresh ? 0 : getResumeStart(video);
+    if (!video.live) addHistory(video);
+    var start = video.live || opts.fresh ? 0 : getResumeStart(video);
     startPlayback(video, start);
-    if (item._incomplete) {
+    if (item._incomplete && !video.live) {
       getJSON('/api/youtube/video?id=' + encodeURIComponent(video.id)).then(function (d) {
         if (!current || current.id !== video.id || !d.video) return;
+        if (d.video.live && !current.live) {
+          var liveUrl = d.video.liveUrl || ('https://www.youtube.com/watch?v=' + encodeURIComponent(video.id));
+          openLiveChannel(liveUrl, false);
+          return;
+        }
         current = Object.assign({}, current, d.video);
         addHistory(current);
         renderNowPlaying(current);
@@ -1930,7 +2034,16 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
 
   function handleRoute() {
-    var m = /(?:^|[#&])v=([A-Za-z0-9_-]{11})/.exec(location.hash || '');
+    var hash = location.hash || '';
+    var live = /^#live=(.*)$/.exec(hash);
+    if (live) {
+      var liveUrl = '';
+      try { liveUrl = normalizeLiveChannelUrl(decodeURIComponent(live[1])); } catch (e) {}
+      if (liveUrl) openLiveChannel(liveUrl, true);
+      else goCatalog();
+      return;
+    }
+    var m = /(?:^|[#&])v=([A-Za-z0-9_-]{11})/.exec(hash);
     if (m) {
       if (!current || current.id !== m[1]) openById(m[1]);
     } else if (current || session || !$('playerView').hidden) {
@@ -2079,7 +2192,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   $('moreBtn').onclick = function () { if (!state.query) loadCatalog(state.category, true); };
   $('backBtn').onclick = goCatalog;
   $('restartBtn').onclick = function () {
-    if (current) { clearPos(current.id); startPlayback(current, 0); }
+    if (current) { if (!current.live) clearPos(current.id); startPlayback(current, 0); }
   };
   qualitySel.onchange = function () {
     quality = parseInt(this.value, 10) || 720;
@@ -2088,7 +2201,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       renderNowPlaying(current);
       if (session) {
         var at = 0;
-        if (session.started) { var a = absTime(session); if (a != null && a > 3) at = Math.floor(a); }
+        if (!current.live && session.started) { var a = absTime(session); if (a != null && a > 3) at = Math.floor(a); }
         startPlayback(current, at);
       }
     }

@@ -373,6 +373,7 @@ const YT_CATEGORIES = [
   { id: 'animals', name: 'Animals', query: 'animals' },
 ];
 const YT_TRENDING = { id: 'trending', name: 'Trending', query: '' };
+const YT_LIVE = { id: 'live', name: 'Live', query: 'live' };
 const YT_MAX_DURATION = 3 * 60 * 60; // skip multi-hour mixes/streams in browse grids
 const YT_CATALOG_FETCH = 48;
 
@@ -401,12 +402,16 @@ function parseYtdlpJsonLines(out) {
 
 function ytItem(entry) {
   if (!entry || !isYouTubeId(entry.id)) return null;
+  const live = entry.is_live === true || entry.live_status === 'is_live';
+  const viewers = entry.concurrent_view_count != null ? parseInt(entry.concurrent_view_count, 10) : null;
   return {
     id: entry.id,
     title: entry.title || entry.id,
     channel: entry.channel || entry.uploader || '',
-    duration: typeof entry.duration === 'number' ? Math.round(entry.duration) : null,
+    duration: live ? null : (typeof entry.duration === 'number' ? Math.round(entry.duration) : null),
     views: typeof entry.view_count === 'number' ? entry.view_count : null,
+    live: live,
+    viewers: isFinite(viewers) ? viewers : null,
   };
 }
 
@@ -420,12 +425,17 @@ function ytItemFromApi(v) {
   const sn = v.snippet || {};
   const cd = v.contentDetails || {};
   const st = v.statistics || {};
+  const liveDetails = v.liveStreamingDetails || {};
+  const live = sn.liveBroadcastContent === 'live' || (!!liveDetails.actualStartTime && !liveDetails.actualEndTime);
+  const viewers = liveDetails.concurrentViewers != null ? parseInt(liveDetails.concurrentViewers, 10) : null;
   return {
     id: v.id,
     title: sn.title || v.id,
     channel: sn.channelTitle || sn.videoOwnerChannelTitle || '',
-    duration: parseISODuration(cd.duration),
+    duration: live ? null : parseISODuration(cd.duration),
     views: st.viewCount != null ? parseInt(st.viewCount, 10) : null,
+    live: live,
+    viewers: isFinite(viewers) ? viewers : null,
   };
 }
 
@@ -451,6 +461,40 @@ async function youtubeApiSearch(query, order, publishedAfter, maxResults) {
   return ids.map(function (id) { return byId.get(id); }).filter(Boolean).map(ytItemFromApi);
 }
 
+async function getTopLiveItems() {
+  if (YOUTUBE_API_KEY) {
+    const sr = await youtubeApi('search', {
+      part: 'snippet', type: 'video', eventType: 'live', order: 'viewCount',
+      maxResults: String(YT_CATALOG_FETCH), regionCode: YOUTUBE_REGION,
+    });
+    const ids = (sr.items || []).map(function (item) { return item.id && item.id.videoId; }).filter(Boolean);
+    if (!ids.length) return [];
+    const vr = await youtubeApi('videos', {
+      part: 'snippet,contentDetails,statistics,liveStreamingDetails', id: ids.join(','), maxResults: '50',
+    });
+    const byId = new Map((vr.items || []).map(function (video) { return [video.id, video]; }));
+    return ids.map(function (id) {
+      const item = byId.get(id);
+      if (!item) return null;
+      const normalized = ytItemFromApi(item);
+      if (!normalized.live) return null;
+      normalized.liveUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(id);
+      return normalized;
+    }).filter(Boolean).sort(function (a, b) { return (b.viewers || 0) - (a.viewers || 0); }).slice(0, YT_CATALOG_FETCH);
+  }
+
+  const out = await ytdlp(YTDLP_YT_ARGS.concat([
+    '--flat-playlist', '--dump-json', '--playlist-end', String(YT_CATALOG_FETCH), 'ytsearch' + YT_CATALOG_FETCH + ':live',
+  ]));
+  return dedupeItems(parseYtdlpJsonLines(out).map(ytItem).filter(function (item) { return item && item.live; }))
+    .map(function (item) {
+      item.liveUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(item.id);
+      return item;
+    })
+    .sort(function (a, b) { return (b.viewers || 0) - (a.viewers || 0); })
+    .slice(0, YT_CATALOG_FETCH);
+}
+
 // Small in-memory TTL cache with in-flight request dedupe
 const ytCache = new Map();
 function cachedYt(key, ttlMs, fn) {
@@ -466,7 +510,9 @@ function cachedYt(key, ttlMs, fn) {
 }
 
 function ytCategories() {
-  return YOUTUBE_API_KEY ? [YT_TRENDING].concat(YT_CATEGORIES) : YT_CATEGORIES;
+  return YOUTUBE_API_KEY
+    ? [YT_TRENDING, YT_LIVE].concat(YT_CATEGORIES)
+    : [YT_CATEGORIES[0], YT_LIVE].concat(YT_CATEGORIES.slice(1));
 }
 
 function ytSource() {
@@ -486,10 +532,15 @@ function dedupeItems(items) {
 // can extend to 48 without another yt-dlp/API round-trip.
 function getCatalog(categoryId) {
   const cats = ytCategories();
-  const cat = cats.find(function (c) { return c.id === categoryId; }) || cats[0];
-  return cachedYt('catalog:' + cat.id + ':' + ytSource(), 10 * 60 * 1000, async function () {
+  const defaultCategory = cats.find(function (c) { return c.id === 'trending'; })
+    || cats.find(function (c) { return c.id === 'music'; }) || cats[0];
+  const cat = cats.find(function (c) { return c.id === categoryId; }) || defaultCategory;
+  const ttl = cat.id === 'live' ? (YOUTUBE_API_KEY ? 30 * 60 * 1000 : 3 * 60 * 1000) : 10 * 60 * 1000;
+  return cachedYt('catalog:' + cat.id + ':' + ytSource(), ttl, async function () {
     let items;
-    if (YOUTUBE_API_KEY) {
+    if (cat.id === 'live') {
+      items = await getTopLiveItems();
+    } else if (YOUTUBE_API_KEY) {
       if (cat.id === 'trending') {
         const r = await youtubeApi('videos', {
           part: 'snippet,contentDetails,statistics', chart: 'mostPopular', maxResults: String(YT_CATALOG_FETCH), regionCode: YOUTUBE_REGION,
@@ -580,6 +631,73 @@ app.get('/api/youtube/video', async function (req, res) {
     res.json({ source: ytSource(), video: await getYouTubeVideo(id) });
   } catch (e) {
     res.status(502).json({ error: e.message || 'Failed to load video' });
+  }
+});
+
+function normalizeYouTubeLiveUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 500) return '';
+  let u;
+  try { u = new URL(raw.trim()); } catch (e) { return ''; }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password) return '';
+  if (!['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(u.hostname.toLowerCase())) return '';
+  let pathname = u.pathname.replace(/\/+$/, '') || '/';
+  if (pathname === '/watch') {
+    const id = u.searchParams.get('v') || '';
+    return isYouTubeId(id) ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(id) : '';
+  }
+  const rootChannel = /^\/(?:@[A-Za-z0-9_.-]+|channel\/[A-Za-z0-9_-]{20,32}|c\/[A-Za-z0-9_.-]+|user\/[A-Za-z0-9_.-]+)$/.test(pathname);
+  const liveChannel = /^\/(?:@[A-Za-z0-9_.-]+|channel\/[A-Za-z0-9_-]{20,32}|c\/[A-Za-z0-9_.-]+|user\/[A-Za-z0-9_.-]+)\/live$/.test(pathname);
+  const liveVideo = /^\/live\/[A-Za-z0-9_-]{11}$/.test(pathname);
+  if (rootChannel) pathname += '/live';
+  else if (!liveChannel && !liveVideo) return '';
+  return 'https://www.youtube.com' + pathname;
+}
+
+function getYouTubeLiveChannel(raw) {
+  const liveUrl = normalizeYouTubeLiveUrl(raw);
+  if (!liveUrl) {
+    const e = new Error('Use a YouTube channel link such as youtube.com/@handle/live');
+    e.httpStatus = 400;
+    throw e;
+  }
+  return cachedYt('live-channel:' + liveUrl, 30000, async function () {
+    async function readInfo(withJs) {
+      const args = (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat(['--skip-download', '--dump-single-json', liveUrl]);
+      const out = await ytdlp(args);
+      const parsed = JSON.parse(out);
+      if (parsed && Array.isArray(parsed.entries)) {
+        return parsed.entries.filter(Boolean).find(function (entry) { return entry.is_live === true || entry.live_status === 'is_live'; }) || parsed.entries[0] || parsed;
+      }
+      return parsed;
+    }
+    let entry;
+    try { entry = await readInfo(false); }
+    catch (e) { entry = await readInfo(true); }
+    const live = entry && (entry.is_live === true || entry.live_status === 'is_live');
+    if (!live) {
+      const e = new Error(entry && entry.live_status === 'is_upcoming' ? 'This YouTube channel has a scheduled stream, but is not live yet' : 'This YouTube channel is not live right now');
+      e.httpStatus = entry && entry.live_status === 'is_upcoming' ? 409 : 404;
+      throw e;
+    }
+    const item = ytItem(entry);
+    if (!item) {
+      const e = new Error('Could not identify the active YouTube live stream');
+      e.httpStatus = 502;
+      throw e;
+    }
+    item.live = true;
+    item.duration = null;
+    item.liveUrl = liveUrl;
+    return item;
+  });
+}
+
+app.get('/api/youtube/live/resolve', async function (req, res) {
+  try {
+    const item = await getYouTubeLiveChannel(String(req.query.url || ''));
+    res.set('Cache-Control', 'no-store').json({ source: 'yt-dlp', item: item });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not resolve YouTube live channel' });
   }
 });
 
@@ -2182,8 +2300,8 @@ function videoFormat(q) {
 }
 const YT_AUDIO_FORMAT = 'bestaudio[protocol^=http]/bestaudio/best';
 
-function ytDirectKey(videoId, kind, quality) {
-  return videoId + '|' + kind + (kind === 'video' ? '|' + quality : '');
+function ytDirectKey(videoId, kind, quality, live) {
+  return videoId + '|' + kind + (kind === 'video' ? '|' + quality : '') + (live ? '|live' : '');
 }
 
 function invalidateYouTubeDirect(key, url) {
@@ -2196,7 +2314,7 @@ function invalidateYouTubeDirect(key, url) {
 // opts.forceJs: skip the fast path and use yt-dlp's JS challenge solver
 function resolveYouTubeDirect(videoId, kind, quality, opts) {
   opts = opts || {};
-  const key = ytDirectKey(videoId, kind, quality);
+  const key = ytDirectKey(videoId, kind, quality, !!opts.live);
   if (opts.refresh) {
     ytDirectCache.delete(key);
   } else {
@@ -2224,7 +2342,7 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
     promise = get(false).catch(function () { return get(true); });
   }
   promise = promise.then(function (streamUrl) {
-    ytDirectCache.set(key, { url: streamUrl, expiresAt: Date.now() + YT_DIRECT_TTL_MS });
+    ytDirectCache.set(key, { url: streamUrl, expiresAt: Date.now() + (opts.live ? 2 * 60 * 1000 : YT_DIRECT_TTL_MS) });
     while (ytDirectCache.size > 200) ytDirectCache.delete(ytDirectCache.keys().next().value);
     return { url: streamUrl, key: key };
   });
@@ -2245,12 +2363,13 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
 async function streamYouTubeAudio(req, res) {
   const videoId = String(req.query.video || '');
   if (!isYouTubeId(videoId)) return res.status(400).json({ error: 'Invalid video id' });
-  const requestedStart = parseStart(req.query.start);
+  const live = req.query.live === '1';
+  const requestedStart = live ? 0 : parseStart(req.query.start);
   if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
 
   let info;
   try {
-    info = await resolveYouTubeDirect(videoId, 'audio', null);
+    info = await resolveYouTubeDirect(videoId, 'audio', null, { live: live });
   } catch (e) {
     return res.status(502).json({ error: lastLine(e.message) || 'Could not resolve audio stream' });
   }
@@ -2283,8 +2402,9 @@ async function streamYouTubeAudio(req, res) {
   function spawnPipe(url, from, retried) {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (from > 0) args.push('-ss', String(from));
-    // No -re here: let ffmpeg push audio to the browser as fast as it arrives.
+    if (live) args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    else if (from > 0) args.push('-ss', String(from));
+    // Live inputs are network-paced; never apply -re to a live playlist.
     args.push('-i', url, '-vn',
       '-c:a', 'libmp3lame', '-b:a', '48k', '-ar', '22050', '-ac', '1',
       '-af', 'alimiter=limit=0.65:level=false:latency=true',
@@ -2309,7 +2429,7 @@ async function streamYouTubeAudio(req, res) {
         // (with the JS solver) and try once more.
         invalidateYouTubeDirect(info.key, url);
         if (!retried) {
-          resolveYouTubeDirect(videoId, 'audio', null, { refresh: true, forceJs: true })
+          resolveYouTubeDirect(videoId, 'audio', null, { refresh: true, forceJs: true, live: live })
             .then(function (fresh) { if (!closed) spawnPipe(fresh.url, from, true); })
             .catch(function () { finish(); });
           return;
@@ -2385,11 +2505,12 @@ app.get('/api/live-audio', async function (req, res) {
 // ffmpeg reads the cached direct video-only URL, seeks with `-ss N` and
 // encodes to MPEG1-TS. Only one yt-dlp resolution is needed per video+quality.
 // ============================================================
-async function streamYouTube(ws, videoId, quality, startAt) {
+async function streamYouTube(ws, videoId, quality, startAt, live) {
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
   const bitrate = ({ 360: '700k', 480: '1000k', 720: '1500k', 1080: '2800k' })[q];
-  const requestedStart = parseStart(startAt);
+  live = !!live;
+  const requestedStart = live ? 0 : parseStart(startAt);
 
   if (!capacityAvailable()) {
     sendJson(ws, { type: 'error', message: 'Server busy: too many active streams' });
@@ -2421,8 +2542,10 @@ async function streamYouTube(ws, videoId, quality, startAt) {
   function spawnStream(info, from, retried) {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error'];
-    if (from > 0) args.push('-ss', String(from));
-    args.push('-re', '-i', info.url, '-an',
+    if (!live && from > 0) args.push('-ss', String(from));
+    if (live) args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    else args.push('-re');
+    args.push('-i', info.url, '-an',
       '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate, '-bf', '0',
       '-vf', 'fps=30,scale=' + scale,
       '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-');
@@ -2454,7 +2577,7 @@ async function streamYouTube(ws, videoId, quality, startAt) {
         // with the JS solver and retry from the same offset.
         invalidateYouTubeDirect(info.key, info.url);
         if (!retried) {
-          resolveYouTubeDirect(videoId, 'video', q, { refresh: true, forceJs: true })
+          resolveYouTubeDirect(videoId, 'video', q, { refresh: true, forceJs: true, live: live })
             .then(function (fresh) { if (!closed) spawnStream(fresh, from, true); })
             .catch(function (e) {
               fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
@@ -2478,7 +2601,7 @@ async function streamYouTube(ws, videoId, quality, startAt) {
 
   let info;
   try {
-    info = await resolveYouTubeDirect(videoId, 'video', q);
+    info = await resolveYouTubeDirect(videoId, 'video', q, { live: live });
   } catch (e) {
     fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
     return;
@@ -2519,7 +2642,7 @@ wss.on('connection', function (ws, req) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    streamYouTube(ws, videoId, quality, url.searchParams.get('start'));
+    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1');
     return;
   }
 
