@@ -2554,10 +2554,16 @@ function createMpeg1Job(key, source, scale) {
     args.push('-i', streamUrl);
     args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const h264 = source.codec === 'h264';
     procs.push(ffmpeg);
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
-      for (const sub of job.subs) safeSend(sub.ws, chunk);
+      for (const sub of job.subs) {
+        // Raw H.264 cannot survive dropped chunks the way MPEG-TS can: a slow
+        // client would get a corrupted bitstream (freezes/artifacts). Close it
+        // instead so it reconnects cleanly at the live edge.
+        if (!safeSend(sub.ws, chunk) && h264) { try { sub.ws.close(); } catch (e) {} }
+      }
     });
     ffmpeg.stderr.on('data', function () {});
     ffmpeg.on('error', function (e) {
@@ -3011,7 +3017,9 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         sendJson(ws, { type: 'offset', offset: from });
         sendJson(ws, { type: 'status', message: 'Streaming' });
       }
-      safeSend(ws, chunk);
+      // Raw H.264 cannot survive dropped chunks the way MPEG-TS can: a slow
+      // client would get a corrupted bitstream. Close it so it reconnects.
+      if (!safeSend(ws, chunk) && codec === 'h264') { try { ws.close(); } catch (e) {} }
     });
     ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
     ffmpeg.on('error', function (e) {

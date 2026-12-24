@@ -204,6 +204,11 @@
       this.gotKey = true;
     }
     if (!this.decoder || this.decoder.state !== 'configured') return;
+    // If the decoder is backed up (bursty delivery), let it drain before
+    // feeding more deltas; always allow keyframes so the stream can resync.
+    var qsz = 0;
+    try { qsz = this.decoder.decodeQueueSize; } catch (e) {}
+    if (qsz > 12 && !hasKey) return;
     for (i = 0; i < units.length; i++) {
       type = nalType(units[i]);
       if (type !== 1 && type !== 5 && type !== 7 && type !== 8) continue;
