@@ -78,6 +78,17 @@ const mobileAuthStates = new Map();
 // otherwise falls back to yt-dlp search scraping — no key required)
 const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || '';
 const YOUTUBE_REGION = process.env.YOUTUBE_REGION || 'US';
+
+// Xtream-compatible IPTV provider credentials stay server-side. The stream
+// host can be overridden when the provider uses a separate CDN hostname.
+const IPTV_BASE_URL = process.env.IPTV_BASE_URL || '';
+const IPTV_STREAM_BASE_URL = process.env.IPTV_STREAM_BASE_URL || '';
+const IPTV_USERNAME = process.env.IPTV_USERNAME || '';
+const IPTV_PASSWORD = process.env.IPTV_PASSWORD || '';
+const iptvMediaSessions = new Map();
+const iptvSearchCatalogCache = new Map();
+const iptvSearchCatalogPending = new Map();
+
 // Fast path: no JS runtime, resolves in ~1-2s and covers H.264 up to 1080p.
 const YTDLP_YT_ARGS = ['--no-warnings', '--no-playlist'];
 // Fallback path: let yt-dlp use Node as JS runtime to solve YouTube JS
@@ -2089,6 +2100,289 @@ app.get('/api/twitch/following', async function (req, res) {
 });
 
 // ============================================================
+// IPTV: Xtream-compatible provider catalog, EPG and playback grants
+// Provider credentials and full stream URLs stay on the server.
+// ============================================================
+function iptvConfig() {
+  if (!IPTV_BASE_URL || !IPTV_USERNAME || !IPTV_PASSWORD) return null;
+  try {
+    const api = new URL(IPTV_BASE_URL);
+    if ((api.protocol !== 'http:' && api.protocol !== 'https:') || api.username || api.password) return null;
+    api.search = ''; api.hash = '';
+    const apiRoot = api.href.replace(/\/+$/, '');
+    const apiUrl = /\/player_api\.php$/i.test(apiRoot) ? apiRoot : apiRoot + '/player_api.php';
+    const defaultStreamRoot = /\/player_api\.php$/i.test(apiRoot) ? apiRoot.replace(/\/player_api\.php$/i, '') : apiRoot;
+    const stream = new URL(IPTV_STREAM_BASE_URL || defaultStreamRoot);
+    if ((stream.protocol !== 'http:' && stream.protocol !== 'https:') || stream.username || stream.password) return null;
+    stream.search = ''; stream.hash = '';
+    return { apiUrl: apiUrl, streamBase: stream.href.replace(/\/+$/, ''), streamOrigin: stream.origin, username: IPTV_USERNAME, password: IPTV_PASSWORD };
+  } catch (e) { return null; }
+}
+
+function iptvReady(res) {
+  const cfg = iptvConfig();
+  if (!cfg) {
+    res.status(503).json({ error: 'Xtream IPTV is not configured. Set IPTV_BASE_URL, IPTV_USERNAME and IPTV_PASSWORD.' });
+    return null;
+  }
+  return cfg;
+}
+
+async function iptvApi(cfg, action, params) {
+  const url = new URL(cfg.apiUrl);
+  url.searchParams.set('username', cfg.username);
+  url.searchParams.set('password', cfg.password);
+  if (action) url.searchParams.set('action', action);
+  Object.keys(params || {}).forEach(function (key) {
+    if (params[key] != null && params[key] !== '') url.searchParams.set(key, String(params[key]));
+  });
+  let response;
+  try {
+    response = await fetch(url.toString(), { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(20000) });
+  } catch (e) {
+    const err = new Error('Could not reach the configured IPTV provider');
+    err.httpStatus = 502;
+    throw err;
+  }
+  const data = await response.json().catch(function () { return null; });
+  if (!response.ok || data == null || (data && data.user_info && String(data.user_info.auth) === '0') || (data && data.error)) {
+    const err = new Error('The IPTV provider rejected the request or returned invalid data');
+    err.httpStatus = response.status === 401 || response.status === 403 ? 502 : 502;
+    throw err;
+  }
+  return data;
+}
+
+function iptvType(value) {
+  return value === 'live' || value === 'vod' || value === 'series' ? value : '';
+}
+
+function iptvId(value) {
+  return /^\d{1,20}$/.test(String(value || '')) ? String(value) : '';
+}
+
+function iptvCategoryAction(type) {
+  return type === 'live' ? 'get_live_categories' : (type === 'vod' ? 'get_vod_categories' : 'get_series_categories');
+}
+
+function iptvListAction(type) {
+  return type === 'live' ? 'get_live_streams' : (type === 'vod' ? 'get_vod_streams' : 'get_series');
+}
+
+function iptvListItem(type, item) {
+  if (!item || typeof item !== 'object') return null;
+  const id = iptvId(type === 'series' ? item.series_id : item.stream_id);
+  if (!id) return null;
+  const info = item.stream_info || item.info || {};
+  return {
+    id: id,
+    type: type,
+    name: String(item.name || item.title || 'Untitled').slice(0, 240),
+    categoryId: iptvId(item.category_id) || '',
+    logo: String(item.stream_icon || item.cover || item.cover_big || '').slice(0, 1000),
+    extension: /^[a-z0-9]{2,8}$/i.test(String(item.container_extension || '')) ? String(item.container_extension).toLowerCase() : 'mp4',
+    epgId: String(item.epg_channel_id || '').slice(0, 200),
+    plot: String(info.plot || item.plot || '').slice(0, 2000),
+    rating: String(info.rating || item.rating || '').slice(0, 20),
+    year: String(info.releaseDate || info.year || item.year || '').slice(0, 12),
+  };
+}
+
+app.get('/api/iptv/account', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  try {
+    const data = await iptvApi(cfg, '', {});
+    const user = data.user_info || {};
+    if (user.auth === 0) return res.status(502).json({ error: 'IPTV provider credentials were rejected' });
+    res.json({
+      configured: true,
+      connected: true,
+      username: String(user.username || cfg.username).slice(0, 80),
+      status: String(user.status || '').slice(0, 40),
+      expiresAt: user.exp_date ? Number(user.exp_date) * 1000 : null,
+      maxConnections: parseInt(user.max_connections, 10) || null,
+      allowedOutputFormats: Array.isArray(user.allowed_output_formats) ? user.allowed_output_formats.slice(0, 10) : [],
+    });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'IPTV provider check failed' });
+  }
+});
+
+app.get('/api/iptv/categories', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const type = iptvType(String(req.query.type || 'live'));
+  if (!type) return res.status(400).json({ error: 'type must be live, vod or series' });
+  try {
+    const data = await iptvApi(cfg, iptvCategoryAction(type), {});
+    const categories = (Array.isArray(data) ? data : []).map(function (item) {
+      const id = iptvId(item && item.category_id);
+      if (!id) return null;
+      return { id: id, name: String(item.category_name || 'Other').slice(0, 120), parentId: iptvId(item.parent_id) || '' };
+    }).filter(Boolean);
+    res.set('Cache-Control', 'private, max-age=60').json({ type: type, categories: categories });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load IPTV categories' });
+  }
+});
+
+app.get('/api/iptv/list', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const type = iptvType(String(req.query.type || ''));
+  if (!type) return res.status(400).json({ error: 'type must be live, vod or series' });
+  const categoryId = String(req.query.category_id || '');
+  if (categoryId && !iptvId(categoryId)) return res.status(400).json({ error: 'Invalid category_id' });
+  const q = String(req.query.q || '').trim().slice(0, 120).toLowerCase();
+  const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+  const limit = Math.max(1, Math.min(250, parseInt(req.query.limit, 10) || 60));
+  try {
+    const data = await iptvApi(cfg, iptvListAction(type), categoryId ? { category_id: categoryId } : {});
+    let items = (Array.isArray(data) ? data : []).map(function (item) { return iptvListItem(type, item); }).filter(Boolean);
+    if (q) items = items.filter(function (item) { return item.name.toLowerCase().indexOf(q) >= 0; });
+    const total = items.length;
+    res.set('Cache-Control', 'private, max-age=30').json({ type: type, items: items.slice(offset, offset + limit), offset: offset, total: total, hasMore: offset + limit < total });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load IPTV list' });
+  }
+});
+
+function iptvSearchCatalog(cfg, type) {
+  const cached = iptvSearchCatalogCache.get(type);
+  if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.items);
+  const pending = iptvSearchCatalogPending.get(type);
+  if (pending) return pending;
+  const request = iptvApi(cfg, iptvListAction(type), {}).then(function (data) {
+    const items = (Array.isArray(data) ? data : []).map(function (item) { return iptvListItem(type, item); }).filter(Boolean);
+    iptvSearchCatalogCache.set(type, { items: items, expiresAt: Date.now() + 60 * 1000 });
+    return items;
+  });
+  iptvSearchCatalogPending.set(type, request);
+  request.then(function () { if (iptvSearchCatalogPending.get(type) === request) iptvSearchCatalogPending.delete(type); }, function () { if (iptvSearchCatalogPending.get(type) === request) iptvSearchCatalogPending.delete(type); });
+  return request;
+}
+
+app.get('/api/iptv/search', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const q = String(req.query.q || '').trim().toLowerCase().slice(0, 120);
+  if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search all IPTV sections' });
+  const types = ['live', 'vod', 'series'];
+  const settled = await Promise.all(types.map(function (type) {
+    return iptvSearchCatalog(cfg, type).then(function (items) { return { type: type, items: items, error: '' }; }, function () { return { type: type, items: [], error: type }; });
+  }));
+  const groups = {};
+  let errors = [];
+  settled.forEach(function (result) {
+    if (result.error) errors.push(result.error);
+    const matching = result.items.filter(function (item) { return item.name.toLowerCase().indexOf(q) >= 0; });
+    matching.sort(function (a, b) {
+      const aStarts = a.name.toLowerCase().indexOf(q) === 0 ? 0 : 1;
+      const bStarts = b.name.toLowerCase().indexOf(q) === 0 ? 0 : 1;
+      return aStarts - bStarts || a.name.localeCompare(b.name);
+    });
+    groups[result.type] = matching.slice(0, 40);
+  });
+  const total = Object.keys(groups).reduce(function (n, type) { return n + groups[type].length; }, 0);
+  if (errors.length === types.length) return res.status(502).json({ error: 'The IPTV provider search failed for all sections' });
+  res.set('Cache-Control', 'private, max-age=15').json({ query: q, groups: groups, total: total, partial: errors.length > 0 });
+});
+
+app.get('/api/iptv/series/:id', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const id = iptvId(req.params.id);
+  if (!id) return res.status(400).json({ error: 'Invalid series id' });
+  try {
+    const data = await iptvApi(cfg, 'get_series_info', { series_id: id });
+    const info = data.info || {};
+    const episodes = [];
+    const seasonMap = data.episodes || {};
+    Object.keys(seasonMap).sort(function (a, b) { return (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0); }).forEach(function (season) {
+      (Array.isArray(seasonMap[season]) ? seasonMap[season] : []).forEach(function (episode) {
+        const episodeId = iptvId(episode.id || episode.stream_id);
+        if (!episodeId) return;
+        episodes.push({
+          id: episodeId,
+          seriesId: id,
+          type: 'series',
+          name: String(episode.title || episode.name || 'Episode').slice(0, 240),
+          season: parseInt(episode.season || season, 10) || 0,
+          episode: parseInt(episode.episode_num, 10) || 0,
+          extension: /^[a-z0-9]{2,8}$/i.test(String(episode.container_extension || '')) ? String(episode.container_extension).toLowerCase() : 'mp4',
+          plot: String(episode.info && episode.info.plot || '').slice(0, 2000),
+          duration: String(episode.info && episode.info.duration || '').slice(0, 20),
+        });
+      });
+    });
+    res.json({ series: { id: id, name: String(info.name || '').slice(0, 240), plot: String(info.plot || '').slice(0, 3000), cover: String(info.cover || '').slice(0, 1000), year: String(info.releaseDate || info.year || '').slice(0, 12), rating: String(info.rating || '').slice(0, 20) }, episodes: episodes });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load series details' });
+  }
+});
+
+app.get('/api/iptv/epg', async function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const streamId = iptvId(req.query.stream_id);
+  if (!streamId) return res.status(400).json({ error: 'Invalid stream_id' });
+  const limit = Math.max(1, Math.min(24, parseInt(req.query.limit, 10) || 10));
+  try {
+    const data = await iptvApi(cfg, 'get_short_epg', { stream_id: streamId, limit: limit });
+    const now = Math.floor(Date.now() / 1000);
+    const items = (Array.isArray(data.epg_list) ? data.epg_list : []).map(function (row) {
+      const start = parseInt(row.start_timestamp, 10) || 0;
+      const end = parseInt(row.stop_timestamp, 10) || 0;
+      return { title: String(row.title || '').slice(0, 240), description: String(row.description || '').slice(0, 2000), start: start, end: end, now: start <= now && end > now };
+    }).filter(function (row) { return !!row.title; });
+    res.set('Cache-Control', 'private, max-age=60').json({ streamId: streamId, items: items });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load EPG' });
+  }
+});
+
+function iptvPlaybackSession(token) {
+  const session = iptvMediaSessions.get(String(token || ''));
+  if (!session || session.expiresAt <= Date.now()) {
+    if (session) iptvMediaSessions.delete(String(token));
+    return null;
+  }
+  return session;
+}
+
+function iptvStreamUrl(cfg, type, id, extension) {
+  const ext = type === 'live' ? 'ts' : (String(extension || 'mp4').match(/^[a-z0-9]{2,8}$/i) ? String(extension).toLowerCase() : 'mp4');
+  const folder = type === 'live' ? 'live' : (type === 'vod' ? 'movie' : 'series');
+  return cfg.streamBase + '/' + folder + '/' + encodeURIComponent(cfg.username) + '/' + encodeURIComponent(cfg.password) + '/' + encodeURIComponent(id) + '.' + ext;
+}
+
+function iptvStreamUrlIsValid(raw) {
+  const cfg = iptvConfig();
+  if (!cfg) return false;
+  let u;
+  try { u = new URL(raw); } catch (e) { return false; }
+  if (u.origin !== cfg.streamOrigin || u.username || u.password) return false;
+  return /^\/(?:[^/]+\/)*(?:live|movie|series)\/[^/]+\/[^/]+\/\d{1,20}\.[a-z0-9]{2,8}$/i.test(u.pathname);
+}
+
+app.post('/api/iptv/play', function (req, res) {
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const type = iptvType(String(req.query.type || ''));
+  const id = iptvId(req.query.id);
+  if (!type || !id) return res.status(400).json({ error: 'type and numeric id are required' });
+  const url = iptvStreamUrl(cfg, type, id, String(req.query.extension || 'mp4'));
+  if (!iptvStreamUrlIsValid(url)) return res.status(400).json({ error: 'The configured stream host does not match the IPTV provider' });
+  const now = Date.now();
+  iptvMediaSessions.forEach(function (session, token) { if (!session || session.expiresAt <= now) iptvMediaSessions.delete(token); });
+  while (iptvMediaSessions.size >= 3000) iptvMediaSessions.delete(iptvMediaSessions.keys().next().value);
+  const token = crypto.randomBytes(24).toString('hex');
+  iptvMediaSessions.set(token, { url: url, type: type, expiresAt: now + 8 * 60 * 60 * 1000 });
+  res.set('Cache-Control', 'no-store').json({ token: token, type: type, expiresIn: 8 * 60 * 60 });
+});
+
+// ============================================================
 // STREAMING: shared helpers, capacity, MPEG1 hub
 // ============================================================
 function safeSend(ws, data) {
@@ -2162,19 +2456,20 @@ function createMpeg1Job(key, source, scale) {
   function startFfmpeg(streamUrl) {
     if (stopped) return;
     setStatus('Starting MPEG1 stream...');
-    const ffmpeg = spawn('ffmpeg', [
-      // Twitch is already a live, network-paced input. Do not throttle it with
-      // -re; let ffmpeg consume packets as they arrive, as the YouTube path does.
-      '-reconnect', '1', '-reconnect_at_eof', '1',
-      '-reconnect_streamed', '1', '-reconnect_delay_max', '30',
-      '-i', streamUrl, '-an',
+    const args = ['-hide_banner', '-loglevel', 'error'];
+    // VOD files must be paced for the browser clock; live inputs are already
+    // network-paced and should not receive -re.
+    if (source.realtime) args.push('-re');
+    if (source.live) args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+    else if (source.type === 'twitch') args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '30');
+    args.push('-i', streamUrl, '-an',
       '-c:v', 'mpeg1video', '-q:v', '5', '-b:v', bitrate,
       '-bf', '0',
       '-vf', 'fps=30,scale=' + scale,
       '-f', 'mpegts',
       '-muxdelay', '0.1', '-muxpreload', '0',
-      '-',
-    ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      '-');
+    const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
@@ -2192,7 +2487,7 @@ function createMpeg1Job(key, source, scale) {
     });
   }
 
-  if (source.type === 'url') {
+  if (source.type === 'url' || source.type === 'iptv') {
     startFfmpeg(source.url);
   } else {
     job.status = 'Resolving ' + source.channel + '...';
@@ -2230,7 +2525,9 @@ function createMpeg1Job(key, source, scale) {
 }
 
 function subscribeMpeg1(ws, source, scale) {
-  const key = source.type === 'url' ? ('url:' + source.url + '|' + scale) : ('twitch:' + source.channel + '|' + scale);
+  const key = source.type === 'url' || source.type === 'iptv'
+    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale)
+    : ('twitch:' + source.channel + '|' + scale);
   let job = mpeg1Hub.get(key);
   if (!job) {
     if (!capacityAvailable()) {
@@ -2279,6 +2576,20 @@ function streamMpeg1(ws, channelOrUrl, scale) {
     return;
   }
   subscribeMpeg1(ws, { type: 'twitch', channel: channel }, scale);
+}
+
+function streamIptvMpeg1(ws, token, scale) {
+  const session = iptvPlaybackSession(token);
+  if (!session || !iptvStreamUrlIsValid(session.url)) {
+    sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
+    try { ws.close(); } catch (e) {}
+    return;
+  }
+  subscribeMpeg1(ws, {
+    type: 'iptv', url: session.url,
+    live: session.type === 'live',
+    realtime: session.type !== 'live',
+  }, scale || '1280:720');
 }
 
 // ============================================================
@@ -2445,10 +2756,38 @@ async function streamYouTubeAudio(req, res) {
   spawnPipe(info.url, requestedStart, false);
 }
 
+function streamIptvAudio(req, res, token) {
+  const session = iptvPlaybackSession(token);
+  if (!session || !iptvStreamUrlIsValid(session.url)) return res.status(410).json({ error: 'IPTV playback session expired; choose the item again' });
+  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
+  res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'no-cache, no-store' });
+  const args = ['-hide_banner', '-loglevel', 'error'];
+  if (session.type === 'live') args.push('-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5');
+  else args.push('-re');
+  args.push('-i', session.url, '-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', 'alimiter=limit=0.65:level=false:latency=true', '-f', 'mp3', '-');
+  const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  let closed = false;
+  const job = {
+    stop: function () {
+      if (closed) return;
+      closed = true;
+      killProc(ffmpeg);
+      activeJobs.delete(job);
+    },
+  };
+  activeJobs.add(job);
+  ffmpeg.stdout.pipe(res);
+  ffmpeg.stderr.on('data', function () {});
+  ffmpeg.on('error', function () { job.stop(); try { res.end(); } catch (e) {} });
+  ffmpeg.on('close', function () { job.stop(); try { res.end(); } catch (e) {} });
+  res.on('close', function () { job.stop(); });
+}
+
 // ============================================================
 // TWITCH: audio stream (MP3)
 // ============================================================
 app.get('/api/live-audio', async function (req, res) {
+  if (req.query.iptv) return streamIptvAudio(req, res, String(req.query.iptv));
   if (req.query.video) return streamYouTubeAudio(req, res);
   const channel = sanitizeChannel(req.query.channel || '');
   if (!channel) return res.status(400).json({ error: 'Missing channel' });
@@ -2632,9 +2971,15 @@ wss.on('connection', function (ws, req) {
   try { url = new URL(req.url, 'http://localhost'); } catch (e) { try { ws.close(); } catch (err) {} return; }
   const channelOrUrl = String(url.searchParams.get('channel') || url.searchParams.get('url') || '');
   const videoId = String(url.searchParams.get('video') || '');
+  const iptvToken = String(url.searchParams.get('iptv') || '');
   const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
+
+  if (iptvToken) {
+    streamIptvMpeg1(ws, iptvToken, scale);
+    return;
+  }
 
   if (videoId) {
     if (!isYouTubeId(videoId)) {

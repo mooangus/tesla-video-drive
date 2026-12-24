@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#101114">
+<title>IPTV — Tesla Video Drive</title>
+<style>
+*{box-sizing:border-box}html{-webkit-text-size-adjust:100%}body{margin:0;background:#101114;color:#eee;font:14px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;min-height:100vh}[hidden]{display:none!important}button,input,select{font:inherit}button{color:inherit;cursor:pointer}.top{height:58px;position:sticky;top:0;z-index:20;background:#15161a;border-bottom:1px solid #292a30;display:flex;align-items:center;gap:14px;padding:0 18px}.brand{font-weight:800;font-size:18px;white-space:nowrap;color:#7ce6c3;text-decoration:none}.brand small{font-size:10px;font-weight:400;color:#888;margin-left:6px}.search{display:flex;max-width:620px;flex:1;margin:auto}.search input{width:100%;height:38px;border:1px solid #3a3b42;border-radius:20px 0 0 20px;background:#0d0e10;color:#eee;padding:0 14px;outline:none}.search button{border:1px solid #3a3b42;border-left:0;border-radius:0 20px 20px 0;background:#25262b;padding:0 18px}.status{max-width:210px;color:#999;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.shell{display:flex;min-height:calc(100vh - 58px)}aside.nav{width:220px;flex:none;padding:14px 10px;border-right:1px solid #292a30;background:#141519}.nav button{width:100%;height:42px;border:0;border-radius:9px;background:transparent;text-align:left;padding:0 14px;color:#c4c5cb}.nav button.active,.nav button:hover{background:#292a30;color:#fff}.nav .line{height:1px;background:#292a30;margin:12px 4px}.nav .label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#73747b;padding:10px 12px 5px}.main{flex:1;min-width:0;padding:20px 24px 60px}.toolbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:16px}.toolbar h1{font-size:21px;margin:0;font-weight:750}.toolbar .meta{color:#999;font-size:12px}.categories{display:flex;gap:8px;overflow:auto;padding:0 0 15px;scrollbar-width:none}.categories::-webkit-scrollbar{display:none}.chip{white-space:nowrap;border:0;border-radius:16px;background:#292a30;padding:8px 13px;color:#ddd}.chip.active{background:#7ce6c3;color:#101114;font-weight:700}.notice{padding:12px 14px;background:#1f2425;border:1px solid #31413d;border-radius:10px;color:#b8d7ce;margin-bottom:15px;line-height:1.45}.notice.error{background:#2b171a;border-color:#61333b;color:#f0b5be}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:15px}.searchHeading{grid-column:1/-1;font-size:17px;margin:12px 0 0;padding-top:12px;border-top:1px solid #303139}.card{position:relative;background:#191a1f;border:1px solid #2b2c33;border-radius:12px;overflow:hidden;min-width:0}.card .thumb{height:auto;aspect-ratio:16/9;background:#08090b;position:relative}.card .thumb img{width:100%;height:100%;object-fit:cover;display:block}.tag{position:absolute;left:8px;top:8px;background:#c5283d;color:#fff;font-size:10px;font-weight:800;border-radius:4px;padding:3px 6px}.card .body{padding:11px 12px 13px}.name{font-weight:650;line-height:1.35;min-height:2.6em;overflow:hidden}.sub{color:#aaa;font-size:12px;margin-top:5px;line-height:1.35}.actions{display:flex;gap:7px;margin-top:10px}.btn{border:1px solid #3b3c43;border-radius:8px;background:#26272d;padding:7px 10px;color:#eee;font-size:12px}.btn.primary{background:#27856f;border-color:#27856f;color:#fff}.btn.icon{padding:6px 9px}.btn.saved{color:#7ce6c3;border-color:#47786a}.more{display:block;margin:20px auto 0}.empty{padding:40px 10px;text-align:center;color:#aaa}.footer{text-align:center;color:#5d5e64;font-size:11px;line-height:1.5;margin:36px 0}.seriesPanel,.guidePanel{margin:16px 0;padding:16px;background:#191a1f;border:1px solid #303139;border-radius:12px}.seriesPanel h2,.guidePanel h2{margin:0 0 8px;font-size:18px}.episode{display:flex;align-items:center;gap:12px;padding:11px 0;border-top:1px solid #303139}.episode .txt{flex:1;min-width:0}.episode .txt b{display:block}.episode .txt small{color:#999}.program{border-top:1px solid #333;padding:10px 0}.program.now{color:#7ce6c3}.program time{color:#999;font-size:11px;display:block;margin-top:3px}.playerView{max-width:1180px;margin:0 auto}.player{width:100%;aspect-ratio:16/9;max-height:72vh;background:#000;position:relative;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center}.player canvas{width:100%;height:100%;display:block;object-fit:contain}.overlay{position:absolute;inset:0;background:#000b;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:20px;line-height:1.5}.spinner{width:40px;height:40px;border:4px solid #555;border-top-color:#7ce6c3;border-radius:50%;animation:spin .8s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}.hud{position:absolute;right:10px;top:10px;padding:4px 8px;border-radius:5px;background:#0009;font-size:11px;color:#7ce6c3;z-index:2}.controls{display:flex;align-items:center;gap:8px;padding:11px 2px;flex-wrap:wrap}.controls .grow{flex:1}.controls input[type=range]{width:90px;accent-color:#7ce6c3}.title{font-size:21px;font-weight:750;margin:8px 0}.playerInfo{color:#aaa;display:flex;gap:12px;align-items:center;flex-wrap:wrap}.playerActions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:40;background:#eee;color:#111;padding:10px 16px;border-radius:8px;box-shadow:0 5px 25px #0009}.bar{height:3px;background:#333}.statusDot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#7ce6c3;margin-right:6px}
+@media(max-width:760px){.top{gap:8px;padding:0 10px}.brand small{display:none}.status{max-width:80px}.shell{display:block}aside.nav{width:auto;display:flex;position:sticky;top:58px;z-index:15;border-right:0;border-bottom:1px solid #292a30;padding:6px;overflow:auto}aside.nav .line,aside.nav .label{display:none}.nav button{flex:none;width:auto;height:38px;padding:0 12px;font-size:12px}.main{padding:14px 12px 45px}.grid{grid-template-columns:repeat(auto-fill,minmax(155px,1fr));gap:9px}.card .body{padding:8px}.actions{gap:5px}.btn{padding:7px 8px}.player{border-radius:0;margin:0 -12px;width:calc(100% + 24px)}.controls input[type=range]{width:58px}.title{font-size:18px}}
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="/iptv/">IPTV <small>Tesla Video Drive</small></a>
+  <form class="search" id="searchForm"><input id="search" type="search" placeholder="Search channels, movies, series" autocomplete="off"><button type="submit">Search</button></form>
+  <div class="status" id="accountStatus">Checking provider…</div>
+</header>
+<div class="shell">
+  <aside class="nav">
+    <button id="navLive" class="active" type="button">Live TV</button>
+    <button id="navVod" type="button">Movies</button>
+    <button id="navSeries" type="button">Series</button>
+    <div class="line"></div><div class="label">Library</div>
+    <button id="navFav" type="button">★ Favorites</button>
+    <button id="navRecent" type="button">Recently watched</button>
+    <div class="line"></div><a class="btn" href="/" style="display:block;text-decoration:none;text-align:center;margin:8px">Home</a>
+  </aside>
+  <main class="main">
+    <section id="catalogView">
+      <div class="toolbar"><h1 id="listTitle">Live TV</h1><span class="meta" id="listMeta"></span></div>
+      <div class="categories" id="categories"></div>
+      <div class="notice" id="notice" hidden></div>
+      <section class="seriesPanel" id="seriesPanel" hidden></section>
+      <section class="guidePanel" id="guidePanel" hidden></section>
+      <div class="grid" id="grid"></div>
+      <button class="btn more" id="moreBtn" hidden>Load more</button>
+      <div class="footer">Only connect IPTV services and streams you are authorized to access. Credentials are stored server-side and are not sent to this page.</div>
+    </section>
+    <section class="playerView" id="playerView" hidden>
+      <div class="player" id="playerBox">
+        <canvas id="canvas" width="1280" height="720"></canvas>
+        <div class="hud" id="hud">LIVE</div>
+        <div class="overlay" id="overlay"><div class="spinner" id="spinner"></div><div id="overlayText">Starting…</div><button class="btn primary" id="retryBtn" hidden>Retry</button><button class="btn" id="browseBtn" hidden>Browse</button></div>
+      </div>
+      <div class="controls">
+        <button class="btn" id="backBtn">‹ Browse</button>
+        <button class="btn" id="restartBtn">Reconnect</button>
+        <span class="grow"></span>
+        <button class="btn" id="muteBtn">Mute</button>
+        <button class="btn primary" id="soundBtn" hidden>Tap to enable sound</button>
+        <input id="volume" type="range" min="0" max="100" value="90" aria-label="Volume">
+        <select class="btn" id="quality" aria-label="Video quality"><option value="360">360p</option><option value="480">480p</option><option value="720" selected>720p</option><option value="1080">1080p</option></select>
+      </div>
+      <div class="title" id="playerTitle"></div>
+      <div class="playerInfo"><span id="playerChannel"></span><span id="playerMeta"></span><span id="playerStatus"></span></div>
+      <div class="playerActions"><button class="btn" id="playerFav">☆ Favorite</button><button class="btn" id="playerEpg" hidden>Program guide</button></div>
+      <section class="guidePanel" id="playerGuide" hidden></section>
+    </section>
+  </main>
+</div>
+<div class="toast" id="toast" hidden></div>
+<audio id="audio" preload="none"></audio>
+<script src="/twitch-client/jsmpeg.min.js"></script>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0 };
+  var current = null, mediaToken = '', player = null, watch = null, sync = null, fpsCount = 0, lastFps = 0, toastTimer = null;
+  var audio = $('audio'), quality = $('quality'), volume = $('volume');
+  var LS_FAV = 'iptv_favorites', LS_RECENT = 'iptv_recent';
+
+  function json(url, options) {
+    return fetch(url, options || {}).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) { var e = new Error(d.error || ('Request failed (' + r.status + ')')); e.status = r.status; throw e; }
+        return d;
+      });
+    });
+  }
+  function readList(key) {
+    try { var a = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  }
+  function writeList(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {} }
+  function showToast(text) {
+    var t = $('toast'); t.textContent = text; t.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, 2500);
+  }
+  function setNotice(text, error) {
+    var n = $('notice'); n.textContent = text || ''; n.hidden = !text;
+    n.className = 'notice' + (error ? ' error' : '');
+  }
+  function setOverlay(text, busy, retry) {
+    $('overlay').hidden = !text;
+    $('spinner').hidden = !busy;
+    $('overlayText').textContent = text || '';
+    $('retryBtn').hidden = !retry;
+    $('browseBtn').hidden = !retry;
+    $('retryBtn').onclick = retry || null;
+    $('browseBtn').onclick = function () { showCatalog(); };
+  }
+  function favorites() { return readList(LS_FAV); }
+  function isFavorite(item) { return favorites().some(function (x) { return x.type === item.type && String(x.id) === String(item.id); }); }
+  function toggleFavorite(item) {
+    var list = favorites();
+    var exists = list.some(function (x) { return x.type === item.type && String(x.id) === String(item.id); });
+    list = exists ? list.filter(function (x) { return !(x.type === item.type && String(x.id) === String(item.id)); }) : [item].concat(list);
+    writeList(LS_FAV, list.slice(0, 300));
+    renderCards(state.view === 'favorites' ? favorites() : state.items);
+    if (current && current.type === item.type && String(current.id) === String(item.id)) renderPlayerFavorite();
+  }
+  function addRecent(item) {
+    var list = [item].concat(readList(LS_RECENT).filter(function (x) { return !(x.type === item.type && String(x.id) === String(item.id)); }));
+    writeList(LS_RECENT, list.slice(0, 60));
+  }
+  function setActiveNav() {
+    ['navLive','navVod','navSeries','navFav','navRecent'].forEach(function (id) { $(id).classList.remove('active'); });
+    var id = state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : ''));
+    if (id) $(id).classList.add('active');
+  }
+  function renderCategories(cats) {
+    var wrap = $('categories'); wrap.innerHTML = '';
+    wrap.hidden = state.view !== 'list';
+    if (state.view !== 'list') return;
+    var all = { id: '', name: 'All' };
+    [all].concat(cats || []).forEach(function (cat) {
+      var b = document.createElement('button');
+      b.className = 'chip' + (String(state.category) === String(cat.id) ? ' active' : '');
+      b.type = 'button'; b.textContent = cat.name;
+      b.onclick = function () { state.category = cat.id; loadList(false); };
+      wrap.appendChild(b);
+    });
+  }
+  function fmtCount(n) {
+    n = parseInt(n, 10) || 0;
+    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+    return String(n);
+  }
+  function makeCard(item) {
+    var card = document.createElement('article'); card.className = 'card';
+    var thumb = document.createElement('div'); thumb.className = 'thumb';
+    if (item.logo) {
+      var img = document.createElement('img'); img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer';
+      img.onerror = function () { img.style.display = 'none'; }; img.src = item.logo; thumb.appendChild(img);
+    }
+    if (item.type === 'live') { var tag = document.createElement('span'); tag.className = 'tag'; tag.textContent = 'LIVE'; thumb.appendChild(tag); }
+    card.appendChild(thumb);
+    var body = document.createElement('div'); body.className = 'body';
+    var name = document.createElement('div'); name.className = 'name'; name.textContent = item.name || 'Untitled'; body.appendChild(name);
+    var sub = document.createElement('div'); sub.className = 'sub';
+    sub.textContent = item.type === 'live' ? (item.epgId ? 'EPG: ' + item.epgId : 'Live channel') : (item.type === 'series' ? 'Series' : (item.year || item.extension || 'Movie'));
+    body.appendChild(sub);
+    var actions = document.createElement('div'); actions.className = 'actions';
+    var play = document.createElement('button'); play.className = 'btn primary'; play.type = 'button'; play.textContent = item.type === 'series' ? 'Episodes' : 'Play';
+    play.onclick = function () { if (item.type === 'series') openSeries(item); else playItem(item); };
+    actions.appendChild(play);
+    var fav = document.createElement('button'); fav.className = 'btn icon' + (isFavorite(item) ? ' saved' : ''); fav.type = 'button'; fav.textContent = isFavorite(item) ? '★' : '☆'; fav.title = 'Toggle favorite';
+    fav.onclick = function () { toggleFavorite(item); };
+    actions.appendChild(fav);
+    if (item.type === 'live') {
+      var guide = document.createElement('button'); guide.className = 'btn icon'; guide.type = 'button'; guide.textContent = 'EPG'; guide.onclick = function () { loadEpg(item, 'guidePanel'); };
+      actions.appendChild(guide);
+    }
+    body.appendChild(actions); card.appendChild(body);
+    return card;
+  }
+  function renderCards(items) {
+    var grid = $('grid'); grid.innerHTML = '';
+    if (!items || !items.length) { grid.innerHTML = '<div class="empty">No items found.</div>'; return; }
+    items.forEach(function (item) { grid.appendChild(makeCard(item)); });
+  }
+  function renderGlobalResults(groups) {
+    var grid = $('grid'); grid.innerHTML = '';
+    var total = 0;
+    ['live', 'vod', 'series'].forEach(function (type) {
+      var items = groups[type] || [];
+      total += items.length;
+      if (!items.length) return;
+      var heading = document.createElement('h2'); heading.className = 'searchHeading';
+      heading.textContent = (type === 'live' ? 'Live TV' : (type === 'vod' ? 'Movies' : 'Series')) + ' · ' + items.length;
+      grid.appendChild(heading);
+      items.forEach(function (item) { grid.appendChild(makeCard(item)); });
+    });
+    if (!total) grid.innerHTML = '<div class="empty">No matches in Live TV, Movies or Series.</div>';
+    return total;
+  }
+  function loadGlobalSearch(q) {
+    stopPlayer(); current = null;
+    var req = ++state.req;
+    state.view = 'search'; state.q = q; state.category = '';
+    state.items = []; state.offset = 0; state.hasMore = false;
+    $('catalogView').hidden = false; $('playerView').hidden = true; $('categories').hidden = true;
+    $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true;
+    $('listTitle').textContent = 'Searching Live TV, Movies and Series…'; $('listMeta').textContent = '';
+    setNotice(''); $('grid').innerHTML = '<div class="empty">Searching all sections…</div>';
+    $('search').value = q; setActiveNav();
+    json('/api/iptv/search?q=' + encodeURIComponent(q)).then(function (d) {
+      if (req !== state.req) return;
+      var count = renderGlobalResults(d.groups || {});
+      $('listTitle').textContent = 'Search results';
+      $('listMeta').textContent = count + ' matches across Live TV, Movies and Series';
+      if (d.partial) setNotice('Some provider sections could not be searched. Results may be incomplete.', true);
+    }).catch(function (e) {
+      if (req !== state.req) return;
+      $('listTitle').textContent = 'Search'; $('listMeta').textContent = '';
+      setNotice(e.message, true); renderCards([]);
+    });
+  }
+  function loadCategories() {
+    return json('/api/iptv/categories?type=' + encodeURIComponent(state.type)).then(function (d) {
+      renderCategories(d.categories || []);
+    }).catch(function (e) { renderCategories([]); setNotice(e.message, true); });
+  }
+  function loadList(append) {
+    if (state.view !== 'list') return;
+    var req = ++state.req;
+    var offset = append ? state.offset : 0;
+    var params = new URLSearchParams({ type: state.type, offset: String(offset), limit: '60' });
+    if (state.category) params.set('category_id', state.category);
+    if (state.q) params.set('q', state.q);
+    setNotice('');
+    $('listTitle').textContent = state.type === 'live' ? 'Live TV' : (state.type === 'vod' ? 'Movies' : 'Series');
+    $('seriesPanel').hidden = true; $('guidePanel').hidden = true;
+    if (!append) { state.items = []; state.offset = 0; $('moreBtn').hidden = true; }
+    else { $('moreBtn').disabled = true; $('moreBtn').textContent = 'Loading…'; }
+    json('/api/iptv/list?' + params.toString()).then(function (d) {
+      if (req !== state.req) return;
+      state.items = append ? state.items.concat(d.items || []) : (d.items || []);
+      state.offset = state.items.length; state.total = d.total || 0; state.hasMore = !!d.hasMore;
+      $('listMeta').textContent = state.total + ' items';
+      renderCards(state.items);
+      $('moreBtn').hidden = !state.hasMore; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Load more';
+    }).catch(function (e) {
+      if (req !== state.req) return;
+      $('moreBtn').hidden = true; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Load more';
+      setNotice(e.message, true); renderCards([]);
+    });
+  }
+  function switchType(type) {
+    stopPlayer();
+    state.view = 'list'; state.type = type; state.category = ''; state.q = '';
+    $('search').value = ''; $('playerView').hidden = true; $('catalogView').hidden = false;
+    setActiveNav();
+    loadCategories().then(function () { loadList(false); });
+  }
+  function showLocal(view) {
+    stopPlayer(); state.view = view; state.q = ''; $('search').value = '';
+    $('catalogView').hidden = false; $('playerView').hidden = true; $('categories').hidden = true;
+    $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true; setNotice(''); setActiveNav();
+    var items = view === 'favorites' ? favorites() : readList(LS_RECENT);
+    $('listTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
+    $('listMeta').textContent = items.length + ' items';
+    renderCards(items);
+  }
+  function openSeries(item) {
+    setNotice(''); $('seriesPanel').hidden = false; $('seriesPanel').innerHTML = '<h2>' + escapeText(item.name) + '</h2><div class="sub">Loading episodes…</div>';
+    json('/api/iptv/series/' + encodeURIComponent(item.id)).then(function (d) {
+      var panel = $('seriesPanel'); panel.innerHTML = '';
+      var title = document.createElement('h2'); title.textContent = d.series.name || item.name; panel.appendChild(title);
+      if (d.series.plot) { var plot = document.createElement('div'); plot.className = 'sub'; plot.textContent = d.series.plot; panel.appendChild(plot); }
+      var episodes = d.episodes || [];
+      if (!episodes.length) { var empty = document.createElement('div'); empty.className = 'sub'; empty.textContent = 'No episodes returned by the provider.'; panel.appendChild(empty); }
+      episodes.forEach(function (ep) {
+        var row = document.createElement('div'); row.className = 'episode';
+        var text = document.createElement('div'); text.className = 'txt';
+        var name = document.createElement('b'); name.textContent = (ep.season ? 'S' + ep.season + ' ' : '') + (ep.episode ? 'E' + ep.episode + ' · ' : '') + ep.name; text.appendChild(name);
+        var detail = document.createElement('small'); detail.textContent = ep.duration || ep.plot || ''; text.appendChild(detail);
+        var btn = document.createElement('button'); btn.className = 'btn primary'; btn.type = 'button'; btn.textContent = 'Play'; btn.onclick = function () { playItem(ep); };
+        row.appendChild(text); row.appendChild(btn); panel.appendChild(row);
+      });
+    }).catch(function (e) { $('seriesPanel').innerHTML = ''; setNotice(e.message, true); });
+  }
+  function escapeText(s) { var d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
+  function loadEpg(item, targetId) {
+    var target = $(targetId); target.hidden = false; target.innerHTML = '<h2>Program guide · ' + escapeText(item.name) + '</h2><div class="sub">Loading…</div>';
+    json('/api/iptv/epg?stream_id=' + encodeURIComponent(item.id)).then(function (d) {
+      target.innerHTML = ''; var title = document.createElement('h2'); title.textContent = 'Program guide · ' + item.name; target.appendChild(title);
+      if (!(d.items || []).length) { var empty = document.createElement('div'); empty.className = 'sub'; empty.textContent = 'No guide data for this channel.'; target.appendChild(empty); }
+      (d.items || []).forEach(function (p) {
+        var row = document.createElement('div'); row.className = 'program' + (p.now ? ' now' : '');
+        var name = document.createElement('b'); name.textContent = p.title; row.appendChild(name);
+        var time = document.createElement('time'); time.textContent = [formatTime(p.start), formatTime(p.end)].filter(Boolean).join(' – '); row.appendChild(time);
+        if (p.description) { var desc = document.createElement('div'); desc.className = 'sub'; desc.textContent = p.description; row.appendChild(desc); }
+        target.appendChild(row);
+      });
+    }).catch(function (e) { target.innerHTML = '<h2>Program guide</h2><div class="sub">' + escapeText(e.message) + '</div>'; });
+  }
+  function formatTime(ts) { if (!ts) return ''; var d = new Date(ts * 1000); return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
+  function renderPlayerFavorite() {
+    var on = current && isFavorite(current); $('playerFav').textContent = on ? '★ Favorite' : '☆ Favorite'; $('playerFav').classList.toggle('saved', !!on);
+  }
+  function stopPlayer() {
+    if (watch) { clearInterval(watch); watch = null; }
+    if (sync) { clearInterval(sync); sync = null; }
+    if (player) { try { player.destroy(); } catch (e) {} player = null; }
+    try { audio.onplaying = null; audio.onerror = null; audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
+    $('soundBtn').hidden = true;
+    mediaToken = '';
+  }
+  function showCatalog() {
+    stopPlayer(); current = null; $('playerView').hidden = true; $('catalogView').hidden = false;
+    setOverlay('', false, null); setActiveNav();
+    if (state.view === 'list') { loadCategories().then(function () { loadList(false); }); }
+    else if (state.view === 'search') loadGlobalSearch(state.q);
+    else showLocal(state.view);
+  }
+  function playItem(item) {
+    if (!item || !item.id || !item.type) return;
+    stopPlayer(); current = item; addRecent(item);
+    $('catalogView').hidden = true; $('playerView').hidden = false;
+    $('playerTitle').textContent = item.name || 'IPTV stream';
+    $('playerChannel').textContent = item.type === 'live' ? 'LIVE TV' : (item.type === 'vod' ? 'Movie' : 'Series episode');
+    $('playerMeta').textContent = item.year || item.extension || '';
+    $('playerGuide').hidden = true; $('playerEpg').hidden = item.type !== 'live';
+    $('hud').textContent = item.type === 'live' ? 'LIVE' : 'VOD';
+    renderPlayerFavorite(); setOverlay('Requesting secure stream…', true, null);
+    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4'), { method: 'POST' }).then(function (d) {
+      if (current !== item) return;
+      mediaToken = d.token;
+      startPipes(d.token, item);
+    }).catch(function (e) { if (current === item) setOverlay(e.message, false, function () { playItem(item); }); });
+  }
+  function startPipes(token, item) {
+    var id = token;
+    audio.volume = (parseInt(volume.value, 10) || 0) / 100;
+    audio.onplaying = function () { $('soundBtn').hidden = true; };
+    audio.onerror = function () { $('playerStatus').textContent = 'Audio stream unavailable; video may continue.'; };
+    audio.src = '/api/live-audio?iptv=' + encodeURIComponent(token) + '&_=' + Date.now();
+    audio.load(); audio.play().catch(function () { $('soundBtn').hidden = false; $('playerStatus').textContent = 'Audio autoplay was blocked.'; });
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720);
+    try {
+      player = new JSMpeg.Player(wsUrl, {
+        canvas: $('canvas'), audio: false, streaming: true, autoplay: true, reconnectInterval: 0,
+        maxBufferSize: 1024 * 1024, pauseWhenHidden: false, preserveDrawingBuffer: true,
+        onVideoDecode: function () { if (mediaToken === id) { $('overlay').hidden = true; fpsCount++; var now = Date.now(); if (now - lastFps >= 1000) { $('hud').textContent = (item.type === 'live' ? 'LIVE · ' : '') + fpsCount + ' FPS'; fpsCount = 0; lastFps = now; } } },
+      });
+      var sock = player.source && player.source.socket;
+      if (sock && sock.onmessage) {
+        var prev = sock.onmessage;
+        sock.onmessage = function (ev) {
+          if (typeof ev.data === 'string') { try { var m = JSON.parse(ev.data); if (m.type === 'error') setOverlay(m.message || 'Stream failed', false, function () { playItem(item); }); else if (m.type === 'status') $('playerStatus').textContent = m.message || ''; } catch (e) {} }
+          return prev.call(this, ev);
+        };
+      }
+      watch = setInterval(function () {
+        var socket = player && player.source && player.source.socket;
+        if (socket && socket.readyState === 3 && mediaToken === id) { stopPlayer(); setOverlay('Stream ended or disconnected.', false, function () { playItem(item); }); }
+      }, 500);
+      sync = setInterval(function () {
+        if (!player || !mediaToken || audio.paused) return;
+        try {
+          var vt = player.currentTime;
+          if (typeof vt === 'number' && isFinite(vt) && audio.readyState >= 2 && audio.buffered.length) {
+            var end = audio.buffered.end(audio.buffered.length - 1);
+            if (Math.abs(audio.currentTime - vt) > 0.8 && vt >= audio.buffered.start(0) && vt <= end) audio.currentTime = vt;
+          }
+        } catch (e) {}
+      }, 1000);
+    } catch (e) { stopPlayer(); setOverlay('Player failed: ' + e.message, false, function () { playItem(item); }); }
+  }
+
+  $('navLive').onclick = function () { switchType('live'); };
+  $('navVod').onclick = function () { switchType('vod'); };
+  $('navSeries').onclick = function () { switchType('series'); };
+  $('navFav').onclick = function () { showLocal('favorites'); };
+  $('navRecent').onclick = function () { showLocal('recent'); };
+  $('backBtn').onclick = showCatalog;
+  $('restartBtn').onclick = function () { if (current) playItem(current); };
+  $('playerFav').onclick = function () { if (current) toggleFavorite(current); };
+  $('playerEpg').onclick = function () { if (current && current.type === 'live') loadEpg(current, 'playerGuide'); };
+  $('muteBtn').onclick = function () { audio.muted = !audio.muted; $('muteBtn').textContent = audio.muted ? 'Unmute' : 'Mute'; };
+  $('soundBtn').onclick = function () { audio.play().then(function () { $('soundBtn').hidden = true; }).catch(function () {}); };
+  volume.oninput = function () { audio.volume = (parseInt(volume.value, 10) || 0) / 100; audio.muted = false; $('muteBtn').textContent = 'Mute'; };
+  quality.onchange = function () { if (current) playItem(current); };
+  $('moreBtn').onclick = function () { loadList(true); };
+  $('searchForm').onsubmit = function (e) {
+    e.preventDefault();
+    var q = $('search').value.trim();
+    if (q.length < 2) { setNotice('Enter at least 2 characters to search Live TV, Movies and Series.', true); return; }
+    loadGlobalSearch(q);
+  };
+  $('search').oninput = function () {
+    if (!$('search').value.trim() && state.view === 'search') { state.q = ''; switchType(state.type); }
+    else if (!$('search').value.trim() && state.q) { state.q = ''; if (state.view === 'list') loadList(false); }
+  };
+
+  json('/api/iptv/account').then(function (d) {
+    $('accountStatus').textContent = d.connected ? ('Connected · ' + (d.status || d.username || 'Xtream')) : 'Provider not connected';
+  }).catch(function (e) {
+    $('accountStatus').textContent = 'Provider not connected';
+    setNotice(e.message + ' Configure the IPTV_BASE_URL, IPTV_USERNAME and IPTV_PASSWORD variables on the server.', true);
+  });
+  loadCategories().then(function () { loadList(false); });
+})();
+</script>
+</body>
+</html>

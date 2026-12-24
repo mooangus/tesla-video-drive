@@ -10,20 +10,12 @@ services:
       # Host port (default 8742) -> container port 8742
       - "${TVD_PORT:-8742}:8742"
     env_file:
-      # Optional: copy .env.example to .env to add Twitch / YouTube API credentials
+      # Copy .env.example to a private, git-ignored .env for OAuth/API/IPTV credentials.
       - path: .env
         required: false
     environment:
       PORT: "8742"
       HOST: 0.0.0.0
-      # Twitch OAuth / Helix API (live browsing, search, follows, saved status)
-      TWITCH_CLIENT_ID: "***REDACTED***"
-      TWITCH_CLIENT_SECRET: "***REDACTED***"
-      TWITCH_REDIRECT_URI: "https://tesla.moo.pics/api/twitch/callback"
-      # Google OAuth for YouTube account sign-in
-      GOOGLE_CLIENT_ID: "***REDACTED***"
-      GOOGLE_CLIENT_SECRET: "***REDACTED***"
-      YOUTUBE_REDIRECT_URI: "https://tesla.moo.pics/api/youtube/callback"
       # Keep the server-side token store on the persistent volume below
       YOUTUBE_OAUTH_STORE: /app/data/youtube-oauth.json
     volumes:

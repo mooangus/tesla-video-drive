@@ -111,7 +111,7 @@ Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHu
 
 #### Docker Compose (recommended)
 
-Copy `.env.example` to `.env` if you want Twitch or YouTube Data API credentials (it is optional — the file is ignored if absent), then:
+Copy `.env.example` to `.env` and add any Twitch/Google OAuth, YouTube API, or Xtream IPTV settings you use. Keep `.env` private and never commit it; Compose loads it as an optional environment file.
 
 ```bash
 docker compose up -d
@@ -178,8 +178,11 @@ ProxyTimeout 300
 | `YT_DLP` | yt-dlp binary path (default: `yt-dlp`) |
 | `YOUTUBE_API_KEY` | Optional YouTube Data API v3 key — enables **Trending**, ranked **Top live** results and faster/cleaner search. Without it, live results and playback use yt-dlp |
 | `YOUTUBE_REGION` | Region code for the YouTube Data API (default: `US`, only used with `YOUTUBE_API_KEY`) |
+| `IPTV_BASE_URL` | Optional Xtream-compatible provider base URL, e.g. `https://provider.example:8080` |
+| `IPTV_STREAM_BASE_URL` | Optional separate Xtream stream/CDN base URL; defaults to `IPTV_BASE_URL` |
+| `IPTV_USERNAME` / `IPTV_PASSWORD` | Xtream account credentials; kept server-side and never returned to the browser |
 | `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
-| `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch jobs, YouTube video, audio streams). Default `8` |
+| `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch jobs, YouTube and IPTV video/audio). Default `8` |
 | `PROBE_REPORTS_DIR` | Directory for probe reports (default: `./probe-reports`, i.e. `/app/probe-reports` in Docker) |
 
 ### Access control (`AUTH_TOKEN`)
@@ -351,6 +354,19 @@ Requires `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` and a signed-in `tvd_yt_sessi
 | `GET` | `/api/youtube/playlist?playlistId=ID` | Videos in one playlist (`playlistItems.list` + `videos.list`, first 50) |
 | `GET` | `/api/youtube/liked` | Videos the user liked (`videos.list?myRating=like`, first 50) |
 
+### IPTV (Xtream-compatible provider)
+
+Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` on the server. `IPTV_STREAM_BASE_URL` is optional for providers that use a separate CDN. The provider password and full playback URLs are not returned by the API; `/api/iptv/play` returns a short-lived opaque playback token used by both stream pipes.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/iptv/account` | Provider connection status and account expiry/connections (never returns the password) |
+| `GET` | `/api/iptv/categories?type=live\|vod\|series` | Categories/groups for Live TV, Movies or Series |
+| `GET` | `/api/iptv/list?type=live\|vod\|series[&category_id=ID&q=TEXT&offset=0&limit=60]` | Paginated channel/movie/series catalog |
+| `GET` | `/api/iptv/series/ID` | Series seasons and episodes |
+| `GET` | `/api/iptv/epg?stream_id=ID` | Short now/next program guide for a live channel |
+| `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT]` | Create an opaque playback token; use it with `/ws/mpeg1?iptv=TOKEN&quality=720` and `/api/live-audio?iptv=TOKEN` |
+
 ### Resume offsets, seeking, concurrency and shutdown
 
 - `start=SECONDS` (video and audio) seeks with ffmpeg `-ss SECONDS` before the input (HTTP range seek). Both pipes start at the same offset; the video WebSocket emits `{"type":"offset","offset":N}` when output begins.
@@ -396,6 +412,15 @@ Audio and video pipes start together, then the player aligns audio to JSMpeg's d
 - **Watch page**: `#c=<login>` deep-linkable. The player has back, restart, LIVE indicator, audio −0.5s/+0.5s fine-tuning, mute + volume, quality selector (360p/480p/720p/1080p, persisted as `tc_quality`), and fullscreen. Below it: stream title, channel avatar/name, game/viewers metadata, action pills (**Save channel**, **Queue**, **Share** copies the deep link, **Twitch** opens the channel on twitch.tv), an audio sync note/status and a **Tap to enable sound** button when autoplay is blocked. Errors/offline channels show a message with **Retry** and **Browse** buttons.
 - **Queue & Up next**: queue channels from any card or from the watch page (persisted as `tc_queue`, reorder ↑↓, remove ✕, tap to play), and see queue items followed by other channels from the current list/recent history under **Up next**, each with a + queue button. Live streams do not auto-advance.
 - **Audio sync**: audio and JSMpeg video use separate pipes. Playback waits for audio (or forces video after 10s), aligns `audio.currentTime` to JSMpeg's decoded video clock, and gently corrects drift when the matching audio position is buffered. There are no periodic fixed-position audio seeks. **−0.5s / +0.5s** manually fine-tunes sync and pauses auto-sync until **Restart**. Quality changes restart both pipes at the selected resolution using the shared per-channel+quality transcode.
+
+### IPTV Client (`/iptv/`)
+
+The Xtream client uses the same server-side FFmpeg → MPEG-TS over WebSocket → JSMpeg canvas flow, with a separate native MP3 audio pipe. Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` in the server's private environment; optionally set `IPTV_STREAM_BASE_URL` when the provider uses a separate streaming/CDN hostname. Do not commit provider credentials.
+
+- **Live TV**: browse provider categories, use the global search across Live TV/Movies/Series, mark favorites, view recently watched items, and open a short now/next EPG for a channel when the provider supplies it. Categories come from Xtream's category APIs.
+- **Movies & Series**: browse VOD groups and movie entries; open series details and episodes, then play using the same JSMpeg + audio pipeline.
+- **Playback security**: the browser receives only an opaque, expiring playback token. The Xtream password and full stream URLs stay on the server. Configure an exact trusted stream base URL; do not broaden the general stream allowlist to arbitrary hosts.
+- **M3U playlists**: this client currently reads Xtream categories, not an uploaded or remote M3U file. M3U `group-title` filtering would require a separate playlist-import mode.
 
 ### YouTube Browser (`/youtube/`)
 
@@ -471,6 +496,7 @@ npm test
 - `test/auth.test.js` — with `AUTH_TOKEN` set: page/API `401`s, login form, HttpOnly cookie, `?auth=` one-time login, open-redirect protection, and WebSocket auth via cookie/query.
 - `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: direct URL resolution caching for video (per quality) and audio, VOD `-ss` seeking, live-mode reconnect flags, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
 - `test/youtube-live.test.js` and `test/youtube-live-api.test.js` — keyless live-result filtering and channel `/live` URL resolution, plus mocked Data API top-live ranking and viewer counts.
+- `test/iptv.test.js` — mocked Xtream account/categories/Live/VOD/Series/EPG responses, secret-free API objects, opaque playback grants, and WebSocket/MP3 playback through the shared FFmpeg paths.
 - `test/youtube-oauth.test.js` — with a mocked Google OAuth/YouTube Data API (`global.fetch`) and a temp token store: login redirect/scope/state cookie, callback state validation and 0600 token persistence, account status, signed-in subscriptions feed (aggregation/cache), playlists, playlist videos, liked videos, automatic access-token refresh, revoked-refresh-token cleanup, and logout.
 
 CI runs the same suite on Node 20 and 22 via [`.github/workflows/test.yml`](.github/workflows/test.yml). The Docker image build remains in its own workflow.
