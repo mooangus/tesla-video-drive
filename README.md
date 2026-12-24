@@ -52,7 +52,7 @@ Pages:
 | URL | Description |
 |-----|-------------|
 | `/probe/` | Browser capability diagnostic — tests APIs, codecs, WebGL, mic |
-| `/twitch-client/` | Full Twitch client — JSMpeg 30fps, OAuth, audio sync |
+| `/twitch-client/` | Full Twitch client — browse live/games, search, follows, saved channels, JSMpeg 30fps, queue, audio sync |
 | `/youtube/` | YouTube browser & player — browse popular videos by category, search, play via JSMpeg |
 
 ## Requirements
@@ -195,7 +195,7 @@ By default the server trusts everyone who can reach it. Set `AUTH_TOKEN` in `.en
 
 - `?url=` on `/ws/mpeg1` (direct stream passthrough) is restricted to the streaming CDN allowlist (`twitch.tv`, `ttvnw.net`, `youtube.com`, `googlevideo.com`, `ytimg.com`) on standard ports; `file://`, localhost/private IPs, arbitrary hosts and URLs with credentials are rejected. Resolved yt-dlp URLs are checked against the same allowlist before ffmpeg sees them.
 - yt-dlp/ffmpeg are always launched with argument arrays (no shell interpolation), and channel names are sanitized to `[A-Za-z0-9_]`.
-- The Twitch OAuth access token is kept in an `HttpOnly` cookie set by the callback; it is not placed in redirect URLs, `localStorage`, or any page-readable location. `/api/twitch/follows` reads it from the cookie (or an `Authorization: Bearer` header). `/api/twitch/logout` clears it.
+- The Twitch OAuth access token is kept in an `HttpOnly` cookie set by the callback; it is not placed in redirect URLs, `localStorage`, or any page-readable location. `/api/twitch/follows`, `/api/twitch/following`, and `/api/twitch/account` read it from the cookie (or an `Authorization: Bearer` header). `/api/twitch/logout` clears it. OAuth CSRF `state` and the post-login local redirect target are bound to short-lived `HttpOnly` cookies and validated on callback. App-only Helix calls (top streams, games, search, live status) use a server-side client-credentials token that is cached in memory and never sent to the browser.
 - YouTube account tokens (access + refresh) are stored **server-side** in `youtube-oauth.json` with mode `0600`, keyed by the SHA-256 of an opaque `HttpOnly`, `SameSite=Lax` session cookie (`tvd_yt_session`, 30 days, `Secure` over HTTPS). Tokens are never sent to the browser or placed in `localStorage`; OAuth CSRF state is bound to a short-lived `HttpOnly` cookie and redirect targets are restricted to local paths. Access tokens are refreshed automatically; a revoked/expired refresh token deletes the session. `/api/youtube/logout` removes the stored session and clears the cookie. Set `YOUTUBE_OAUTH_STORE` to a private path/volume and restrict filesystem access on the host.
 - Probe reports accept only JSON objects up to 256 KB, are written with random suffixes, and the response no longer leaks the server-side file path.
 
@@ -206,7 +206,9 @@ By default the server trusts everyone who can reach it. Set `AUTH_TOKEN` in `.en
 3. Name: anything (e.g. "Tesla Browser")
 4. OAuth Redirect URL: `http://YOUR_SERVER:8742/api/twitch/callback`
 5. Category: **Application Integration**
-6. Copy **Client ID** and **Client Secret** into `.env`
+6. Copy **Client ID** and **Client Secret** into `.env` (`TWITCH_CLIENT_ID`, `TWITCH_CLIENT_SECRET`)
+
+Setting both values enables the Twitch Helix-backed views in `/twitch-client/`: **Live now**, **Browse games**, **Search**, live status on **Saved channels**, and your **Following** list after signing in with Twitch. The app token used for public data is obtained with the client-credentials flow and cached in memory; reading your own follows additionally asks for the read-only `user:read:follows` scope. Without these values the legacy yt-dlp live/status fallbacks still work and saved channels can still be played, but directory/search/follows views are unavailable.
 
 ### Setting up Google OAuth (YouTube account)
 
@@ -296,11 +298,17 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 |--------|----------|-------------|
 | `WS` | `/ws/mpeg1?channel=X&quality=720` | MPEG1-TS video stream via WebSocket (one shared ffmpeg per channel+quality, fanned out to all viewers) |
 | `GET` | `/api/live-audio?channel=X` | MP3 audio stream |
-| `GET` | `/api/twitch/live?channel=X` | Check if channel is live |
-| `GET` | `/api/twitch/status?channel=X` | Channel title and viewer count |
-| `GET` | `/api/twitch/login` | OAuth login redirect |
-| `GET` | `/api/twitch/callback` | OAuth callback (sets HttpOnly token cookie and redirects to `/twitch-client/?login=success`) |
-| `GET` | `/api/twitch/follows` | Fetch followed channels (cookie or `Authorization: Bearer` token) |
+| `GET` | `/api/twitch/live?channel=X` | Check if channel is live (Helix when configured, yt-dlp fallback) |
+| `GET` | `/api/twitch/status?channel=X` | Channel live status, title and viewer count (Helix when configured, yt-dlp fallback) |
+| `GET` | `/api/twitch/streams?channels=a,b,c` | Batch channel lookup with live status, title, game, viewers, avatars and thumbnails (`channel=` still accepted; max 100) |
+| `GET` | `/api/twitch/top?first=24[&game_id=ID][&after=CURSOR]` | Top live streams overall or for a game (Helix) |
+| `GET` | `/api/twitch/games?first=12` | Top Twitch games/categories for the Browse games list (Helix) |
+| `GET` | `/api/twitch/search?q=QUERY` | Search Twitch channels (Helix) |
+| `GET` | `/api/twitch/login?next=/local/path` | OAuth login redirect with CSRF state cookie; `next` is restricted to local paths |
+| `GET` | `/api/twitch/callback` | OAuth callback (validates state, sets HttpOnly token cookie and redirects to the saved local `next`, default `/twitch-client/?login=success`) |
+| `GET` | `/api/twitch/account` | Twitch login/config status and signed-in user profile (`{configured, loggedIn, user?}`) |
+| `GET` | `/api/twitch/follows` | Fetch followed channel logins (cookie or `Authorization: Bearer` token) |
+| `GET` | `/api/twitch/following` | Followed channels enriched with live status, title, game, viewers, avatar and thumbnail, sorted live-first |
 | `POST` | `/api/twitch/logout` | Clear the Twitch token cookie |
 
 ### YouTube
@@ -366,6 +374,14 @@ Uses a two-pipe architecture to bypass the `<video>` restriction:
 **Audio**: Separate HTTP stream → `ffmpeg` encodes to low-bitrate MP3 → native `<audio>` element (Tesla doesn't block audio). A fast peak limiter keeps hot source audio below full scale to reduce crackle/clipping during MP3 encoding/playback.
 
 The video waits for audio to start playing before launching, then compensates for the audio endpoint's ~5s buffer delay by seeking forward.
+
+- **Layout**: Twitch-style dark UI with masthead, search box (recent searches in `tc_searches`), sidebar/guide with Live now, Saved channels, account, Browse games, and an off-canvas drawer on narrow screens; loading skeletons, channel avatar/thumbnail cards, and a **Recently watched** row (`tc_recent`).
+- **Browse**: **Live now** loads top streams from Twitch Helix with pagination ("Show more"), **Browse games** chips and sidebar entries load the top live channels for a game, and **Search** queries Twitch channels with horizontal result rows. Without Twitch API credentials, the app explains what to configure and falls back to saved channels (legacy yt-dlp `/api/twitch/live` and `/api/twitch/status` still work).
+- **Saved channels**: channels are still stored in `localStorage` under `tc` (compatible with the legacy client). Add a channel name or `twitch.tv/...` URL, remove saved channels from their cards, and refresh live status in a batch via `/api/twitch/streams`. Remove and refresh controls stay in the saved-channels toolbar.
+- **Following / account**: the sidebar **You** section shows Twitch sign-in status. Signing in with Twitch imports your follows into saved channels on first login (deduplicated) and opens a **Following** view with live channels first, offline channels in a second section, and refresh. The account row shows your avatar/name and a **Sign out** action; login uses an HttpOnly cookie so the page never sees the access token.
+- **Watch page**: `#c=<login>` deep-linkable. The player has back, restart, LIVE indicator, audio −0.5s/+0.5s fine-tuning, mute + volume, quality selector (360p/480p/720p/1080p, persisted as `tc_quality`), and fullscreen. Below it: stream title, channel avatar/name, game/viewers metadata, action pills (**Save channel**, **Queue**, **Share** copies the deep link, **Twitch** opens the channel on twitch.tv), an audio sync note/status and a **Tap to enable sound** button when autoplay is blocked. Errors/offline channels show a message with **Retry** and **Browse** buttons.
+- **Queue & Up next**: queue channels from any card or from the watch page (persisted as `tc_queue`, reorder ↑↓, remove ✕, tap to play), and see queue items followed by other channels from the current list/recent history under **Up next**, each with a + queue button. Live streams do not auto-advance.
+- **Audio sync**: audio and JSMpeg video use the same two-pipe approach as the legacy client. Playback waits for audio (or forces video after 10s), skips audio forward to compensate for the stream buffer delay, and auto-skips near the start of the audio timeline until **−0.5s / +0.5s** is used; manual nudge pauses auto-sync until **Restart**. Quality changes restart both pipes at the selected resolution using the shared per-channel+quality transcode.
 
 ### YouTube Browser (`/youtube/`)
 

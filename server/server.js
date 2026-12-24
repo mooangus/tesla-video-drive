@@ -56,6 +56,9 @@ const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || '';
 const TWITCH_CLIENT_SECRET = process.env.TWITCH_CLIENT_SECRET || '';
 const TWITCH_REDIRECT_URI = process.env.TWITCH_REDIRECT_URI || 'http://localhost:8742/api/twitch/callback';
 const TWITCH_TOKEN_COOKIE = 'tvd_twitch';
+const TWITCH_STATE_COOKIE = 'tvd_twitch_state';
+const TWITCH_NEXT_COOKIE = 'tvd_twitch_next';
+const TWITCH_OAUTH_SCOPE = 'user:read:follows';
 
 // Google OAuth (read-only YouTube account data: subscriptions, playlists, likes)
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
@@ -1194,11 +1197,217 @@ app.get('/api/youtube/liked', async function (req, res) {
 });
 
 // ============================================================
-// TWITCH: live check / channel status (async, no shell interpolation)
+// TWITCH: Helix API helpers
+// ============================================================
+let twitchAppTokenCache = { token: '', expiresAt: 0 };
+let twitchAppTokenPending = null;
+
+function twitchTokenFromReq(req) {
+  const cookies = parseCookies(req);
+  let token = cookies[TWITCH_TOKEN_COOKIE] || '';
+  const auth = req.headers.authorization || '';
+  if (!token && /^Bearer\s+/i.test(auth)) token = auth.replace(/^Bearer\s+/i, '').trim();
+  return token;
+}
+
+function twitchImageUrl(raw, width, height) {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/\{width\}/g, String(width || 640)).replace(/\{height\}/g, String(height || 360));
+}
+
+async function twitchHelix(pathname, params, token) {
+  if (!TWITCH_CLIENT_ID) {
+    const e = new Error('Twitch client ID not configured');
+    e.httpStatus = 500;
+    throw e;
+  }
+  const qs = params instanceof URLSearchParams ? params : new URLSearchParams();
+  const url = 'https://api.twitch.tv/helix/' + String(pathname).replace(/^\/+/, '')
+    + (qs.toString() ? '?' + qs.toString() : '');
+  let r;
+  try {
+    r = await fetch(url, {
+      headers: { 'Client-ID': TWITCH_CLIENT_ID, Authorization: 'Bearer ' + token, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e) {
+    const err = new Error('Twitch API request failed');
+    err.httpStatus = 502;
+    throw err;
+  }
+  const body = await r.json().catch(function () { return {}; });
+  if (!r.ok) {
+    const err = new Error(r.status === 401 ? 'Twitch login expired \u2014 sign in again' : ('Twitch API error ' + r.status));
+    err.httpStatus = r.status === 401 ? 401 : 502;
+    err.twitchStatus = r.status;
+    throw err;
+  }
+  return body;
+}
+
+async function getTwitchAppToken() {
+  if (!TWITCH_CLIENT_ID || !TWITCH_CLIENT_SECRET) {
+    const e = new Error('Twitch API not configured (set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET)');
+    e.httpStatus = 503;
+    throw e;
+  }
+  if (twitchAppTokenCache.token && twitchAppTokenCache.expiresAt > Date.now() + 60000) {
+    return twitchAppTokenCache.token;
+  }
+  if (twitchAppTokenPending) return twitchAppTokenPending;
+  const pending = (async function () {
+    const body = new URLSearchParams({
+      client_id: TWITCH_CLIENT_ID,
+      client_secret: TWITCH_CLIENT_SECRET,
+      grant_type: 'client_credentials',
+    });
+    let r;
+    try {
+      r = await fetch('https://id.twitch.tv/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: body.toString(),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      const err = new Error('Twitch token request failed');
+      err.httpStatus = 502;
+      throw err;
+    }
+    const data = await r.json().catch(function () { return {}; });
+    if (!r.ok || !data.access_token) {
+      const err = new Error('Could not authenticate with Twitch');
+      err.httpStatus = 502;
+      throw err;
+    }
+    const ttl = (parseInt(data.expires_in, 10) || 3600) * 1000;
+    twitchAppTokenCache = { token: data.access_token, expiresAt: Date.now() + ttl };
+    return data.access_token;
+  })();
+  twitchAppTokenPending = pending;
+  try {
+    return await pending;
+  } finally {
+    if (twitchAppTokenPending === pending) twitchAppTokenPending = null;
+  }
+}
+
+async function twitchPublicToken(req) {
+  if (TWITCH_CLIENT_ID && TWITCH_CLIENT_SECRET) return getTwitchAppToken();
+  const userToken = twitchTokenFromReq(req);
+  if (TWITCH_CLIENT_ID && userToken) return userToken;
+  const e = new Error('Twitch API not configured (set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET)');
+  e.httpStatus = 503;
+  throw e;
+}
+
+function twitchHelixHasCredentials(req) {
+  return !!(TWITCH_CLIENT_ID && (TWITCH_CLIENT_SECRET || twitchTokenFromReq(req)));
+}
+
+async function twitchUsersByLogin(logins, token) {
+  const map = new Map();
+  const unique = Array.from(new Set((logins || []).map(function (l) { return String(l || '').toLowerCase(); }).filter(Boolean)));
+  for (let i = 0; i < unique.length; i += 100) {
+    const batch = unique.slice(i, i + 100);
+    const qs = new URLSearchParams();
+    batch.forEach(function (login) { qs.append('login', login); });
+    const body = await twitchHelix('users', qs, token);
+    (body.data || []).forEach(function (u) {
+      const login = String(u.login || '').toLowerCase();
+      if (!login) return;
+      map.set(login, {
+        id: u.id || '',
+        login: login,
+        displayName: u.display_name || u.login || login,
+        profileImageUrl: u.profile_image_url || '',
+      });
+    });
+  }
+  return map;
+}
+
+async function twitchLiveStreamsForLogins(logins, token) {
+  const map = new Map();
+  const unique = Array.from(new Set((logins || []).map(function (l) { return String(l || '').toLowerCase(); }).filter(Boolean)));
+  for (let i = 0; i < unique.length; i += 100) {
+    const batch = unique.slice(i, i + 100);
+    const qs = new URLSearchParams();
+    batch.forEach(function (login) { qs.append('user_login', login); });
+    const body = await twitchHelix('streams', qs, token);
+    (body.data || []).forEach(function (s) {
+      const login = String(s.user_login || '').toLowerCase();
+      if (login) map.set(login, s);
+    });
+  }
+  return map;
+}
+
+function twitchChannelRecord(login, user, stream) {
+  const l = String(login || '').toLowerCase();
+  if (!l) return null;
+  const u = user || {};
+  const s = stream || null;
+  return {
+    login: l,
+    id: u.id || (s && s.user_id) || '',
+    displayName: u.displayName || (s && (s.user_name || s.user_login)) || l,
+    profileImageUrl: u.profileImageUrl || '',
+    live: !!s,
+    title: s ? (s.title || '') : '',
+    gameName: s ? (s.game_name || '') : '',
+    gameId: s ? (s.game_id || '') : '',
+    viewers: s ? (parseInt(s.viewer_count, 10) || 0) : 0,
+    thumbnailUrl: s ? twitchImageUrl(s.thumbnail_url, 640, 360) : '',
+    startedAt: s ? (s.started_at || '') : '',
+  };
+}
+
+async function fetchTwitchFollowedLogins(token) {
+  const uRes = await twitchHelix('users', null, token);
+  const user = uRes.data && uRes.data[0];
+  if (!user || !user.id) {
+    const e = new Error('Twitch login expired \u2014 sign in again');
+    e.httpStatus = 401;
+    throw e;
+  }
+  const channels = [];
+  let cursor = '';
+  let total = 0;
+  for (let page = 0; page < 10; page++) {
+    const qs = new URLSearchParams({ user_id: user.id, first: '100' });
+    if (cursor) qs.set('after', cursor);
+    const body = await twitchHelix('channels/followed', qs, token);
+    if (body.total != null) total = body.total;
+    (body.data || []).forEach(function (f) {
+      const login = String(f.broadcaster_login || f.broadcaster_name || '').toLowerCase();
+      if (login) channels.push(login);
+    });
+    cursor = (body.pagination && body.pagination.cursor) || '';
+    if (!cursor) break;
+  }
+  return { user: user, logins: Array.from(new Set(channels)), total: total || channels.length };
+}
+
+function sendTwitchError(res, e, fallbackStatus) {
+  const status = (e && e.httpStatus) || fallbackStatus || 502;
+  res.status(status).json({ error: (e && e.message) || 'Twitch API request failed' });
+}
+
+// ============================================================
+// TWITCH: live check / channel status / streams / directory
 // ============================================================
 app.get('/api/twitch/live', async function (req, res) {
   const ch = sanitizeChannel(req.query.channel || '');
   if (!ch) return res.json({ live: false, error: 'Missing channel' });
+  if (twitchHelixHasCredentials(req)) {
+    try {
+      const token = await twitchPublicToken(req);
+      const body = await twitchHelix('streams', new URLSearchParams({ user_login: ch.toLowerCase() }), token);
+      const s = body.data && body.data[0];
+      return res.json({ channel: ch, live: !!s, title: s ? (s.title || '') : '', viewers: s ? (parseInt(s.viewer_count, 10) || 0) : 0 });
+    } catch (e) { /* fall back to yt-dlp */ }
+  }
   try {
     const out = await execFileP(YT_DLP, ['--format', 'best[height<=720]', '-g', 'https://www.twitch.tv/' + ch], { timeout: 15000 });
     res.json({ channel: ch, live: out.trim().length > 0 });
@@ -1210,6 +1419,18 @@ app.get('/api/twitch/live', async function (req, res) {
 app.get('/api/twitch/status', async function (req, res) {
   const channel = sanitizeChannel(req.query.channel || '');
   if (!channel) return res.json({ error: 'Missing channel' });
+  if (twitchHelixHasCredentials(req)) {
+    try {
+      const token = await twitchPublicToken(req);
+      const body = await twitchHelix('streams', new URLSearchParams({ user_login: channel.toLowerCase() }), token);
+      const s = body.data && body.data[0];
+      if (!s) return res.json({ live: false, channel: channel });
+      return res.json({
+        live: true, channel: channel, title: s.title || 'Live', viewers: parseInt(s.viewer_count, 10) || 0,
+        gameName: s.game_name || '', thumbnailUrl: twitchImageUrl(s.thumbnail_url, 640, 360),
+      });
+    } catch (e) { /* fall back to yt-dlp */ }
+  }
   try {
     const out = await execFileP(YT_DLP, ['--print', '%(title)s|%(view_count)s', 'https://www.twitch.tv/' + channel], { timeout: 15000 });
     const parts = out.trim().split('|');
@@ -1220,11 +1441,164 @@ app.get('/api/twitch/status', async function (req, res) {
   }
 });
 
+app.get('/api/twitch/streams', async function (req, res) {
+  let raw = req.query.channels != null ? req.query.channels : req.query.channel;
+  if (Array.isArray(raw)) raw = raw.join(',');
+  const requested = Array.from(new Set(String(raw || '').split(',')
+    .map(function (x) { return sanitizeChannel(x).toLowerCase(); })
+    .filter(Boolean)));
+  if (!requested.length) return res.status(400).json({ error: 'Missing channels' });
+  if (requested.length > 100) return res.status(400).json({ error: 'Too many channels (max 100)' });
+
+  if (twitchHelixHasCredentials(req)) {
+    try {
+      const token = await twitchPublicToken(req);
+      const results = await Promise.all([
+        twitchUsersByLogin(requested, token),
+        twitchLiveStreamsForLogins(requested, token),
+      ]);
+      const channels = requested.map(function (login) {
+        return twitchChannelRecord(login, results[0].get(login), results[1].get(login));
+      });
+      return res.json({ ok: true, source: 'helix', channels: channels, streams: channels.filter(function (c) { return c.live; }) });
+    } catch (e) {
+      if (e.httpStatus === 503) { /* fall through to yt-dlp */ }
+      else if (e.httpStatus === 401) return res.status(401).json({ error: 'Twitch login expired \u2014 sign in again' });
+      else return sendTwitchError(res, e);
+    }
+  }
+
+  const limited = requested.slice(0, 12);
+  const channels = [];
+  async function checkOne(login) {
+    try {
+      const out = await execFileP(YT_DLP, ['--print', '%(title)s|%(view_count)s', 'https://www.twitch.tv/' + login], { timeout: 15000 });
+      const parts = out.trim().split('|');
+      return twitchChannelRecord(login, null, { title: parts[0] || 'Live', viewer_count: parseInt(parts[1], 10) || 0 });
+    } catch (e) {
+      return twitchChannelRecord(login, null, null);
+    }
+  }
+  for (let i = 0; i < limited.length; i += 4) {
+    const batch = await Promise.all(limited.slice(i, i + 4).map(checkOne));
+    batch.forEach(function (c) { if (c) channels.push(c); });
+  }
+  res.json({ ok: true, source: 'yt-dlp', channels: channels, streams: channels.filter(function (c) { return c.live; }) });
+});
+
+app.get('/api/twitch/top', async function (req, res) {
+  const firstRaw = parseInt(req.query.first, 10);
+  const first = isFinite(firstRaw) ? Math.max(1, Math.min(50, firstRaw)) : 24;
+  const gameId = String(req.query.game_id || '').trim();
+  if (gameId && !/^[0-9]{1,20}$/.test(gameId)) return res.status(400).json({ error: 'Invalid game_id' });
+  const after = String(req.query.after || '').trim();
+  if (after.length > 200) return res.status(400).json({ error: 'Invalid cursor' });
+  try {
+    const token = await twitchPublicToken(req);
+    const qs = new URLSearchParams({ first: String(first) });
+    if (gameId) qs.set('game_id', gameId);
+    if (after) qs.set('after', after);
+    const body = await twitchHelix('streams', qs, token);
+    const rows = body.data || [];
+    const logins = rows.map(function (s) { return String(s.user_login || '').toLowerCase(); }).filter(Boolean);
+    let users = new Map();
+    try {
+      users = await twitchUsersByLogin(logins, token);
+    } catch (e) { /* avatars are optional */ }
+    const streams = rows.map(function (s) {
+      return twitchChannelRecord(s.user_login, users.get(String(s.user_login || '').toLowerCase()), s);
+    }).filter(Boolean);
+    res.json({ ok: true, source: 'helix', streams: streams, after: (body.pagination && body.pagination.cursor) || null });
+  } catch (e) {
+    sendTwitchError(res, e);
+  }
+});
+
+app.get('/api/twitch/games', async function (req, res) {
+  const firstRaw = parseInt(req.query.first, 10);
+  const first = isFinite(firstRaw) ? Math.max(1, Math.min(30, firstRaw)) : 12;
+  try {
+    const token = await twitchPublicToken(req);
+    const body = await twitchHelix('games/top', new URLSearchParams({ first: String(first) }), token);
+    const games = (body.data || []).map(function (g) {
+      return { id: g.id, name: g.name || 'Unknown', boxArtUrl: twitchImageUrl(g.box_art_url, 285, 380) };
+    });
+    res.json({ ok: true, source: 'helix', games: games });
+  } catch (e) {
+    sendTwitchError(res, e);
+  }
+});
+
+app.get('/api/twitch/search', async function (req, res) {
+  const q = String(req.query.q || '').trim();
+  if (!q) return res.status(400).json({ error: 'Missing search query' });
+  if (q.length > 120) return res.status(400).json({ error: 'Search query too long' });
+  try {
+    const token = await twitchPublicToken(req);
+    const body = await twitchHelix('search/channels', new URLSearchParams({ query: q, first: '24' }), token);
+    const rows = body.data || [];
+    const logins = rows.map(function (r) { return String(r.broadcaster_login || '').toLowerCase(); }).filter(Boolean);
+    let users = new Map();
+    try {
+      users = await twitchUsersByLogin(logins, token);
+    } catch (e) { /* avatars are optional */ }
+    const channels = rows.map(function (r) {
+      const login = String(r.broadcaster_login || r.display_name || '').toLowerCase();
+      const u = users.get(login) || {};
+      return {
+        login: login,
+        id: r.id || u.id || '',
+        displayName: u.displayName || r.display_name || login,
+        profileImageUrl: u.profileImageUrl || '',
+        live: !!r.is_live,
+        title: r.title || '',
+        gameName: r.game_name || '',
+        gameId: '',
+        viewers: 0,
+        thumbnailUrl: r.thumbnail_url ? twitchImageUrl(r.thumbnail_url, 640, 360) : '',
+        startedAt: '',
+      };
+    }).filter(function (c) { return c.login; });
+    res.json({ ok: true, query: q, channels: channels });
+  } catch (e) {
+    sendTwitchError(res, e);
+  }
+});
+
 // ============================================================
-// TWITCH: OAuth login / callback / follows
+// TWITCH: OAuth login / callback / account / follows
 // The access token is kept in an HttpOnly cookie set by the callback; it is
 // never placed in a redirect URL, localStorage, or any readable location.
+// OAuth state and the post-login redirect are bound to short-lived cookies.
 // ============================================================
+function twitchOAuthSetupPage() {
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Twitch sign-in setup</title>'
+    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0f;color:#e0e0e0;'
+    + 'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}main{width:min(560px,92vw);background:#0f0f1a;border:1px solid #2a2a3a;'
+    + 'border-radius:12px;padding:24px;line-height:1.5}h1{font-size:20px;margin:0 0 12px;color:#9146ff}p,li{font-size:14px;color:#ccc}'
+    + 'code{background:#1c1c2b;padding:2px 6px;border-radius:4px;color:#fff;word-break:break-all}a{color:#b69cff}</style></head><body><main>'
+    + '<h1>Twitch sign-in setup</h1>'
+    + '<p>Twitch OAuth is not configured. Set <code>TWITCH_CLIENT_ID</code> and <code>TWITCH_CLIENT_SECRET</code> in your <code>.env</code> file, then restart the server.</p>'
+    + '<ol>'
+    + '<li>Go to <a href="https://dev.twitch.tv/console/apps" rel="noopener">dev.twitch.tv/console/apps</a> and register an application (free, no payment info required).</li>'
+    + '<li>Set the OAuth Redirect URL to <code>' + escapeHtml(TWITCH_REDIRECT_URI) + '</code>.</li>'
+    + '<li>Copy the Client ID and Client Secret into <code>.env</code>, restart, and reload this page.</li>'
+    + '</ol>'
+    + '<p style="color:#888">Reading followed channels uses the <code>' + escapeHtml(TWITCH_OAUTH_SCOPE) + '</code> scope (read-only).</p>'
+    + '<p><a href="/twitch-client/">Back to Twitch</a></p></main></body></html>';
+}
+
+function twitchOAuthMessagePage(title, message) {
+  return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1"><title>' + escapeHtml(title) + '</title>'
+    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0a0a0f;color:#e0e0e0;'
+    + 'font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}main{width:min(480px,92vw);background:#0f0f1a;border:1px solid #2a2a3a;'
+    + 'border-radius:12px;padding:24px;line-height:1.5}h1{font-size:18px;margin:0 0 10px;color:#9146ff}p{font-size:14px;color:#ccc}a{color:#b69cff}</style></head><body><main>'
+    + '<h1>' + escapeHtml(title) + '</h1><p>' + escapeHtml(message) + '</p>'
+    + '<p><a href="/twitch-client/">Back to Twitch</a></p></main></body></html>';
+}
+
 function setTwitchCookie(res, req, token) {
   res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=' + encodeURIComponent(token)
     + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + (60 * 60 * 24 * 30)
@@ -1237,34 +1611,54 @@ function clearTwitchCookie(res, req) {
 }
 
 app.get('/api/twitch/login', function (req, res) {
-  if (!TWITCH_CLIENT_ID) {
-    return res.send('<html><body style="background:#0a0a0f;color:#e0e0e0;font-family:sans-serif;padding:20px;">'
-      + '<h1 style="color:#9146ff;">Twitch Login</h1>'
-      + '<p>Set <b>TWITCH_CLIENT_ID</b> and <b>TWITCH_CLIENT_SECRET</b> in your .env file.</p><ol>'
-      + '<li>Go to <a href="https://dev.twitch.tv/console/apps" style="color:#9146ff;">dev.twitch.tv</a></li>'
-      + '<li>Register an Application (redirect URI: <b>' + escapeHtml(TWITCH_REDIRECT_URI) + '</b>)</li>'
-      + '<li>Copy Client ID and Client Secret into .env</li></ol>'
-      + '<p style="color:#888;">No payment info required — it\'s free.</p></body></html>');
+  if (!TWITCH_CLIENT_ID || !TWITCH_CLIENT_SECRET) {
+    return res.type('html').send(twitchOAuthSetupPage());
   }
-  const url = 'https://id.twitch.tv/oauth2/authorize'
-    + '?client_id=' + encodeURIComponent(TWITCH_CLIENT_ID)
-    + '&redirect_uri=' + encodeURIComponent(TWITCH_REDIRECT_URI)
-    + '&response_type=code'
-    + '&scope=user:read:follows';
-  res.redirect(url);
+  const state = crypto.randomBytes(24).toString('hex');
+  const next = safeNext(typeof req.query.next === 'string' && req.query.next ? req.query.next : '/twitch-client/?login=success');
+  appendOAuthCookie(res, TWITCH_STATE_COOKIE, state, 600, req);
+  appendOAuthCookie(res, TWITCH_NEXT_COOKIE, encodeURIComponent(next), 600, req);
+  const qs = new URLSearchParams({
+    client_id: TWITCH_CLIENT_ID,
+    redirect_uri: TWITCH_REDIRECT_URI,
+    response_type: 'code',
+    scope: TWITCH_OAUTH_SCOPE,
+    state: state,
+  });
+  res.redirect(302, 'https://id.twitch.tv/oauth2/authorize?' + qs.toString());
 });
 
 app.get('/api/twitch/callback', async function (req, res) {
-  const code = req.query.code;
-  if (!code) return res.status(400).send('Missing code');
+  const cookies = parseCookies(req);
+  const expectedState = cookies[TWITCH_STATE_COOKIE] || '';
+  const next = safeNext(cookies[TWITCH_NEXT_COOKIE] || '/twitch-client/?login=success');
+  appendOAuthCookie(res, TWITCH_STATE_COOKIE, '', 0, req);
+  appendOAuthCookie(res, TWITCH_NEXT_COOKIE, '', 0, req);
+
+  if (req.query.error) {
+    const message = req.query.error === 'access_denied'
+      ? 'Sign-in was cancelled or access was denied.'
+      : 'Twitch sign-in failed. Please try again.';
+    return res.status(400).type('html').send(twitchOAuthMessagePage('Twitch sign-in cancelled', message));
+  }
   if (!TWITCH_CLIENT_ID || !TWITCH_CLIENT_SECRET) {
-    return res.status(500).send('Twitch OAuth is not configured (set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET)');
+    return res.status(500).type('html').send(twitchOAuthMessagePage('Twitch sign-in not configured',
+      'Set TWITCH_CLIENT_ID and TWITCH_CLIENT_SECRET in your .env file and restart the server.'));
+  }
+  const state = String(req.query.state || '');
+  if (!expectedState || !state || !safeEqual(expectedState, state)) {
+    return res.status(400).type('html').send(twitchOAuthMessagePage('Twitch sign-in expired',
+      'The sign-in request expired or was invalid. Go back and try again.'));
+  }
+  const code = String(req.query.code || '');
+  if (!code) {
+    return res.status(400).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed', 'Missing authorization code.'));
   }
   try {
     const body = new URLSearchParams({
       client_id: TWITCH_CLIENT_ID,
       client_secret: TWITCH_CLIENT_SECRET,
-      code: String(code),
+      code: code,
       grant_type: 'authorization_code',
       redirect_uri: TWITCH_REDIRECT_URI,
     });
@@ -1276,12 +1670,14 @@ app.get('/api/twitch/callback', async function (req, res) {
     });
     const token = await r.json().catch(function () { return {}; });
     if (!r.ok || !token.access_token) {
-      return res.status(502).type('html').send('<p>Twitch OAuth error. Please try logging in again.</p>');
+      return res.status(502).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed',
+        'Twitch rejected the sign-in request. Check the OAuth client configuration and try again.'));
     }
     setTwitchCookie(res, req, token.access_token);
-    res.redirect(302, '/twitch-client/?login=success');
+    res.redirect(302, next);
   } catch (e) {
-    res.status(502).type('html').send('<p>Twitch OAuth request failed. Please try again.</p>');
+    res.status(502).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed',
+      'Could not reach Twitch to complete sign-in. Please try again.'));
   }
 });
 
@@ -1290,42 +1686,73 @@ app.post('/api/twitch/logout', function (req, res) {
   res.json({ ok: true });
 });
 
+app.get('/api/twitch/account', async function (req, res) {
+  const configured = !!(TWITCH_CLIENT_ID && TWITCH_CLIENT_SECRET);
+  const token = twitchTokenFromReq(req);
+  if (!TWITCH_CLIENT_ID || !token) return res.json({ configured: configured, loggedIn: false });
+  try {
+    const body = await twitchHelix('users', null, token);
+    const u = body.data && body.data[0];
+    if (!u) {
+      clearTwitchCookie(res, req);
+      return res.json({ configured: configured, loggedIn: false, expired: true });
+    }
+    res.json({
+      configured: configured,
+      loggedIn: true,
+      user: { id: u.id || '', login: u.login || '', displayName: u.display_name || u.login || '', profileImageUrl: u.profile_image_url || '' },
+    });
+  } catch (e) {
+    if (e.httpStatus === 401) {
+      clearTwitchCookie(res, req);
+      return res.json({ configured: configured, loggedIn: false, expired: true });
+    }
+    if (e.httpStatus === 500) return res.json({ configured: false, loggedIn: false });
+    res.json({ configured: configured, loggedIn: true, user: null, warning: 'Twitch profile lookup failed' });
+  }
+});
+
 app.get('/api/twitch/follows', async function (req, res) {
-  const cookies = parseCookies(req);
-  let token = cookies[TWITCH_TOKEN_COOKIE] || '';
-  const auth = req.headers.authorization || '';
-  if (!token && /^Bearer\s+/i.test(auth)) token = auth.replace(/^Bearer\s+/i, '').trim();
+  const token = twitchTokenFromReq(req);
   if (!token) return res.status(401).json({ error: 'Not logged in' });
   if (!TWITCH_CLIENT_ID) return res.status(500).json({ error: 'Twitch client ID not configured' });
-
-  const headers = { 'Client-ID': TWITCH_CLIENT_ID, Authorization: 'Bearer ' + token };
   try {
-    const uRes = await fetch('https://api.twitch.tv/helix/users', { headers: headers, signal: AbortSignal.timeout(15000) });
-    if (uRes.status === 401) return res.status(401).json({ error: 'Twitch login expired — log in again' });
-    const user = await uRes.json().catch(function () { return {}; });
-    const userId = user.data && user.data[0] && user.data[0].id;
-    if (!userId) return res.status(401).json({ error: 'Not logged in' });
-
-    const channels = [];
-    let cursor = '';
-    let total = 0;
-    for (let page = 0; page < 10; page++) {
-      const qs = new URLSearchParams({ user_id: userId, first: '100' });
-      if (cursor) qs.set('after', cursor);
-      const fRes = await fetch('https://api.twitch.tv/helix/channels/followed?' + qs.toString(), { headers: headers, signal: AbortSignal.timeout(15000) });
-      if (!fRes.ok) return res.status(502).json({ error: 'Twitch API error ' + fRes.status });
-      const body = await fRes.json().catch(function () { return {}; });
-      if (body.total != null) total = body.total;
-      (body.data || []).forEach(function (f) {
-        if (f.broadcaster_login) channels.push(String(f.broadcaster_login).toLowerCase());
-        else if (f.broadcaster_name) channels.push(String(f.broadcaster_name).toLowerCase());
-      });
-      cursor = (body.pagination && body.pagination.cursor) || '';
-      if (!cursor) break;
-    }
-    res.json({ ok: true, channels: Array.from(new Set(channels)), total: total || channels.length });
+    const data = await fetchTwitchFollowedLogins(token);
+    res.json({ ok: true, channels: data.logins, total: data.total });
   } catch (e) {
-    res.status(502).json({ error: 'Twitch API request failed' });
+    if (e.httpStatus === 401) return res.status(401).json({ error: 'Twitch login expired \u2014 log in again' });
+    sendTwitchError(res, e);
+  }
+});
+
+app.get('/api/twitch/following', async function (req, res) {
+  const token = twitchTokenFromReq(req);
+  if (!token) return res.status(401).json({ error: 'Not logged in' });
+  if (!TWITCH_CLIENT_ID) return res.status(500).json({ error: 'Twitch client ID not configured' });
+  try {
+    const followed = await fetchTwitchFollowedLogins(token);
+    const results = await Promise.all([
+      twitchUsersByLogin(followed.logins, token),
+      twitchLiveStreamsForLogins(followed.logins, token),
+    ]);
+    const users = results[0], streams = results[1];
+    const channels = followed.logins.map(function (login) {
+      return twitchChannelRecord(login, users.get(login), streams.get(login));
+    }).filter(Boolean);
+    channels.sort(function (a, b) {
+      if (a.live !== b.live) return a.live ? -1 : 1;
+      if (a.live && b.viewers !== a.viewers) return b.viewers - a.viewers;
+      return a.login.localeCompare(b.login);
+    });
+    res.json({
+      ok: true,
+      channels: channels,
+      total: followed.total || channels.length,
+      liveCount: channels.filter(function (c) { return c.live; }).length,
+    });
+  } catch (e) {
+    if (e.httpStatus === 401) return res.status(401).json({ error: 'Twitch login expired \u2014 log in again' });
+    sendTwitchError(res, e);
   }
 });
 
