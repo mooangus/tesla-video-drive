@@ -132,7 +132,7 @@
     // Play raw PCM s16le interleaved stereo audio from a PES payload chunk.
     function playPcmAudio(data, ptsUs) {
       if (!audioCtx || audioCtx.state === 'suspended') return;
-      var frames = data.length / 4;   // 2 bytes/sample * 2 channels = 4 bytes/frame
+      var frames = Math.floor(data.length / 4);   // Ensure complete frames only (4 bytes per frame)
       if (frames <= 0) return;
       try {
         var buf = audioCtx.createBuffer(2, frames, 44100);

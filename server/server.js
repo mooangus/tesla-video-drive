@@ -2796,6 +2796,8 @@ function createMpeg1Job(key, source, scale) {
       },
       pause: function () { try { ffmpeg.stdout.pause(); } catch (e) {} },
       resume: function () { try { ffmpeg.stdout.resume(); } catch (e) {} },
+      maxBufferSeconds: 10.0,
+      startTimeoutMs: 5000
     });
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
