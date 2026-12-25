@@ -62,39 +62,15 @@
     if (!canvas || !canvas.getContext) { return createStreamPlayer(opts); }
     var ctx = canvas.getContext('2d');
     var H265_CODEC = 'hev1.1.6.L93.B0';
-    var h265Supported = false;
-    try {
-      h265Supported = typeof root.VideoDecoder !== 'undefined'
-        && typeof root.VideoDecoder.isConfigSupported === 'function'
-        && root.VideoDecoder.isConfigSupported({ codec: H265_CODEC });
-    } catch (e) {}
-    if (!h265Supported) { return createStreamPlayer(opts); }
     var volume = typeof opts.volume === 'number' ? opts.volume : 1;
+
     // AudioContext for optional audio playback (unlock on gesture).
     var audioCtx = new (root.AudioContext || root.webkitAudioContext)();
     var audioGain = audioCtx.createGain();
     audioGain.gain.value = volume;
     audioGain.connect(audioCtx.destination);
-    var videoDecoder = new root.VideoDecoder({
-      codec: H265_CODEC,
-      output: function (frame) {
-        try { renderFrame(frame); } catch (e) {}
-        try { frame.close(); } catch (e) {}
-      },
-      error: function (e) {
-        try { opts.onMessage({ type: 'error', message: 'VideoDecoder: ' + e.message }); } catch (err) {}
-      }
-    });
-    var audioDecoder = new root.AudioDecoder({
-      codec: 'mp4a.40.2',
-      sampleRate: 44100,
-      numberOfChannels: 2,
-      output: function (ad) {
-        try { playAudioData(ad); } catch (e) {}
-        try { ad.close(); } catch (e) {}
-      },
-      error: function (e) {}
-    });
+
+    // Render decoded frames to the canvas using 2D context.
     function renderFrame(frame) {
       if (!frame || !ctx) return;
       var w = frame.displayWidth || frame.codedWidth || canvas.width || 1280;
@@ -104,7 +80,8 @@
       try { ctx.drawImage(frame, 0, 0, w, h); } catch (e) {}
       if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
     }
-    // Schedule decoded AAC audio into the AudioContext via an AudioBuffer.
+
+    // Audio playback helper.
     var audioCursor = 0;
     function playAudioData(ad) {
       if (!ad || audioCtx.state !== 'running') return;
@@ -126,36 +103,74 @@
       try { src.start(t); } catch (e) {}
       audioCursor = t + frames / rate;
     }
+
+    // HEVC keyframe detection: scan NAL units for IRAP (types 16..23).
+    function isHevcKey(data) {
+      var i = 0;
+      while (i + 4 < data.length) {
+        if (data[i] === 0 && data[i+1] === 0 && data[i+2] === 1) {
+          var nalType = (data[i+3] >> 1) & 0x3f;
+          if (nalType >= 16 && nalType <= 23) return true;
+          i += 4;
+        } else { i++; }
+      }
+      return false;
+    }
+
     // Minimal MPEG-TS demux: discover PAT/PMT to locate the video PID and
     // feed video PES payloads to the VideoDecoder via EncodedVideoChunk.
     var pmtPid = -1;
     var videoPid = -1;
     var audioPid = -1;
     var pesByPid = {};
+    var gotKey = false;
+
+    function ptsToUs(pts) {
+      return Math.round((pts || 0) * 1000000 / 90000);
+    }
+
     function flushPes(pid) {
       if (!pesByPid[pid]) return;
       var p = pesByPid[pid];
-      if (p.total > 0) {
-        if (pid === videoPid) {
-          try {
-            var chunk = new root.EncodedVideoChunk({
-              type: 'key',
-              timestamp: (p.pts || 0) / 90000,
-              data: p.buf
-            });
-            videoDecoder.decode(chunk).catch(function () {});
-          } catch (e) {}
-        } else if (pid === audioPid) {
-          try {
-            var ad = new root.AudioData({ format: 'f32-planar', numberOfChannels: 2, sampleRate: 44100 });
-            audioDecoder.decode(ad).catch(function () {});
-          } catch (e) {}
-        }
+      if (!videoDecoder) { delete pesByPid[pid]; return; }
+      if (pid === videoPid) {
+        var isKey = isHevcKey(p.buf);
+        if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
+        if (isKey) gotKey = true;
+        try {
+          var chunk = new root.EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: ptsToUs(p.pts),
+            data: p.buf.buffer ? p.buf : new Uint8Array(p.buf)
+          });
+          videoDecoder.decode(chunk).catch(function () {});
+          if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
+        } catch (e) {}
       }
       delete pesByPid[pid];
     }
-    function feedPes(pid, d, start) {
+
+    function appendPes(pid, d, start) {
+      var p = pesByPid[pid];
+      if (!p) return;
+      var n = d.length - start;
+      if (n <= 0) return;
+      for (var i = 0; i < n; i++) {
+        if (p.used >= p.buf.length) {
+          var nb = new Uint8Array(p.buf.length * 2);
+          nb.set(p.buf.subarray(0, p.used));
+          p.buf = nb;
+        }
+        p.buf[p.used++] = d[start + i];
+        p.total++;
+      }
+      if (p.need > 0 && p.total >= p.need) flushPes(pid);
+    }
+
+    function startPes(pid, d, start) {
       if (d[start] !== 0 || d[start+1] !== 0 || d[start+2] !== 1) return;
+      // Flush any previous incomplete PES for this pid (new access unit).
+      if (pesByPid[pid] && pesByPid[pid].total > 0) flushPes(pid);
       var pesLen = (d[start+4] << 8) | d[start+5];
       var hlen = d[start+8];
       var pts = 0;
@@ -163,13 +178,12 @@
         var b = start + 9;
         pts = ((d[b] & 0x0e) << 29) | (d[b+1] << 22) | ((d[b+2] & 0xfe) << 14) | (d[b+3] << 7) | ((d[b+4] & 0xfe) >> 1);
       }
-      if (!pesByPid[pid]) pesByPid[pid] = { buf: [], total: 0, need: pesLen > 0 ? pesLen - 3 - hlen : -1, pts: pts };
-      var p = pesByPid[pid];
-      p.pts = pts;
+      var payloadLen = pesLen > 0 ? pesLen - 3 - hlen : -1;
+      pesByPid[pid] = { buf: new Uint8Array(8192), used: 0, total: 0, need: payloadLen, pts: pts };
       var s = start + 9 + hlen;
-      for (var i = s; i < d.length && p.total < p.need; i++) { p.buf.push(d[i]); p.total++; }
-      if (p.need > 0 && p.total >= p.need) flushPes(pid);
+      if (s < d.length) appendPes(pid, d, s);
     }
+
     function parsePat(d, off) {
       if (d[off] !== 0) return;
       var secLen = ((d[off+1] & 0x0f) << 8) | d[off+2];
@@ -179,6 +193,7 @@
         if (prog === 0) { pmtPid = ((d[k+2] & 0x1f) << 8) | d[k+3]; }
       }
     }
+
     function parsePmt(d, off) {
       if (d[off] !== 0) return;
       var secLen = ((d[off+1] & 0x0f) << 8) | d[off+2];
@@ -194,6 +209,7 @@
         k += 5 + esil;
       }
     }
+
     var raw = new root.WebSocket(opts.url);
     raw.binaryType = 'arraybuffer';
     raw.onmessage = function (ev) {
@@ -214,9 +230,12 @@
           var off = 4;
           if (afc & 2) off += 1 + p[4];
           if (afc & 1) {
-            if (pid === 0 && pusi) { parsePat(p, off); continue; }
-            if (pid === pmtPid && pusi) { parsePmt(p, off); continue; }
-            if (pid === videoPid || pid === audioPid) { feedPes(pid, p, off); }
+            if (pid === 0 && pusi) { parsePat(p, off + 1); i += 188; continue; }
+            if (pid === pmtPid && pusi) { parsePmt(p, off + 1); i += 188; continue; }
+            if (pid === videoPid || pid === audioPid) {
+              if (pusi) startPes(pid, p, off + 1);
+              else if (pesByPid[pid]) appendPes(pid, p, off + 1);
+            }
           }
           i += 188;
         } else { i++; }
@@ -229,8 +248,11 @@
     // Expose an API compatible with the JSMpeg player surface used by the UI.
     var api = {
       destroy: function () {
-        try { videoDecoder.close(); } catch (e) {}
-        try { audioDecoder.close(); } catch (e) {}
+        gestureEvents.forEach(function (name) {
+          root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
+        });
+        try { if (videoDecoder) videoDecoder.close(); } catch (e) {}
+        try { if (audioDecoder) audioDecoder.close(); } catch (e) {}
         try { raw.close(); } catch (e) {}
         try { audioCtx.close(); } catch (e) {}
       },
@@ -242,6 +264,59 @@
         running: function () { return audioCtx.state === 'running'; }
       }
     };
+
+    // VideoDecoder/AudioDecoder constructors need output + error callbacks.
+    var videoDecoder = null;
+    var audioDecoder = null;
+    try {
+      root.VideoDecoder.isConfigSupported({ codec: H265_CODEC }).then(function (r) {
+        if (!r || !r.supported) { fallbackToJsmpeg(); return; }
+        videoDecoder = new root.VideoDecoder({
+          codec: H265_CODEC,
+          output: function (frame) {
+            try { renderFrame(frame); } catch (e) {}
+            try { frame.close(); } catch (e) {}
+          },
+          error: function (e) {
+            try { opts.onMessage({ type: 'error', message: 'VideoDecoder: ' + e.message }); } catch (err) {}
+          }
+        });
+        videoDecoder.configure({ codec: H265_CODEC });
+        audioDecoder = new root.AudioDecoder({
+          codec: 'mp4a.40.2',
+          sampleRate: 44100,
+          numberOfChannels: 2,
+          output: function (ad) { playAudioData(ad); try { ad.close(); } catch (e) {} },
+          error: function () {}
+        });
+      }).catch(function () { fallbackToJsmpeg(); });
+    } catch (e) { fallbackToJsmpeg(); }
+
+    function fallbackToJsmpeg() {
+      try { raw.close(); } catch (e) {}
+      var u = String(opts.url || '').replace(/([?&])codec=h265/, '$1codec=mpeg1');
+      opts.codec = 'mpeg1';
+      opts.url = u;
+      try { createStreamPlayer(opts); } catch (e) {}
+    }
+
+    // Audio unlock: same gesture wiring as the JSMpeg path.
+    function tryUnlock() {
+      return resumeAudio(api).then(function (ok) {
+        if (ok || audioRunning(api)) {
+          if (blocked) { blocked = false; if (opts.onAudioUnlocked) opts.onAudioUnlocked(); }
+          return true;
+        }
+        return false;
+      });
+    }
+    function onGesture() { tryUnlock(); }
+    var blocked = false;
+    var gestureEvents = ['pointerdown', 'touchstart', 'keydown'];
+    gestureEvents.forEach(function (name) {
+      root.document.addEventListener(name, onGesture, { passive: true, capture: true });
+    });
+
     return api;
   }
 
