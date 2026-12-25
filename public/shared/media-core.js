@@ -61,6 +61,7 @@
     var canvas = opts.canvas;
     if (!canvas || !canvas.getContext) { return createStreamPlayer(opts); }
     var ctx = canvas.getContext('2d');
+    var H264_CODEC = 'avc1.42001e';  // H.264 High profile, level 30 (0x1e)
     var H265_CODEC = 'hev1.1.6.L93.B0';
     var volume = typeof opts.volume === 'number' ? opts.volume : 1;
 
@@ -117,6 +118,19 @@
       return false;
     }
 
+    // H.264 keyframe detection: IDR NAL type 5 (nal_ref_idc>0), also type 7 SPS/8 PPS precede.
+    function isAvcKey(data) {
+      var i = 0;
+      while (i + 4 < data.length) {
+        if (data[i] === 0 && data[i+1] === 0 && data[i+2] === 1) {
+          var nalType = data[i+3] & 0x1f;
+          if (nalType === 5) return true;
+          i += 4;
+        } else { i++; }
+      }
+      return false;
+    }
+
     // Minimal MPEG-TS demux: discover PAT/PMT to locate the video PID and
     // feed video PES payloads to the VideoDecoder via EncodedVideoChunk.
     var pmtPid = -1;
@@ -163,7 +177,7 @@
       if (!p) return;
       if (pid === videoPid) {
         if (!videoDecoder) { delete pesByPid[pid]; return; }
-        var isKey = isHevcKey(p.buf);
+        var isKey = opts.codec === 'h264' ? isAvcKey(p.buf) : isHevcKey(p.buf);
         if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
         if (isKey) gotKey = true;
         try {
@@ -310,11 +324,14 @@
     // VideoDecoder/AudioDecoder constructors need output + error callbacks.
     var videoDecoder = null;
     var audioDecoder = null;
+    // h264 prefers 'avc1' for AVC1 NAL units (MPEG-TS stream type 0x1b);
+    // h265 uses HEVC IRAP NAL units (stream type 0x24).
+    var VID_CODEC = opts.codec === 'h264' ? H264_CODEC : H265_CODEC;
     try {
-      root.VideoDecoder.isConfigSupported({ codec: H265_CODEC }).then(function (r) {
+      root.VideoDecoder.isConfigSupported({ codec: VID_CODEC }).then(function (r) {
         if (!r || !r.supported) { fallbackToJsmpeg(); return; }
         videoDecoder = new root.VideoDecoder({
-          codec: H265_CODEC,
+          codec: VID_CODEC,
           output: function (frame) {
             try { renderFrame(frame); } catch (e) {}
             try { frame.close(); } catch (e) {}
@@ -323,7 +340,7 @@
             try { opts.onMessage({ type: 'error', message: 'VideoDecoder: ' + e.message }); } catch (err) {}
           }
         });
-        videoDecoder.configure({ codec: H265_CODEC });
+        videoDecoder.configure({ codec: VID_CODEC });
         // Audio is optional: a browser without AudioDecoder still gets video.
         try {
           audioDecoder = new root.AudioDecoder({
@@ -341,7 +358,7 @@
 
     function fallbackToJsmpeg() {
       try { raw.close(); } catch (e) {}
-      var u = String(opts.url || '').replace(/([?&])codec=h265/, '$1codec=mpeg1');
+      var u = String(opts.url || '').replace(/([?&])codec=(h265|h264)/g, '$1codec=mpeg1');
       opts.codec = 'mpeg1';
       opts.url = u;
       try { createStreamPlayer(opts); } catch (e) {}
@@ -369,7 +386,7 @@
 
   function createStreamPlayer(opts) {
     opts = opts || {};
-    if (opts.codec === 'h265') return createWebCodecsPlayer(opts);
+    if (opts.codec === 'h265' || opts.codec === 'h264') return createWebCodecsPlayer(opts);
     var raw = new root.JSMpeg.Player(opts.url, {
       canvas: opts.canvas,
       audio: true,
