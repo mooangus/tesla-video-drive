@@ -136,6 +136,7 @@
     var pmtPid = -1;
     var videoPid = -1;
     var audioPid = -1;
+    var audioType = -1;
     var pesByPid = {};
     var gotKey = false;
 
@@ -144,8 +145,10 @@
     }
 
     // Play raw PCM s16le interleaved stereo audio from a PES payload chunk.
+    // Uses a relative wall-clock cursor (like playAudioData) so streams with
+    // non-zero PTS bases don't schedule playback far into the future.
     function playPcmAudio(data, ptsUs) {
-      if (!audioCtx || audioCtx.state === 'suspended') return;
+      if (!audioCtx || audioCtx.state !== 'running') return;
       var frames = Math.floor(data.length / 4);   // Ensure complete frames only (4 bytes per frame)
       if (frames <= 0) return;
       try {
@@ -167,9 +170,38 @@
         var src = audioCtx.createBufferSource();
         src.buffer = buf;
         src.connect(audioGain);
-        var t = Math.max(audioCtx.currentTime, ptsUs / 1000000);
+        var t = Math.max(audioCtx.currentTime, audioCursor);
         src.start(t);
+        audioCursor = t + frames / 44100;
       } catch (e) {}
+    }
+
+    // Split an ADTS AAC payload (MPEG-TS carries AAC as ADTS) into one
+    // EncodedAudioChunk per frame and hand each raw frame to the AudioDecoder.
+    // WebCodecs expects the ES sample data without the 7-byte ADTS header
+    // (9 bytes when a CRC protection field is present). Each AAC frame holds
+    // 1024 samples (~23.2 ms @ 44100 Hz).
+    function feedAac(data, baseUs) {
+      if (!audioDecoder) return;
+      var frameUs = 1024 * 1000000 / 44100;
+      var i = 0, n = 0;
+      while (i < data.length - 6) {
+        if (data[i] !== 0xff || (data[i+1] & 0xf0) !== 0xf0) { i++; continue; }
+        var len = ((data[i+3] & 0x03) << 11) | (data[i+4] << 3) | ((data[i+5] & 0xe0) >> 5);
+        if (len < 7 || i + len > data.length) break;
+        // protection_absent: bit0 of byte1; 1 = no CRC (7-byte header), 0 = CRC (9-byte header)
+        var hdr = (data[i+1] & 0x01) ? 7 : 9;
+        var frame = data.subarray(i + hdr, i + len);
+        try {
+          audioDecoder.decode(new root.EncodedAudioChunk({
+            type: 'key',
+            timestamp: Math.round(baseUs + n * frameUs),
+            data: frame
+          })).catch(function () {});
+        } catch (e) {}
+        n++;
+        i += len;
+      }
     }
 
     function flushPes(pid) {
@@ -190,8 +222,11 @@
           if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
         } catch (e) {}
       } else if (pid === audioPid) {
-        // Raw PCM s16le stereo from ffmpeg mpegts mux; play via AudioContext
-        playPcmAudio(p.buf.subarray(0, p.used), ptsToUs(p.pts));
+        if (audioType === 0x0f || audioType === 0x15) { // AAC-LC ADTS frames in MPEG-TS
+          feedAac(p.buf.subarray(0, p.used), ptsToUs(p.pts));
+        } else {
+          playPcmAudio(p.buf.subarray(0, p.used), ptsToUs(p.pts));
+        }
       }
       delete pesByPid[pid];
     }
@@ -260,7 +295,7 @@
         var type = d[k];
         var pid = ((d[k+1] & 0x1f) << 8) | d[k+2];
         if (type === 0x1b || type === 0x24 || type === 0x36) videoPid = pid;
-        else if (type === 0x0f || type === 0x15 || type === 0x03 || type === 0x06) audioPid = pid;
+        else if (type === 0x0f || type === 0x15 || type === 0x03 || type === 0x06) { audioPid = pid; audioType = type; }
         var esil = ((d[k+3] & 0x0f) << 8) | d[k+4];
         k += 5 + esil;
       }
