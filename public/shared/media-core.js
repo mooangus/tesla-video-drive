@@ -129,22 +129,51 @@
       return Math.round((pts || 0) * 1000000 / 90000);
     }
 
+    // Split an ADTS AAC payload into one EncodedAudioChunk per frame.
+    // MPEG-TS carries AAC as ADTS; each PES holds several complete frames and
+    // WebCodecs expects one raw AAC frame (7-byte ADTS header stripped) per chunk.
+    function feedAac(data, baseUs) {
+      if (!audioDecoder) return;
+      var frameUs = 1024 * 1000000 / 44100;   // 1024 samples per AAC frame
+      var i = 0, n = 0;
+      while (i < data.length) {
+        if (data[i] !== 0xff) { i++; continue; }
+        if ((data[i+1] & 0xf0) !== 0xf0) { i++; continue; } // not sync word
+        var len = ((data[i+3] & 0x03) << 11) | (data[i+4] << 3) | ((data[i+5] & 0xe0) >> 5);
+        if (len < 7 || i + len > data.length) break;
+        var aacFrame = data.subarray(i + 7, i + len);
+        try {
+          audioDecoder.decode(new root.EncodedAudioChunk({
+            type: 'key',
+            timestamp: Math.round(baseUs + n * frameUs),
+            data: aacFrame
+          })).catch(function () {});
+        } catch (e) {}
+        n++;
+        i += len;
+      }
+    }
+
     function flushPes(pid) {
       var p = pesByPid[pid];
       if (!p) return;
-      if (!videoDecoder) { delete pesByPid[pid]; return; }
-      var isKey = isHevcKey(p.buf);
-      if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
-      if (isKey) gotKey = true;
-      try {
-        var chunk = new root.EncodedVideoChunk({
-          type: isKey ? 'key' : 'delta',
-          timestamp: ptsToUs(p.pts),
-          data: p.buf.buffer ? p.buf : new Uint8Array(p.buf)
-        });
-        videoDecoder.decode(chunk).catch(function () {});
-        if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
-      } catch (e) {}
+      if (pid === videoPid) {
+        if (!videoDecoder) { delete pesByPid[pid]; return; }
+        var isKey = isHevcKey(p.buf);
+        if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
+        if (isKey) gotKey = true;
+        try {
+          var chunk = new root.EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: ptsToUs(p.pts),
+            data: p.buf.buffer ? p.buf : new Uint8Array(p.buf)
+          });
+          videoDecoder.decode(chunk).catch(function () {});
+          if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
+        } catch (e) {}
+      } else if (pid === audioPid && audioDecoder) {
+        feedAac(p.buf.subarray(0, p.used), ptsToUs(p.pts));
+      }
       delete pesByPid[pid];
     }
 
@@ -299,7 +328,8 @@
             output: function (ad) { playAudioData(ad); try { ad.close(); } catch (e) {} },
             error: function () {}
           });
-          audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2 });
+          // AudioSpecificConfig for AAC-LC 44100 stereo: 0x12 0x10
+          audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
         } catch (e2) { audioDecoder = null; }
       }).catch(function () { fallbackToJsmpeg(); });
     } catch (e) { fallbackToJsmpeg(); }
