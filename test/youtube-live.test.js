@@ -56,6 +56,10 @@ test('YouTube client exposes Live browsing and accepts live-channel links', asyn
   assert.match(html, /normalizeLiveChannelUrl/);
   assert.match(html, /#live=/);
   assert.match(html, /live=1/);
+  assert.match(html, /\/shared\/media-core\.js/);
+  assert.match(html, /TVDMedia\.createStreamPlayer/);
+  assert.ok(!html.includes('/api/live-audio'));
+  assert.doesNotMatch(html, /WebCodecsPlayer|alignAudio/);
 });
 
 test('keyless Live catalog lists active live channels only', async () => {

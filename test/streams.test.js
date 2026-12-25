@@ -35,15 +35,9 @@ const fakeFfmpeg = path.join(bin, 'ffmpeg');
 fs.writeFileSync(fakeFfmpeg, [
   '#!/bin/sh',
   'echo "$@" >> "$FAKE_FFMPEG_LOG"',
-  'prev=""',
-  'inp=""',
   'for a in "$@"; do',
-  '  if [ "$prev" = "-i" ]; then inp="$a"; fi',
-  '  prev="$a"',
+  '  case "$a" in *token=1*) echo "HTTP error 403 Forbidden" >&2; exit 1;; esac',
   'done',
-  'case "$inp" in',
-  '  *token=1*) echo "HTTP error 403 Forbidden" >&2; exit 1;;',
-  'esac',
   "printf 'FAKE-MEDIA'",
   'exit 0',
   '',
@@ -104,9 +98,9 @@ function runVideoWs(url) {
   });
 }
 
-test('video: resolves direct URL once, seeks with -ss, retries expired URL', async () => {
-  // First resolution returns token=1, which the fake ffmpeg rejects; the
-  // server must invalidate, re-resolve (token=2), and stream successfully.
+test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with -ss, retries expired URL', async () => {
+  // First resolution returns video token=1 and audio token=2; the fake ffmpeg
+  // rejects token=1, so the server invalidates both and resolves fresh URLs.
   const r1 = await runVideoWs(wsBase + '/ws/mpeg1?video=AAAAAAAAAAA&quality=720&start=42');
   assert.equal(r1.closed, true, JSON.stringify(r1));
   assert.ok(r1.texts.some((m) => m.type === 'offset' && m.offset === 42), JSON.stringify(r1.texts));
@@ -114,108 +108,77 @@ test('video: resolves direct URL once, seeks with -ss, retries expired URL', asy
   assert.equal(Buffer.concat(r1.binaries).toString(), 'FAKE-MEDIA');
 
   const yt1 = logLines(ytLog);
-  assert.equal(yt1.length, 2);
-  assert.ok(yt1[0].includes('-g') && yt1[0].includes('AAAAAAAAAAA'));
-  assert.ok(yt1[1].includes('-g') && yt1[1].includes('AAAAAAAAAAA'));
+  assert.equal(yt1.length, 4, 'initial video+audio resolve followed by a refresh of both');
+  assert.ok(yt1[0].includes('-g') && yt1[0].includes('AAAAAAAAAAA') && yt1[0].includes('bestvideo'));
+  assert.ok(yt1[1].includes('-g') && yt1[1].includes('AAAAAAAAAAA') && yt1[1].includes('bestaudio'));
+  assert.ok(yt1[2].includes('bestvideo'));
+  assert.ok(yt1[3].includes('bestaudio'));
 
   const ff1 = logLines(ffLog);
   assert.equal(ff1.length, 2);
-  assert.match(ff1[0], /-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=1/);
-  assert.match(ff1[1], /-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=2/);
+  assert.match(ff1[0], /-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=1 .*-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=2/);
+  assert.match(ff1[0], /-map 0:v:0 -map 1:a:0\? -c:v mpeg1video/);
+  assert.match(ff1[0], /-c:a mp2 -b:a 128k -ar 44100 -ac 2 -af alimiter=limit=0\.65:level=false:latency=true/);
+  assert.match(ff1[0], /fps=23,scale=1280:720.*-f mpegts/);
+  assert.match(ff1[1], /videoplayback\?token=3 .*-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=4/);
 
-  // A seek in the same video reuses the cached URL (no extra yt-dlp call)
-  // and passes the new offset to ffmpeg.
+  // A seek in the same video reuses the cached URLs (no extra yt-dlp calls)
+  // and passes the new offset to both inputs.
   const r2 = await runVideoWs(wsBase + '/ws/mpeg1?video=AAAAAAAAAAA&quality=720&start=10');
   assert.equal(r2.closed, true, JSON.stringify(r2));
   assert.ok(r2.texts.some((m) => m.type === 'offset' && m.offset === 10), JSON.stringify(r2.texts));
   assert.equal(Buffer.concat(r2.binaries).toString(), 'FAKE-MEDIA');
-  assert.equal(logLines(ytLog).length, 2, 'cached URL should avoid a new yt-dlp resolve');
+  assert.equal(logLines(ytLog).length, 4, 'cached URLs should avoid a new yt-dlp resolve');
   const ff2 = logLines(ffLog);
   assert.equal(ff2.length, 3);
-  assert.match(ff2[2], /-ss 10 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=2/);
+  assert.match(ff2[2], /-ss 10 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=3 .*-ss 10 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=4/);
 
-  // A different quality has its own cache entry.
+  // A different quality resolves a new video URL; audio is cached without a quality.
   const r3 = await runVideoWs(wsBase + '/ws/mpeg1?video=AAAAAAAAAAA&quality=480&start=5');
   assert.equal(r3.closed, true, JSON.stringify(r3));
   assert.equal(Buffer.concat(r3.binaries).toString(), 'FAKE-MEDIA');
-  assert.equal(logLines(ytLog).length, 3);
+  assert.equal(logLines(ytLog).length, 5);
   const ff3 = logLines(ffLog);
-  assert.match(ff3[3], /-ss 5 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=3/);
+  assert.match(ff3[3], /-ss 5 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=5 .*-ss 5 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=4/);
+  assert.match(ff3[3], /fps=23,scale=854:480/);
 });
 
-test('audio: caches resolved URL and seeks with -ss', async () => {
-  const before = logLines(ytLog).length;
-  const r1 = await fetch(base + '/api/live-audio?video=AAAAAAAAAAA&start=17');
-  assert.equal(r1.status, 200);
-  assert.equal(await r1.text(), 'FAKE-MEDIA');
-  assert.equal(logLines(ytLog).length, before + 1);
-
-  let ff = logLines(ffLog);
-  const audioArgs1 = ff[ff.length - 1];
-  assert.match(audioArgs1, /-ss 17 .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+/);
-  assert.ok(!audioArgs1.includes(' -re '), 'audio should not use -re');
-
-  const r2 = await fetch(base + '/api/live-audio?video=AAAAAAAAAAA&start=3');
-  assert.equal(r2.status, 200);
-  assert.equal(await r2.text(), 'FAKE-MEDIA');
-  assert.equal(logLines(ytLog).length, before + 1, 'cached audio URL should avoid a new yt-dlp resolve');
-  ff = logLines(ffLog);
-  assert.match(ff[ff.length - 1], /-ss 3 .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback/);
-});
-
-test('Twitch live audio/video avoid forced realtime and tiny-probe settings', async () => {
-  const audio = await fetch(base + '/api/live-audio?channel=cliptest');
-  assert.equal(audio.status, 200);
-  assert.equal(await audio.text(), 'FAKE-MEDIA');
-  let ff = logLines(ffLog);
-  let args = ff[ff.length - 1];
-  assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch audio must not be throttled with -re');
-  assert.ok(!args.includes('nobuffer') && !args.includes('low_delay') && !args.includes('-probesize'), 'use normal Twitch input probing/buffering');
-  assert.match(args, /-c:a libmp3lame -b:a 96k -ar 44100 -ac 2/);
-  assert.match(args, /alimiter=limit=0\.65:level=false:latency=true/);
-
+test('Twitch live stream muxes MPEG-1 video + MP2 audio without forced realtime or tiny-probe settings', async () => {
   const video = await runVideoWs(wsBase + '/ws/mpeg1?channel=cliptest&quality=480');
   assert.equal(video.closed, true, JSON.stringify(video));
   assert.equal(Buffer.concat(video.binaries).toString(), 'FAKE-MEDIA');
-  ff = logLines(ffLog);
-  args = ff[ff.length - 1];
-  assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch video must not be throttled with -re');
+  const ff = logLines(ffLog);
+  const args = ff[ff.length - 1];
+  assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch stream must not be throttled with -re');
+  assert.ok(!args.includes('nobuffer') && !args.includes('low_delay'), 'use normal Twitch input probing/buffering');
+  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
   assert.match(args, /-b:v 1000k/);
+  assert.match(args, /-c:a mp2 -b:a 128k -ar 44100 -ac 2/);
+  assert.match(args, /alimiter=limit=0\.65:level=false:latency=true/);
   assert.match(args, /fps=23,scale=854:480/);
+  assert.match(args, /-f mpegts/);
   const yt = logLines(ytLog);
   assert.ok(yt.some((line) => line.includes('best[height<=480]') && line.includes('https://www.twitch.tv/cliptest')));
 });
 
 test('YouTube live mode uses live reconnect inputs without VOD seeking or realtime throttling', async () => {
-  const audio = await fetch(base + '/api/live-audio?video=LIVEabc1234&live=1');
-  assert.equal(audio.status, 200);
-  assert.equal(await audio.text(), 'FAKE-MEDIA');
-  let ff = logLines(ffLog);
-  let args = ff[ff.length - 1];
-  assert.match(args, /-reconnect 1 -reconnect_at_eof 1/);
-  assert.ok(!/(^| )-re( |$)/.test(args));
-  assert.ok(!args.includes('-ss'), 'live audio must not receive VOD offsets');
-
   const live = await runVideoWs(wsBase + '/ws/mpeg1?video=LIVEabc1234&quality=720&live=1');
   assert.equal(live.closed, true, JSON.stringify(live));
   assert.ok(live.texts.some((m) => m.type === 'offset' && m.offset === 0));
   assert.equal(Buffer.concat(live.binaries).toString(), 'FAKE-MEDIA');
-  ff = logLines(ffLog);
-  args = ff[ff.length - 1];
-  assert.match(args, /-reconnect 1 -reconnect_at_eof 1/);
+  const ff = logLines(ffLog);
+  const args = ff[ff.length - 1];
+  assert.match(args, /-reconnect 1 -reconnect_at_eof 1.*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+ -reconnect 1 -reconnect_at_eof 1.*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+/);
   assert.ok(!/(^| )-re( |$)/.test(args));
   assert.ok(!args.includes('-ss'), 'live video must not receive VOD offsets');
+  assert.match(args, /-map 0:v:0 -map 1:a:0\? -c:v mpeg1video/);
+  assert.match(args, /-c:a mp2 -b:a 128k/);
 });
 
 test('resolution failures and non-allowlisted URLs are rejected', async () => {
-  const a = await fetch(base + '/api/live-audio?video=BADBADBADBA');
-  assert.equal(a.status, 502);
-  assert.match((await a.json()).error, /Video unavailable/);
-
   const v = await runVideoWs(wsBase + '/ws/mpeg1?video=BADBADBADBA');
   assert.ok(v.texts.some((m) => m.type === 'error' && /Video unavailable/.test(m.message)), JSON.stringify(v.texts));
 
-  const evil = await fetch(base + '/api/live-audio?video=EVILVIDEOID');
-  assert.equal(evil.status, 502);
-  assert.match((await evil.json()).error, /playable stream URL/);
+  const evil = await runVideoWs(wsBase + '/ws/mpeg1?video=EVILVIDEOID');
+  assert.ok(evil.texts.some((m) => m.type === 'error' && /playable stream URL/.test(m.message)), JSON.stringify(evil.texts));
 });

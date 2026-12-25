@@ -103,7 +103,9 @@ test('IPTV client is served and credentials stay server-side while catalogs are 
   assert.match(html, /Series/);
   assert.match(html, /renderGlobalResults/);
   assert.match(html, /epgGrid/);
-  assert.match(html, /JSMpeg\.Player/);
+  assert.match(html, /TVDMedia\.createStreamPlayer/);
+  assert.match(html, /\/shared\/media-core\.js/);
+  assert.ok(!html.includes('/api/live-audio'));
   assert.ok(!html.includes('test-password'));
 
   const account = await fetch(base + '/api/iptv/account');
@@ -168,40 +170,40 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   assert.ok(!JSON.stringify(d).includes('test-password'));
 });
 
-test('IPTV playback uses opaque client tokens and the existing MPEG-TS/WebSocket and MP3 flows', async () => {
+test('IPTV playback uses opaque client tokens and one muxed MPEG-TS/WebSocket flow', async () => {
   let r = await fetch(base + '/api/iptv/play?type=live&id=123', { method: 'POST' });
   assert.equal(r.status, 200);
   const live = await r.json();
   assert.ok(live.token);
   assert.ok(!JSON.stringify(live).includes('test-password'));
 
-  r = await fetch(base + '/api/live-audio?iptv=' + encodeURIComponent(live.token));
-  assert.equal(r.status, 200);
-  assert.equal(await r.text(), 'FAKE-IPTV-MEDIA');
-  let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
-  assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
-  assert.match(ff[ff.length - 1], /-rw_timeout 15000000/);
-  assert.ok(!/(^| )-reconnect( |$)/.test(ff[ff.length - 1]), 'live IPTV audio must not auto-reconnect (it loops provider content)');
-  assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live audio must not be rate-throttled');
-
-  const ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720');
+  let ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720');
   assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
   assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
-  ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
-  assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
-  assert.match(ff[ff.length - 1], /-rw_timeout 15000000/);
-  assert.ok(!/(^| )-reconnect( |$)/.test(ff[ff.length - 1]), 'live IPTV video must not auto-reconnect (it loops provider content)');
-  assert.ok(!/(^| )-re( |$)/.test(ff[ff.length - 1]), 'live video must not be rate-throttled');
+  let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
+  let args = ff[ff.length - 1];
+  assert.match(args, /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
+  assert.match(args, /-rw_timeout 15000000/);
+  assert.ok(!/(^| )-reconnect( |$)/.test(args), 'live IPTV must not auto-reconnect (it loops provider content)');
+  assert.ok(!/(^| )-re( |$)/.test(args), 'live IPTV must not be rate-throttled');
+  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
+  assert.match(args, /-c:a mp2 -b:a 128k -ar 44100 -ac 2/);
+  assert.match(args, /-f mpegts/);
+  const liveCount = ff.length;
 
   r = await fetch(base + '/api/iptv/play?type=vod&id=456&extension=m3u8', { method: 'POST' });
   assert.equal(r.status, 200);
   const vod = await r.json();
-  r = await fetch(base + '/api/live-audio?iptv=' + encodeURIComponent(vod.token));
-  assert.equal(r.status, 200);
-  await r.arrayBuffer();
+  ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(vod.token) + '&quality=720');
+  assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
+  assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
   ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
-  assert.match(ff[ff.length - 1], /streams\.provider\.test:8090\/movie\/test-user\/test-password\/456\.m3u8/);
-  assert.match(ff[ff.length - 1], /(^| )-re( |$)/, 'VOD audio should be paced for playback');
+  assert.equal(ff.length, liveCount + 1, 'each playback should use one shared ffmpeg job, not separate audio/video pipes');
+  args = ff[ff.length - 1];
+  assert.match(args, /streams\.provider\.test:8090\/movie\/test-user\/test-password\/456\.m3u8/);
+  assert.match(args, /(^| )-re( |$)/, 'VOD should be paced for playback');
+  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
+  assert.match(args, /-c:a mp2/);
 });
 
 test('IPTV routes validate identifiers and deny malformed playback grants', async () => {
@@ -209,8 +211,8 @@ test('IPTV routes validate identifiers and deny malformed playback grants', asyn
   assert.equal(r.status, 400);
   r = await fetch(base + '/api/iptv/play?type=live&id=../../etc/passwd', { method: 'POST' });
   assert.equal(r.status, 400);
-  r = await fetch(base + '/api/live-audio?iptv=not-a-valid-token');
-  assert.equal(r.status, 410);
+  const expired = await wsPlay(wsBase + '/ws/mpeg1?iptv=not-a-valid-token');
+  assert.ok(expired.messages.some((m) => m.type === 'error' && /expired/i.test(m.message)), JSON.stringify(expired));
   r = await fetch(base + '/api/iptv/epg/grid?category_id=../../bad');
   assert.equal(r.status, 400);
 });

@@ -1,134 +1,147 @@
-/* Shared media/player helpers for Tesla Video Drive clients. */
+/* Shared canvas stream player for Tesla Video Drive clients.
+ * The server sends one MPEG-TS stream carrying both video and audio, so JSMpeg
+ * decodes/renders video to the canvas and plays audio from the same clock. */
 (function (root) {
   'use strict';
-  function $(id) { return document.getElementById(id); }
-  function lsGet(key, fallback) { try { var v = localStorage.getItem(key); return v == null ? fallback : v; } catch (e) { return fallback; } }
-  function lsSet(key, value) { try { localStorage.setItem(key, value); } catch (e) {} }
-  function readJsonList(key) { try { var a = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
-  function writeJsonList(key, value) { try { localStorage.setItem(key, JSON.stringify(value || [])); } catch (e) {} }
-  function escapeHtml(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
-  function fmtCount(n) {
-    n = parseInt(n, 10) || 0;
-    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
-    return String(n);
-  }
-  function fmtDur(s) {
-    s = parseInt(s, 10);
-    if (!(s > 0)) return '';
-    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
-    return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(sec).padStart(2, '0');
-  }
-  function wsUrl(path) { return (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + path; }
 
-  function createPlayer(opts) {
-    opts = opts || {};
-    var audio = opts.audio;
-    var canvas = opts.canvas;
-    var onStatus = opts.onStatus || function () {};
-    var onError = opts.onError || function () {};
-    var onEnded = opts.onEnded || function () {};
-    var onVideo = opts.onVideo || function () {};
-    var player = null, watch = null, sync = null, hookedSock = null, token = 0, mode = '';
+  function audioRunning(player) {
+    var ctx = player && player.audioOut && player.audioOut.context;
+    return !ctx || ctx.state === 'running';
+  }
 
-    function stop() {
-      token++;
-      if (watch) { clearInterval(watch); watch = null; }
-      if (sync) { clearInterval(sync); sync = null; }
-      if (player) { try { player.destroy(); } catch (e) {} player = null; }
-      hookedSock = null;
-      mode = '';
-      if (audio) {
-        try { audio.onplaying = null; audio.onerror = null; audio.onended = null; audio.pause(); audio.removeAttribute('src'); audio.load(); } catch (e) {}
-      }
+  function resumeAudio(player) {
+    var ctx = player && player.audioOut && player.audioOut.context;
+    if (!ctx || ctx.state === 'running') return Promise.resolve(true);
+    if (!ctx.resume) return Promise.resolve(false);
+    try {
+      return ctx.resume().then(function () { return audioRunning(player); }, function () { return false; });
+    } catch (e) {
+      return Promise.resolve(false);
     }
+  }
 
+  function nowSeconds() {
+    return (root.performance && root.performance.now ? root.performance.now() : Date.now()) / 1000;
+  }
+
+  // While an AudioContext is suspended (autoplay blocked), JSMpeg's decoded
+  // audio buffers would still be scheduled into the frozen context and then all
+  // play from the start after unlock, leaving audio far behind video. Skip
+  // scheduling until the context runs, advancing only the wall-clock cursor so
+  // currentTime/enqueuedTime stay accurate and playback resumes at the live edge.
+  function guardSuspendedAudio(player) {
+    var out = player && player.audioOut;
+    if (!out || !out.context || typeof out.play !== 'function') return;
+    var origPlay = out.play;
+    var wasSuspended = false;
+    out.play = function (sampleRate, left, right) {
+      if (this.context && this.context.state !== 'running') {
+        wasSuspended = true;
+        var now = nowSeconds();
+        var duration = (sampleRate && left && left.length) ? left.length / sampleRate : 0;
+        if (this.wallclockStartTime < now) this.wallclockStartTime = now;
+        this.wallclockStartTime += duration;
+        return;
+      }
+      if (wasSuspended) {
+        wasSuspended = false;
+        this.startTime = this.context.currentTime;
+        this.wallclockStartTime = nowSeconds();
+      }
+      return origPlay.apply(this, arguments);
+    };
+  }
+
+  function createStreamPlayer(opts) {
+    opts = opts || {};
+    var raw = new root.JSMpeg.Player(opts.url, {
+      canvas: opts.canvas,
+      audio: true,
+      volume: typeof opts.volume === 'number' ? opts.volume : 1,
+      streaming: true,
+      autoplay: true,
+      reconnectInterval: 0,
+      maxBufferSize: 1024 * 1024,
+      audioBufferSize: 131072,
+      pauseWhenHidden: false,
+      preserveDrawingBuffer: true,
+      onVideoDecode: function () { if (opts.onVideoDecode) opts.onVideoDecode(raw); },
+    });
+    guardSuspendedAudio(raw);
+
+    // Surface the server's JSON control frames (status/offset/error). JSMpeg
+    // may create its WebSocket asynchronously after the WASM module loads, so
+    // hook both an already-created socket and the future source.start() call.
+    var hooked = false;
     function hookSocket() {
-      var src = player && player.source;
-      var sock = src && src.socket;
-      if (!sock || sock === hookedSock || !sock.onmessage) return;
+      if (hooked || !opts.onMessage || !raw.source) return;
+      var sock = raw.source.socket;
+      if (!sock || typeof sock.onmessage !== 'function') return;
+      hooked = true;
       var prev = sock.onmessage;
+      // Keep JSMpeg's binary handler for media chunks, but consume text control
+      // frames here so the TS demuxer never sees JSON.
       sock.onmessage = function (ev) {
         if (typeof ev.data === 'string') {
-          try {
-            var m = JSON.parse(ev.data);
-            if (m && m.type === 'error') onError(m.message || 'Stream error');
-            else if (m && m.type === 'status') onStatus(m.message || '');
-            else if (m && m.type === 'offset' && opts.onOffset) opts.onOffset(m.offset || 0);
-          } catch (e) {}
+          try { opts.onMessage(JSON.parse(ev.data)); } catch (e) {}
+          return;
         }
         return prev.call(this, ev);
       };
-      hookedSock = sock;
     }
-
-    function startAudio(my, args) {
-      if (!audio || !args.audioUrl) return;
-      audio.volume = typeof args.volume === 'number' ? args.volume : 1;
-      audio.muted = !!args.muted;
-      audio.onplaying = function () { if (my === token && opts.onAudioPlaying) opts.onAudioPlaying(); };
-      audio.onerror = function () { if (my === token && opts.onAudioError) opts.onAudioError(); };
-      audio.onended = function () { if (my === token && opts.onAudioEnded) opts.onAudioEnded(); };
-      audio.src = args.audioUrl;
-      try { audio.load(); audio.play().catch(function () { if (my === token && opts.onAudioBlocked) opts.onAudioBlocked(); }); } catch (e) {}
-    }
-
-    function startMpeg1(my, args) {
-      mode = 'mpeg1';
-      player = new JSMpeg.Player(args.mpegUrl, {
-        canvas: canvas, audio: false, streaming: true, autoplay: true, reconnectInterval: 0,
-        maxBufferSize: 1024 * 1024, pauseWhenHidden: false, preserveDrawingBuffer: true,
-        onVideoDecode: function () { if (my === token) onVideo(player); },
-      });
-      hookSocket();
-      watch = setInterval(function () {
-        if (my !== token) return;
+    if (opts.onMessage && raw.source && typeof raw.source.start === 'function') {
+      var origStart = raw.source.start;
+      raw.source.start = function () {
+        var result = origStart.apply(this, arguments);
         hookSocket();
-        var socket = player && player.source && player.source.socket;
-        if (socket && socket.readyState === 3) onEnded();
-      }, 500);
-      sync = setInterval(function () {
-        if (my !== token || !player || !audio || audio.paused) return;
-        try {
-          var vt = player.currentTime;
-          if (typeof vt === 'number' && isFinite(vt) && audio.readyState >= 2 && audio.buffered.length) {
-            var end = audio.buffered.end(audio.buffered.length - 1);
-            if (Math.abs(audio.currentTime - vt) > 0.8 && vt >= audio.buffered.start(0) && vt <= end) audio.currentTime = vt;
-          }
-        } catch (e) {}
-      }, 1000);
+        return result;
+      };
     }
+    hookSocket();
 
-    function startWebCodecs(my, args) {
-      var WC = root.TVDWebCodecsPlayer;
-      if (!WC || !WC.canUse()) { startMpeg1(my, args); return; }
-      mode = 'webcodecs';
-      player = new WC.Player({
-        url: args.mpegUrl,
-        canvas: canvas,
-        onStatus: function (m) { if (my === token) onStatus(m); },
-        onError: function (m) { if (my === token) { if (m === '__closed__') onEnded(); else onError(m); } },
-        onFrame: function () { if (my === token) onVideo(player); },
-        onFallback: function () { if (my === token) { try { player && player.destroy(); } catch (e) {} player = null; startMpeg1(my, args); } },
+    // On browsers with an autoplay-blocked AudioContext, resume() may stay
+    // pending until a gesture. Notify the UI if sound is still suspended, and
+    // let any gesture unlock audio (not just the explicit sound button).
+    var blocked = false;
+    function markUnlocked() {
+      if (!blocked) return;
+      blocked = false;
+      if (opts.onAudioUnlocked) opts.onAudioUnlocked();
+    }
+    function tryUnlock() {
+      return resumeAudio(raw).then(function (ok) {
+        if (ok || audioRunning(raw)) { markUnlocked(); return true; }
+        return false;
       });
-      player.start();
     }
+    function onGesture() { tryUnlock(); }
+    var gestureEvents = ['pointerdown', 'touchstart', 'keydown'];
+    gestureEvents.forEach(function (name) {
+      root.document.addEventListener(name, onGesture, { passive: true, capture: true });
+    });
+    var origDestroy = raw.destroy;
+    raw.destroy = function () {
+      gestureEvents.forEach(function (name) {
+        root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
+      });
+      return origDestroy.apply(this, arguments);
+    };
 
-    function start(args) {
-      stop();
-      var my = token;
-      startAudio(my, args || {});
-      var useWebCodecs = !!(args && args.preferWebCodecs && root.TVDWebCodecsPlayer && root.TVDWebCodecsPlayer.canUse());
-      if (useWebCodecs) startWebCodecs(my, args);
-      else startMpeg1(my, args || {});
-      return { token: my, mode: mode };
-    }
-
-    return { start: start, stop: stop, getPlayer: function () { return player; }, getMode: function () { return mode; } };
+    tryUnlock();
+    setTimeout(function () {
+      if (!audioRunning(raw)) {
+        blocked = true;
+        if (opts.onAudioBlocked) opts.onAudioBlocked();
+      } else {
+        markUnlocked();
+      }
+    }, 350);
+    return raw;
   }
 
   root.TVDMedia = {
-    $: $, lsGet: lsGet, lsSet: lsSet, readJsonList: readJsonList, writeJsonList: writeJsonList,
-    escapeHtml: escapeHtml, fmtCount: fmtCount, fmtDur: fmtDur, wsUrl: wsUrl, createPlayer: createPlayer,
+    createStreamPlayer: createStreamPlayer,
+    resumeAudio: resumeAudio,
+    audioRunning: audioRunning,
   };
 })(window);

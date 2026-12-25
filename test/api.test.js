@@ -107,7 +107,7 @@ test('input validation on API endpoints', async () => {
   assert.equal(r.status, 400);
 
   r = await fetch(base + '/api/live-audio?video=bad');
-  assert.equal(r.status, 400);
+  assert.equal(r.status, 404, 'separate audio pipe endpoint is removed');
 
   r = await fetch(base + '/api/twitch/follows');
   assert.equal(r.status, 401);

@@ -355,8 +355,6 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
                 <button class="pbtn" id="restartBtn" type="button" title="Restart from the beginning" aria-label="Restart"><span class="ic" data-icon="replay"></span></button>
                 <span class="ptime" id="pTime">0:00 / --:--</span>
                 <span class="spacer"></span>
-                <button class="pbtn" id="minusBtn" type="button" title="Audio −0.5s (delay audio to fine-tune sync)" aria-label="Audio minus 0.5 seconds">−0.5s</button>
-                <button class="pbtn" id="plusBtn" type="button" title="Audio +0.5s (advance audio to fine-tune sync)" aria-label="Audio plus 0.5 seconds">+0.5s</button>
                 <span class="volwrap">
                   <button class="pbtn" id="muteBtn" type="button" title="Mute" aria-label="Mute"><span class="ic i-on" data-icon="volumeUp"></span><span class="ic i-off" data-icon="volumeOff"></span></button>
                   <input type="range" id="vol" min="0" max="100" value="100" aria-label="Volume">
@@ -389,7 +387,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
           <button class="btn accent soundbtn" id="soundBtn" type="button" hidden><span class="ic" data-icon="volumeUp"></span> Tap to enable sound</button>
           <div class="desc">
             <div class="descmeta" id="descMeta"></div>
-            <div class="desctext">Audio and video are kept in sync automatically. Use −0.5s / +0.5s in the player to fine-tune audio by ear; this pauses auto-sync until you press Restart.</div>
+            <div class="desctext">Video and audio arrive together in one stream, so they stay in sync automatically.</div>
             <div class="pstatus" id="pStatus"></div>
           </div>
         </div>
@@ -407,15 +405,14 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 </div>
 
 <div class="toast" id="toast" role="status" hidden></div>
-<audio id="audio" preload="none"></audio>
 <script src="/twitch-client/jsmpeg.min.js"></script>
-<script src="/shared/webcodecs-player.js"></script>
+<script src="/shared/media-core.js"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
-  var canvas = $('canvas'), audio = $('audio');
+  var canvas = $('canvas');
   var overlay = $('overlay'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
   var fpsEl = $('fps'), hudState = $('hudState');
   var qualitySel = $('quality'), vol = $('vol');
@@ -1599,37 +1596,11 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       if (s.player) { try { s.player.destroy(); } catch (e) {} s.player = null; }
       if (s.started && !s.ended && s.video) saveProgress(s, true);
     }
-    try {
-      audio.onplaying = null;
-      audio.onerror = null;
-      audio.onended = null;
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
-    } catch (e) {}
     fpsEl.textContent = '0 FPS';
     hudState.textContent = '';
     $('soundBtn').hidden = true;
     setOverlay(null);
     setClockZero(null);
-  }
-
-  function isBuffered(t) {
-    try {
-      var b = audio.buffered;
-      for (var i = 0; i < b.length; i++) {
-        if (t >= b.start(i) - 0.05 && t <= b.end(i) + 0.05) return true;
-      }
-    } catch (e) {}
-    return false;
-  }
-
-  function bufferedEnd() {
-    try {
-      var b = audio.buffered;
-      if (b.length) return b.end(b.length - 1);
-    } catch (e) {}
-    return 0;
   }
 
   function videoTime(s) {
@@ -1645,53 +1616,6 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     return rel + (s.offset || 0);
   }
 
-  // Move the audio stream to the video's position (JSMpeg's video clock).
-  // mode: 'start' (first decoded frame), 'audio-start' (audio begins later, e.g.
-  // slow resolve or autoplay unlocked by a tap), 'drift' (periodic check).
-  function alignAudio(s, mode) {
-    if (!s || s.audioFailed || !s.audioPlaying || audio.paused) return false;
-    if (s.manualSync) return false;
-    var vp = videoTime(s);
-    if (vp == null) return false;
-    var diff = audio.currentTime - vp;
-    var limit = mode === 'drift' ? 0.3 : 0.12;
-    if (Math.abs(diff) <= limit) return false;
-    var now = Date.now();
-    if (mode === 'drift') {
-      // Only act while the video is actually advancing; if the video pipe
-      // stalled, let it catch up on its own.
-      if (!s.lastVideoAdvance || now - s.lastVideoAdvance > 1200) return false;
-    }
-    if (isBuffered(vp)) {
-      if (mode === 'drift' && now - s.lastSyncAt < 3000) return false;
-      try {
-        audio.currentTime = vp;
-      } catch (e) { return false; }
-      s.lastSyncAt = now;
-      var secs = Math.abs(diff).toFixed(1) + 's';
-      setPStatus(diff > 0
-        ? 'Synced \u2014 audio rewound ' + secs + ' to match video'
-        : 'Synced \u2014 audio advanced ' + secs + ' to match video');
-      return true;
-    }
-    if (diff < 0 && mode !== 'start') {
-      // Audio is behind the video and the target is beyond what the browser
-      // has buffered (~2-3s ahead). Leap to the end of the buffered range;
-      // each leap makes the browser fetch further ahead, so audio catches up
-      // in a few steps until the exact target is buffered.
-      var end = bufferedEnd();
-      if (end > audio.currentTime + 0.05 && now - s.lastChaseAt >= 200) {
-        s.lastChaseAt = now;
-        try {
-          audio.currentTime = end - 0.05;
-        } catch (e) { return false; }
-        setPStatus('Catching up audio to match video\u2026');
-        return true;
-      }
-    }
-    return false;
-  }
-
   function onVideoFrame(s) {
     if (session !== s) return;
     s.frames++;
@@ -1700,9 +1624,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (!s.started) {
       s.started = true;
       setOverlay(null);
-      // Both pipes start at content time 0, but audio can start earlier or
-      // later than the first decoded video frame. Line it up with the video.
-      if (!alignAudio(s, 'start')) setPStatus('Playing');
+      if (s.offset > 0) setPStatus('Playing from ' + fmtDur(s.offset));
+      else setPStatus('Playing');
     }
     if (now - s.lastFps >= 1000) {
       fpsEl.textContent = s.fpsCount + ' FPS';
@@ -1718,45 +1641,10 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     return msg.length > 160 ? msg.slice(0, 157) + '\u2026' : msg;
   }
 
-  // JSMpeg owns the WebSocket's onmessage; wrap it once to pick up the
-  // server's JSON error frames (JSMpeg itself only consumes binary video).
-  function hookSocket(s) {
-    var src = s.player && s.player.source;
-    var sock = src && src.socket;
-    if (!sock || sock === s.hookedSock) return;
-    if (sock.onmessage) {
-      var prev = sock.onmessage;
-      sock.onmessage = function (ev) {
-        if (typeof ev.data === 'string') {
-          try {
-            var m = JSON.parse(ev.data);
-            if (m && m.type === 'error') {
-              var msg = friendlyError(m.message);
-              if (msg) s.errorMessage = msg;
-            } else if (m && m.type === 'offset' && typeof m.offset === 'number' && isFinite(m.offset)) {
-              s.offset = Math.max(0, Math.floor(m.offset));
-              setPStatus(s.offset > 0 ? 'Resumed at ' + fmtDur(s.offset) : 'Playing');
-            }
-          } catch (e) {}
-        }
-        return prev.call(this, ev);
-      };
-    }
-    s.hookedSock = sock;
-  }
-
   function watchSession(s) {
     if (session !== s) return;
-    hookSocket(s);
-    var vp = videoTime(s);
-    if (vp != null) {
-      var now = Date.now();
-      if (vp > s.lastVideoPos + 0.02) s.lastVideoAdvance = now;
-      s.lastVideoPos = vp;
-      alignAudio(s, 'drift');
-      saveProgress(s, false);
-    }
     updateClock(s);
+    if (s.started) saveProgress(s, false);
     if (!s.started && Date.now() - s.t0 > 45000 && !s.errorMessage) {
       failPlayback(s, 'Timed out waiting for video. The video may be restricted or unavailable.');
       return;
@@ -1835,7 +1723,6 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     clearNextTimers();
     if (s.watch) { clearInterval(s.watch); s.watch = null; }
     if (s.player) { try { s.player.destroy(); } catch (e) {} s.player = null; }
-    try { audio.pause(); } catch (e) {}
     s.ended = true;
     if (s.video) clearPos(s.video.id);
     hudState.textContent = 'ENDED';
@@ -1868,7 +1755,6 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     clearNextTimers();
     if (s.watch) { clearInterval(s.watch); s.watch = null; }
     if (s.player) { try { s.player.destroy(); } catch (e) {} s.player = null; }
-    try { audio.pause(); } catch (e) {}
     s.ended = true;
     hudState.textContent = 'ERROR';
     setPStatus(msg);
@@ -1883,9 +1769,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (start <= 0 && !video.live) clearPos(video.id);
     var s = {
       video: video, player: null, started: false, frames: 0, fpsCount: 0, lastFps: 0,
-      audioPlaying: false, audioFailed: false, audioBlocked: false,
-      ended: false, closedHandled: false, errorMessage: '', hookedSock: null,
-      lastVideoPos: 0, lastVideoAdvance: 0, lastSyncAt: 0, lastChaseAt: 0, manualSync: false,
+      audioBlocked: false, ended: false, closedHandled: false, errorMessage: '',
       t0: Date.now(), watch: null, offset: start, startAt: start, lastSaveAt: 0,
     };
     session = s;
@@ -1898,104 +1782,50 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       setPStatus(seekingLabel);
       setOverlay(seekingLabel, true);
     } else {
-      setPStatus('Starting audio and video\u2026');
+      setPStatus('Starting stream\u2026');
       setOverlay('Starting stream\u2026', true);
     }
     fpsEl.textContent = '0 FPS';
     hudState.textContent = video.id;
 
-    // --- Audio pipe (MP3 over HTTP) ---
-    audio.volume = vol.value / 100;
-    audio.onplaying = function () {
-      if (session !== s) return;
-      s.audioPlaying = true;
-      if (s.audioBlocked) { s.audioBlocked = false; $('soundBtn').hidden = true; }
-      // Audio can begin after the video is already rolling (slow audio resolve,
-      // or autoplay blocked until the user tapped "Tap to enable sound"):
-      // jump to the current video position so they stay in sync.
-      if (s.started) alignAudio(s, 'audio-start');
-    };
-    audio.onerror = function () {
-      if (session !== s) return;
-      s.audioFailed = true;
-      setPStatus('Audio stream unavailable \u2014 playing video only');
-    };
-    audio.onended = function () {
-      // Live audio pipe ended (provider hiccup): resume audio only, debounced.
-      if (session !== s || !video.live) return;
-      setPStatus('Audio interrupted \u2014 resuming\u2026');
-      setTimeout(function () {
-        if (session !== s || !video.live || !audio.paused) return;
-        try {
-          audio.src = '/api/live-audio?video=' + encodeURIComponent(video.id) + '&live=1&_=' + Date.now();
-          audio.load();
-          var p = audio.play();
-          if (p && p.catch) p.catch(function () {});
-        } catch (e) {}
-      }, 1500);
-    };
-    audio.src = '/api/live-audio?video=' + encodeURIComponent(video.id) + (video.live ? '&live=1' : (start > 0 ? '&start=' + start : '')) + '&_=' + Date.now();
-    audio.load();
-    var pr = audio.play();
-    if (pr && pr.catch) {
-      pr.catch(function (err) {
-        if (session !== s) return;
-        if (err && err.name === 'NotAllowedError') {
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
+      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality +
+      (video.live ? '&live=1' : (start > 0 ? '&start=' + start : ''));
+    try {
+      s.player = TVDMedia.createStreamPlayer({
+        url: wsUrl,
+        canvas: canvas,
+        volume: (parseInt(vol.value, 10) || 0) / 100,
+        onVideoDecode: function () { onVideoFrame(s); },
+        onMessage: function (m) {
+          if (session !== s || !m) return;
+          if (m.type === 'error') {
+            var msg = friendlyError(m.message);
+            if (msg) s.errorMessage = msg;
+          } else if (m.type === 'offset' && typeof m.offset === 'number' && isFinite(m.offset)) {
+            s.offset = Math.max(0, Math.floor(m.offset));
+            setPStatus(s.offset > 0 ? 'Resumed at ' + fmtDur(s.offset) : 'Playing');
+          } else if (m.type === 'status' && m.message) {
+            if (!s.started && !s.errorMessage) setPStatus(String(m.message));
+          }
+        },
+        onAudioBlocked: function () {
+          if (session !== s) return;
           s.audioBlocked = true;
           $('soundBtn').hidden = false;
           setPStatus('Browser blocked audio autoplay \u2014 tap "Tap to enable sound".');
-        }
+        },
+        onAudioUnlocked: function () {
+          if (session !== s) return;
+          s.audioBlocked = false;
+          $('soundBtn').hidden = true;
+          if (s.started) setPStatus('Playing');
+        },
       });
-    }
-
-    // --- Video pipe (WebCodecs H.264 preferred, JSMpeg MPEG1 fallback) ---
-    var useWebCodecs = !!(window.TVDWebCodecsPlayer && window.TVDWebCodecsPlayer.canUse());
-    setPStatus(useWebCodecs ? 'Video: WebCodecs H.264' : 'Video: JSMpeg MPEG-1');
-    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality
-      + (video.live ? '&live=1' : (start > 0 ? '&start=' + start : ''))
-      + '&codec=' + (useWebCodecs ? 'h264' : 'mpeg1');
-    try {
-      if (useWebCodecs) {
-        s.player = new window.TVDWebCodecsPlayer.Player({
-          url: wsUrl,
-          canvas: canvas,
-          onStatus: function (m) { if (m) { s.serverStatus = String(m); if (!s.videoStarted && !s.errorMessage) setPStatus(s.serverStatus); } },
-          onError: function (m) { if (m === '__closed__') { /* watchSession handles closed sockets */ } else { s.errorMessage = s.errorMessage || String(m); } },
-          onFrame: function () { onVideoFrame(s); },
-          onFallback: function () {
-            setPStatus('Video: JSMpeg MPEG-1 (fallback)');
-            try { if (s.player && s.player.destroy) s.player.destroy(); } catch (e) {}
-            s.player = new JSMpeg.Player(wsUrl.replace('&codec=h264', '&codec=mpeg1'), {
-              canvas: canvas, audio: false, streaming: true, autoplay: true, reconnectInterval: 0,
-              pauseWhenHidden: false, preserveDrawingBuffer: true,
-              onVideoDecode: function () { onVideoFrame(s); },
-            });
-            hookSocket(s);
-          },
-        });
-        s.player.start();
-        hookSocket(s);
-      } else {
-        s.player = new JSMpeg.Player(wsUrl, {
-          canvas: canvas,
-          audio: false,
-          streaming: true,
-          autoplay: true,
-          reconnectInterval: 0,
-          pauseWhenHidden: false,
-          preserveDrawingBuffer: true,
-          onVideoDecode: function () { onVideoFrame(s); },
-        });
-        hookSocket(s);
-      }
     } catch (e) {
-      failPlayback(s, 'Player failed to start: ' + e.message);
+      failPlayback(s, 'Player failed to start: ' + (e && e.message ? e.message : e));
       return;
     }
-    // Attach immediately so a fast cached-URL stream's first JSON frames
-    // (offset/error) are not missed before the first watch tick.
-    hookSocket(s);
     s.watch = setInterval(function () { watchSession(s); }, 250);
   }
 
@@ -2112,7 +1942,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     var v = parseInt(vol.value, 10);
     if (!(v >= 0)) v = 0;
     if (v > 100) v = 100;
-    audio.volume = v / 100;
+    if (session && session.player) session.player.volume = v / 100;
     var muted = v === 0;
     toggleClass($('muteBtn'), 'on', muted);
     $('muteBtn').title = muted ? 'Unmute' : 'Mute';
@@ -2256,33 +2086,16 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   });
   $('soundBtn').onclick = function () {
     var s = session;
-    audio.play().then(function () {
-      $('soundBtn').hidden = true;
-      if (s && session === s) s.audioBlocked = false;
-    }).catch(function () {});
+    TVDMedia.resumeAudio(s && s.player).then(function (ok) {
+      if (ok || TVDMedia.audioRunning(s && s.player)) {
+        $('soundBtn').hidden = true;
+        if (s && session === s) {
+          s.audioBlocked = false;
+          if (s.started) setPStatus('Playing');
+        }
+      }
+    });
   };
-
-  function nudgeAudio(delta) {
-    if (!session || !session.started) { setPStatus('Start a video first.'); return; }
-    if (session.audioFailed) { setPStatus('No audio stream for this video.'); return; }
-    var t = audio.paused ? 0 : audio.currentTime;
-    var target = Math.max(0, t + delta);
-    if (!isBuffered(target)) {
-      setPStatus(delta > 0
-        ? 'Can\u2019t shift forward \u2014 audio is only buffered a few seconds ahead.'
-        : 'Can\u2019t shift back that far \u2014 audio buffer has already been released.');
-      return;
-    }
-    try {
-      audio.currentTime = target;
-      // The user is tuning by ear: stop automatic drift corrections for the
-      // rest of this playback (Restart re-enables auto-sync).
-      session.manualSync = true;
-      setPStatus('Audio ' + (delta > 0 ? '+' : '') + delta + 's (now at ' + target.toFixed(1) + 's) \u2014 auto-sync paused');
-    } catch (e) {}
-  }
-  $('minusBtn').onclick = function () { nudgeAudio(-0.5); };
-  $('plusBtn').onclick = function () { nudgeAudio(0.5); };
 
   // ---------- init ----------
   renderIcons();

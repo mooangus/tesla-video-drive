@@ -217,14 +217,22 @@ test('twitch client page is served and references the expanded UI', async () => 
   const html = await r.text();
   assert.match(html, /Saved channels/);
   assert.match(html, /Following/);
-  assert.match(html, /live-audio/);
-  assert.match(html, /function alignAudio\(s, mode\)/);
-  assert.match(html, /audio\.currentTime = vp/);
-  assert.doesNotMatch(html, /audio\.currentTime = Math\.min\(audio\.duration \|\| 999, 6\)/);
+  assert.match(html, /\/shared\/media-core\.js/);
+  assert.match(html, /TVDMedia\.createStreamPlayer/);
+  assert.ok(!html.includes('/api/live-audio'));
+  assert.doesNotMatch(html, /alignAudio/);
   assert.match(html, /jsmpeg/i);
   assert.match(html, /\/api\/twitch\/following/);
   assert.match(html, /\/mobile-auth\.js/);
   assert.match(html, /localStorage/);
+
+  const shared = await fetch(base + '/shared/media-core.js');
+  assert.equal(shared.status, 200);
+  const player = await shared.text();
+  assert.match(player, /function createStreamPlayer/);
+  assert.match(player, /audio: true/);
+  assert.match(player, /audioOut\.context/);
+  assert.match(player, /resumeAudio/);
 });
 
 test('login redirects to Twitch with scope, state and short-lived cookies', async () => {

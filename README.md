@@ -21,28 +21,25 @@ This project demonstrates how to work around these limitations using only what t
 ## Architecture
 
 ```
-                     ┌──────────────────────┐
-                     │    Tesla Browser      │
-                     │  (QtWebEngine)        │
-                     │                       │
-                     │  ┌─────────────────┐  │
-                     │  │  JSMpeg (WebGL)  │  │
-                     │  │  render → canvas │  │
-                     │  └────────┬────────┘  │
-                     │           │           │
-                     │  ┌────────┴────────┐  │
-                     │  │  <audio> MP3    │  │
-                     │  └────────┬────────┘  │
-                     └───────────┼───────────┘
-                                 │ WSS / HTTP
-                                 │
+                     ┌────────────────────────┐
+                     │     Tesla Browser      │
+                     │   (QtWebEngine)        │
+                     │                        │
+                     │  ┌──────────────────┐  │
+                     │  │ JSMpeg + TVDMedia│  │
+                     │  │ MPEG-1 → canvas  │  │
+                     │  │ MP2 → WebAudio   │  │
+                     │  └────────┬─────────┘  │
+                     └───────────┼────────────┘
+                                 │ one WSS stream
+                                 │ (MPEG-TS: video + audio)
                     ┌────────────┴────────────┐
-                    │    Node.js (Express)     │
+                    │    Node.js (Express)    │
                     │                         │
                     │  ┌───────────────────┐  │
-                    │  │ yt-dlp → Twitch   │  │
+                    │  │ yt-dlp → source   │  │
                     │  │ ffmpeg → MPEG1-TS │──┼──→ WSS
-                    │  │ ffmpeg → MP3 audio│──┼──→ HTTP
+                    │  │  + MP2 audio      │  │
                     │  └───────────────────┘  │
                     └─────────────────────────┘
 ```
@@ -52,13 +49,13 @@ Pages:
 | URL | Description |
 |-----|-------------|
 | `/probe/` | Browser capability diagnostic — tests APIs, codecs, WebGL, mic |
-| `/twitch-client/` | Full Twitch client — browse live/games, search, follows, saved channels, JSMpeg 30fps, queue, audio sync |
-| `/youtube/` | YouTube browser & player — browse popular videos by category, search, play via JSMpeg |
+| `/twitch-client/` | Full Twitch client — browse live/games, search, follows, saved channels, single-stream JSMpeg canvas video + audio, queue |
+| `/youtube/` | YouTube browser & player — browse popular videos by category, search, play through the shared JSMpeg canvas player |
 
 ## Requirements
 
 - Node.js 18+
-- ffmpeg (with libmp3lame and mpeg1video support)
+- ffmpeg (with mpeg1video and mp2 support)
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) (install via `pip install yt-dlp`)
 
 ## Installation
@@ -182,7 +179,7 @@ ProxyTimeout 300
 | `IPTV_STREAM_BASE_URL` | Optional separate Xtream stream/CDN base URL; defaults to `IPTV_BASE_URL` |
 | `IPTV_USERNAME` / `IPTV_PASSWORD` | Xtream account credentials; kept server-side and never returned to the browser |
 | `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
-| `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch jobs, YouTube and IPTV video/audio). Default `8` |
+| `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch/IP-TV jobs and YouTube streams). Default `8` |
 | `PROBE_REPORTS_DIR` | Directory for probe reports (default: `./probe-reports`, i.e. `/app/probe-reports` in Docker) |
 
 ### Access control (`AUTH_TOKEN`)
@@ -302,8 +299,7 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `WS` | `/ws/mpeg1?channel=X&quality=720` | MPEG1-TS video stream via WebSocket (one shared ffmpeg per channel+quality, fanned out to all viewers) |
-| `GET` | `/api/live-audio?channel=X` | MP3 audio stream |
+| `WS` | `/ws/mpeg1?channel=X&quality=720` | Muxed MPEG-TS stream (MPEG-1 video + MP2 audio) via WebSocket (one shared ffmpeg per channel+quality, fanned out to all viewers) |
 | `GET` | `/api/twitch/live?channel=X` | Check if channel is live (Helix when configured, yt-dlp fallback) |
 | `GET` | `/api/twitch/status?channel=X` | Channel live status, title and viewer count (Helix when configured, yt-dlp fallback) |
 | `GET` | `/api/twitch/streams?channels=a,b,c` | Batch channel lookup with live status, title, game, viewers, avatars and thumbnails (`channel=` still accepted; max 100) |
@@ -331,8 +327,7 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `WS` | `/ws/mpeg1?video=ID&quality=720[&start=SECONDS][&live=1]` | MPEG1-TS video stream over WebSocket; use `live=1` for an active YouTube live broadcast (no VOD seeking) |
-| `GET` | `/api/live-audio?video=ID[&start=SECONDS][&live=1]` | MP3 audio stream; use `live=1` for an active YouTube live broadcast |
+| `WS` | `/ws/mpeg1?video=ID&quality=720[&start=SECONDS][&live=1]` | Muxed MPEG-TS stream (MPEG-1 video + MP2 audio) over WebSocket; use `live=1` for an active YouTube live broadcast (no VOD seeking) |
 | `GET` | `/api/youtube/catalog?category=music&offset=0&limit=24` | Popular videos this week in a category, or `category=live` for top live channels; returns `{source, category, categories, total, offset, items, hasMore}` |
 | `GET` | `/api/youtube/live/resolve?url=CHANNEL_LIVE_URL` | Resolve a YouTube channel `/live` link to its current live video; returns `404` if offline and `409` if scheduled but not yet live |
 | `GET` | `/api/youtube/search?q=QUERY` | Search YouTube |
@@ -356,7 +351,7 @@ Requires `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` and a signed-in `tvd_yt_sessi
 
 ### IPTV (Xtream-compatible provider)
 
-Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` on the server. `IPTV_STREAM_BASE_URL` is optional for providers that use a separate CDN. The provider password and full playback URLs are not returned by the API; `/api/iptv/play` returns a short-lived opaque playback token used by both stream pipes.
+Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` on the server. `IPTV_STREAM_BASE_URL` is optional for providers that use a separate CDN. The provider password and full playback URLs are not returned by the API; `/api/iptv/play` returns a short-lived opaque playback token used by the single muxed stream.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -365,21 +360,21 @@ Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` on the server. `
 | `GET` | `/api/iptv/list?type=live\|vod\|series[&category_id=ID&q=TEXT&offset=0&limit=60]` | Paginated channel/movie/series catalog |
 | `GET` | `/api/iptv/series/ID` | Series seasons and episodes |
 | `GET` | `/api/iptv/epg?stream_id=ID` | Short now/next program guide for a live channel |
-| `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT]` | Create an opaque playback token; use it with `/ws/mpeg1?iptv=TOKEN&quality=720` and `/api/live-audio?iptv=TOKEN` |
+| `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT]` | Create an opaque playback token; use it with `/ws/mpeg1?iptv=TOKEN&quality=720` |
 
 ### Resume offsets, seeking, concurrency and shutdown
 
-- `start=SECONDS` (video and audio) seeks with ffmpeg `-ss SECONDS` before the input (HTTP range seek). Both pipes start at the same offset; the video WebSocket emits `{"type":"offset","offset":N}` when output begins.
+- `start=SECONDS` seeks both video and audio with ffmpeg `-ss SECONDS` before their inputs (HTTP range seek) in the same single-stream transcode. The WebSocket emits `{"type":"offset","offset":N}` when output begins.
 - Direct stream URLs are resolved once per YouTube video (per quality for video) with `yt-dlp -g` and cached in memory for an hour. Playback and every seek/scrub then run ffmpeg directly against the cached CDN URL, so yt-dlp is not spawned again on each seek. If ffmpeg rejects a cached URL (expired/403), the server invalidates it, re-resolves once with the JS challenge solver, and retries from the same offset.
 - Twitch channel streams are shared: all viewers of the same channel+quality receive chunks from a single `yt-dlp → ffmpeg` pipeline, which is killed when the last viewer disconnects. Direct-URL streams are shared the same way.
-- `MAX_STREAMS` caps the total number of concurrent transcode jobs; extra requests get a `503` (audio) or a WebSocket `error` frame. Slow WebSocket clients that fall far behind have chunks dropped rather than buffering unbounded data.
+- `MAX_STREAMS` caps the total number of concurrent transcode jobs; extra requests get a WebSocket `error` frame. Slow WebSocket clients that fall far behind have chunks dropped rather than buffering unbounded data.
 - Errors are reported cleanly and every child process is tracked: `SIGTERM`/`SIGINT` stops all jobs, kills helper processes, terminates WebSocket clients and closes the HTTP server (with a 3s forced-exit fallback). Control connections send `status`/`error` JSON frames; ffmpeg is spawned with `SIGKILL` cleanup.
 
 ### Quality presets
 
 `?quality=360|480|720|1080` maps to ffmpeg scale `640:360|854:480|1280:720|1920:1080`.
 
-For YouTube, `source` in catalog responses is `"api"` when `YOUTUBE_API_KEY` is set and `"yt-dlp"` in keyless mode. Audio and video are separate direct CDN URLs resolved with `yt-dlp -g` (fast attempt ~1–3 s, automatically retried with the Node-based JS challenge solver for videos that need it) and cached for an hour; ffmpeg then reads the direct URLs, transcoding video to MPEG1-TS and audio to MP3. Twitch live streams still use `yt-dlp -g` per shared channel+quality job and pipe the resolved URL into ffmpeg.
+For YouTube, `source` in catalog responses is `"api"` when `YOUTUBE_API_KEY` is set and `"yt-dlp"` in keyless mode. Video-only and audio-only direct CDN URLs are resolved with `yt-dlp -g` (fast attempt ~1–3 s, automatically retried with the Node-based JS challenge solver for videos that need it) and cached for an hour; one ffmpeg process reads both URLs and muxes MPEG-1 video + MP2 audio into one MPEG-TS. Twitch live streams still use `yt-dlp -g` per shared channel+quality job and pipe the resolved URL into one ffmpeg process that muxes both tracks.
 
 ## How it works
 
@@ -397,49 +392,42 @@ A standalone diagnostic page that systematically tests the Tesla browser's capab
 
 ### Twitch Client (`/twitch-client/`)
 
-Uses a two-pipe architecture to bypass the `<video>` restriction:
+Uses one single-stream pipeline to bypass the `<video>` restriction:
 
-**Video**: `yt-dlp` resolves the Twitch stream URL → `ffmpeg` encodes to MPEG1-TS → WebSocket binary → **JSMpeg** (pure JS + WebGL decoder) → canvas at 30fps. The transcode is shared per channel+quality, so additional viewers join the existing pipeline instead of spawning another ffmpeg.
+**One stream, one player**: `yt-dlp` resolves the Twitch stream URL → `ffmpeg` encodes video to MPEG-1 and audio to MP2 in the **same MPEG-TS** → WebSocket binary → **JSMpeg** (`/shared/media-core.js`) decodes video to the `<canvas>` and MP2 audio through WebAudio. Both tracks share one ffmpeg clock, so there is no separate audio request, no drift correction loop and no audio/video reconnection mismatch. The transcode is shared per channel+quality, so additional viewers join the existing pipeline instead of spawning another ffmpeg. Output video is limited to 23 fps.
 
-**Audio**: Separate HTTP stream → `ffmpeg` encodes to MP3 → native `<audio>` element (Tesla doesn't block audio). Twitch uses the same 48 kbps mono / 22.05 kHz encoding and peak limiter as YouTube, with normal input probing/buffering rather than ultra-low-latency probe settings that can cause uneven audio.
-
-Audio and video pipes start together, then the player aligns audio to JSMpeg's decoded video clock as soon as both are playing and corrects drift when the target is buffered. Twitch's live input is consumed at its natural network pace; it is not additionally throttled with ffmpeg `-re`.
+Twitch's live input is consumed at its natural network pace; it is not additionally throttled with ffmpeg `-re`. Volume/mute control `player.volume`; if the browser blocks audio autoplay, a **Tap to enable sound** button resumes the `AudioContext`.
 
 - **Layout**: Twitch-style dark UI with masthead, search box (recent searches in `tc_searches`), sidebar/guide with Live now, Saved channels, account, Browse games, and an off-canvas drawer on narrow screens; loading skeletons, channel avatar/thumbnail cards, and a **Recently watched** row (`tc_recent`).
 - **Browse**: **Live now** loads top streams from Twitch Helix with pagination ("Show more"), **Browse games** chips and sidebar entries load the top live channels for a game, and **Search** queries Twitch channels with horizontal result rows. Without Twitch API credentials, the app explains what to configure and falls back to saved channels (legacy yt-dlp `/api/twitch/live` and `/api/twitch/status` still work).
 - **Saved channels**: channels are still stored in `localStorage` under `tc` (compatible with the legacy client). Add a channel name or `twitch.tv/...` URL, remove saved channels from their cards, and refresh live status in a batch via `/api/twitch/streams`. Remove and refresh controls stay in the saved-channels toolbar.
 - **Following / account**: the sidebar **You** section shows Twitch sign-in status. **Sign in with Twitch** displays a QR code for phone approval (with a continue-on-this-device option); the original screen signs in and imports your follows into saved channels on first login (deduplicated), then opens a **Following** view with live channels first, offline channels in a second section, and refresh. The account row shows your avatar/name and a **Sign out** action; login uses an HttpOnly cookie so the page never sees the access token.
-- **Watch page**: `#c=<login>` deep-linkable. The player has back, restart, LIVE indicator, audio −0.5s/+0.5s fine-tuning, mute + volume, quality selector (360p/480p/720p/1080p, persisted as `tc_quality`), and fullscreen. Below it: stream title, channel avatar/name, game/viewers metadata, action pills (**Save channel**, **Queue**, **Share** copies the deep link, **Twitch** opens the channel on twitch.tv), an audio sync note/status and a **Tap to enable sound** button when autoplay is blocked. Errors/offline channels show a message with **Retry** and **Browse** buttons.
+- **Watch page**: `#c=<login>` deep-linkable. The player has back, restart, LIVE indicator, mute + volume, quality selector (360p/480p/720p/1080p, persisted as `tc_quality`), and fullscreen. Below it: stream title, channel avatar/name, game/viewers metadata, action pills (**Save channel**, **Queue**, **Share** copies the deep link, **Twitch** opens the channel on twitch.tv), a status line and a **Tap to enable sound** button when autoplay is blocked. Errors/offline channels show a message with **Retry** and **Browse** buttons.
 - **Queue & Up next**: queue channels from any card or from the watch page (persisted as `tc_queue`, reorder ↑↓, remove ✕, tap to play), and see queue items followed by other channels from the current list/recent history under **Up next**, each with a + queue button. Live streams do not auto-advance.
-- **Audio sync**: audio and JSMpeg video use separate pipes. Playback waits for audio (or forces video after 10s), aligns `audio.currentTime` to JSMpeg's decoded video clock, and gently corrects drift when the matching audio position is buffered. There are no periodic fixed-position audio seeks. **−0.5s / +0.5s** manually fine-tunes sync and pauses auto-sync until **Restart**. Quality changes restart both pipes at the selected resolution using the shared per-channel+quality transcode.
+- **Audio/video sync**: both tracks are muxed in the same MPEG-TS and decoded by JSMpeg from one clock, so no manual sync or drift chasing is needed. Quality changes restart the single stream at the selected resolution using the shared per-channel+quality transcode.
 
 ### IPTV Client (`/iptv/`)
 
-The Xtream client uses the same server-side FFmpeg → MPEG-TS over WebSocket → JSMpeg canvas flow, with a separate native MP3 audio pipe. Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` in the server's private environment; optionally set `IPTV_STREAM_BASE_URL` when the provider uses a separate streaming/CDN hostname. Do not commit provider credentials.
+The Xtream client uses the same server-side FFmpeg → muxed MPEG-TS (MPEG-1 video + MP2 audio) over WebSocket → JSMpeg canvas/WebAudio flow. Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` in the server's private environment; optionally set `IPTV_STREAM_BASE_URL` when the provider uses a separate streaming/CDN hostname. Do not commit provider credentials.
 
-- **Live TV**: browse provider categories, use the global search across Live TV/Movies/Series, mark favorites, view recently watched items, and open a short now/next EPG for a channel when the provider supplies it. Categories come from Xtream's category APIs; if a live socket drops, both FFmpeg pipes reconnect with backoff while the player remains attached.
-- **Movies & Series**: browse VOD groups and movie entries; open series details and episodes, then play using the same JSMpeg + audio pipeline.
+- **Live TV**: browse provider categories, use the global search across Live TV/Movies/Series, mark favorites, view recently watched items, and open a short now/next EPG for a channel when the provider supplies it. Categories come from Xtream's category APIs; if a live socket drops, the client reconnects the single stream with backoff so only one provider connection is opened.
+- **Movies & Series**: browse VOD groups and movie entries; open series details and episodes, then play through the same single-stream JSMpeg canvas/audio player.
 - **Playback security**: the browser receives only an opaque, expiring playback token. The Xtream password and full stream URLs stay on the server. Configure an exact trusted stream base URL; do not broaden the general stream allowlist to arbitrary hosts.
 - **M3U playlists**: this client currently reads Xtream categories, not an uploaded or remote M3U file. M3U `group-title` filtering would require a separate playlist-import mode.
 
 ### YouTube Browser (`/youtube/`)
 
-The same two-pipe pipeline, driven by yt-dlp:
+The same single-stream pipeline, driven by yt-dlp:
 
 - **Layout (YouTube-style dark UI)**: masthead with search bar (recent-search suggestions), left guide with Home + Explore categories and icons on wide screens (hamburger collapses it to an icon rail), an off-canvas drawer on narrow screens, rounded category chips, 16:9 thumbnail cards with channel avatars on a borderless grid, and loading skeletons while fetching. Search results render as horizontal rows like YouTube search.
 - **Google account ("You")**: the sidebar includes a **You** section. Signed out, **Sign in with Google** opens a phone-scannable QR code (or continue on this device); after approval, the original screen signs in. Signed in, it shows your channel avatar/name plus **Subscriptions** (latest uploads across your subscriptions), **Playlists** (open a playlist to play its videos, with a back button), **Liked videos** and **Sign out**. Account views play through the same player, queue, resume and seek pipeline. Setup is optional — see [Setting up Google OAuth](#setting-up-google-oauth-youtube-account).
 - **Browse**: category chips / sidebar include **Live** (top live channels), plus Music, Gaming, News, Tech, … categories for "popular this week" videos. The search box searches videos; paste a YouTube channel URL such as `https://www.youtube.com/@NASA/live` (or just `@NASA`) to open its current live broadcast directly. A YouTube Data API key gives ranked live results; without one the app uses yt-dlp live search. Thumbnails come from `i.ytimg.com`, click a card to play. The catalog scroll position is restored when you come back from a video. Every thumbnail has a **+ queue** button, and a **Continue watching** row above the catalog shows recently played VODs with their progress.
-- **Watch page**: `#v=<id>` VOD and `#live=<channel URL>` live links are deep-linkable. Live channels start audio/video together, use live reconnect handling, display a **LIVE** state instead of a VOD timeline, and do not seek, resume or auto-advance as if a broadcast were a finished video. The player has a YouTube-style control bar (back, restart/reconnect, elapsed/total time for VOD, audio −0.5s/+0.5s, mute + volume, quality gear, fullscreen). Below it: title, channel avatar/name, views/viewers + duration, action pills (**Like** stored locally, **Share** copies the deep link, **Open on YouTube**), an info box with stream status, and a side column with the **Queue** (reorder ▲▼, remove ✕, tap to play now) and **Up next** suggestions (each with a + queue button).
+- **Watch page**: `#v=<id>` VOD and `#live=<channel URL>` live links are deep-linkable. Live channels use the same single muxed stream and live reconnect handling, display a **LIVE** state instead of a VOD timeline, and do not seek, resume or auto-advance as if a broadcast were a finished video. The player has a YouTube-style control bar (back, restart/reconnect, elapsed/total time for VOD, mute + volume, quality gear, fullscreen). Below it: title, channel avatar/name, views/viewers + duration, action pills (**Like** stored locally, **Share** copies the deep link, **Open on YouTube**), an info box with stream status, and a side column with the **Queue** (reorder ▲▼, remove ✕, tap to play now) and **Up next** suggestions (each with a + queue button).
 - **Queue & auto-advance**: queued videos play before the rest of the current list. When a video finishes, a 5-second countdown shows the next title with **Play now** / **Cancel**; without a queue the next item from the current category/search list plays automatically. Queue and history persist in `localStorage` (`yt_queue`, `yt_history`).
-- **Resume playback**: progress is saved every couple of seconds (`yt_positions`) and on tab hide/unload, so reloading, returning after the car sleeps, or opening from **Continue watching** resumes where you left off (the player sends `start=` to the audio and video pipes; **Restart** always starts from 0).
-- **Scrubbing / seek**: drag or tap the progress bar in the player controls (a thumb tracks the position, the time preview follows your finger, and taps within 1.5 s of the current position are ignored to avoid accidental restarts). Releasing restarts both pipes at the chosen offset using the cached direct URLs and ffmpeg `-ss`, showing **Seeking to m:ss…** until the first frame decodes. The focused progress bar also supports ←/→ (or ↑/↓) to jump ±10 s. Works from the finished state too (restarts from the chosen point).
-- **Play**: `yt-dlp -g` resolves the H.264 video-only and audio-only direct URLs once per video (cached for an hour), then ffmpeg reads each URL directly — video → MPEG1-TS → WebSocket → JSMpeg canvas, audio → MP3 over `/api/live-audio?video=...` → native `<audio>`.
-- **Audio sync**: the page continuously compares `audio.currentTime` with JSMpeg's decoded video clock (`player.currentTime`) and keeps them aligned:
-  - Audio is not paced (`-re` removed) so it usually starts a little before the first video frame; on the first decoded frame it is rewound to the video position.
-  - If audio starts *later* than the video (slow audio resolve, or autoplay blocked until you tap **Tap to enable sound**), it is advanced to the video position, or fast-forwarded in steps to the edge of the buffered range until it catches up.
-  - During playback, drift over 0.3 s is corrected (at most every 3 s, only while the video is actually advancing).
-  - Measured in headless Chrome: drift stays around ±0.05 s over 40 s of playback. There is no content-based lip-sync (no audio/video correlation), so a small constant offset of a frame or two is possible.
-  - Fine-tune by ear with the ±0.5 s **Audio** buttons (within the buffered range); doing so pauses automatic sync until **Restart** or the next video.
+- **Resume playback**: progress is saved every couple of seconds (`yt_positions`) and on tab hide/unload, so reloading, returning after the car sleeps, or opening from **Continue watching** resumes where you left off (the player sends `start=` to the single muxed stream; **Restart** always starts from 0).
+- **Scrubbing / seek**: drag or tap the progress bar in the player controls (a thumb tracks the position, the time preview follows your finger, and taps within 1.5 s of the current position are ignored to avoid accidental restarts). Releasing restarts the muxed stream at the chosen offset using the cached direct URLs and ffmpeg `-ss`, showing **Seeking to m:ss…** until the first frame decodes. The focused progress bar also supports ←/→ (or ↑/↓) to jump ±10 s. Works from the finished state too (restarts from the chosen point).
+- **Play**: `yt-dlp -g` resolves the video-only and audio-only direct URLs once per video (cached for an hour), then one ffmpeg process reads both URLs directly and muxes MPEG-1 video + MP2 audio into a single MPEG-TS → WebSocket → JSMpeg canvas + WebAudio.
+- **Audio/video sync**: both tracks arrive in the same MPEG-TS and JSMpeg decodes them from one clock, so they stay in sync automatically; there is no separate audio request or drift-correction loop. If the browser blocks audio autoplay, **Tap to enable sound** resumes the `AudioContext`.
 - **Quality**: 360p / 480p / 720p / 1080p selector (saved in `localStorage` as `yt_quality`).
 
 With no `YOUTUBE_API_KEY`, the catalog uses yt-dlp on YouTube search results filtered to "this week" and limited to 3 hours; Trending requires the API key, while Live uses yt-dlp live search. The default catalog is pre-warmed at server startup; other categories take ~10 seconds on first load and are cached in memory. Each category loads up to 48 entries — the first page shows 24 and **Show more** reveals the rest.
@@ -476,11 +464,11 @@ The `<video>` element is hooked by Tesla's system — they call `video.pause()` 
 ## Known limitations
 
 - **Microphone**: `getUserMedia` is blocked at the Chromium compilation level. Not bypassable from JavaScript.
-- **Twitch audio/video startup**: audio and video use separate live connections and may start at different offsets. The player aligns audio to the decoded video clock when the corresponding audio is buffered; the ±0.5s controls remain available for fine tuning.
-- **No native controls**: Volume, playback, and sync must be controlled via the custom UI
-- **ffmpeg dependency**: The server requires ffmpeg on the path with mpeg1video and libmp3lame support
-- **YouTube VOD**: scrubbing/seek and resume restart the pipes at the target offset (`ffmpeg -ss` HTTP range seek on cached direct URLs); expect roughly 1–4 s before playback resumes, and seeking lands on the nearest keyframe, so the actual restart point can be a few seconds off. Live channel links are resolved when opened and only play while the channel is actively broadcasting. Without a YouTube Data API key, Live results come from yt-dlp search and may be less complete; Trending is unavailable. Some videos still need yt-dlp's JS challenge solver, adding a few seconds to the first play of that video. Audio fine-tuning is limited to the buffered range.
-- **Resume accuracy**: seeking cuts at a keyframe near the requested offset, so the actual restart point can be a few seconds off; audio/video sync still aligns both pipes automatically.
+- **Audio autoplay**: browsers may suspend the WebAudio `AudioContext` until a user gesture; the player shows **Tap to enable sound** to resume it. Video can still render on the canvas while audio is unlocking.
+- **No native controls**: Volume, playback, and seeking must be controlled via the custom UI
+- **ffmpeg dependency**: The server requires ffmpeg on the path with mpeg1video and mp2 support
+- **YouTube VOD**: scrubbing/seek and resume restart the single stream at the target offset (`ffmpeg -ss` HTTP range seek on cached direct URLs); expect roughly 1–4 s before playback resumes, and seeking lands on the nearest keyframe, so the actual restart point can be a few seconds off. Live channel links are resolved when opened and only play while the channel is actively broadcasting. Without a YouTube Data API key, Live results come from yt-dlp search and may be less complete; Trending is unavailable. Some videos still need yt-dlp's JS challenge solver, adding a few seconds to the first play of that video.
+- **Resume accuracy**: seeking cuts at a keyframe near the requested offset, so the actual restart point can be a few seconds off; video and audio are muxed from the same offset.
 
 ## Testing
 
@@ -494,9 +482,9 @@ npm test
 - `test/helpers.test.js` — URL allowlist (SSRF/private-host rejection), YouTube ID validation, channel sanitizing, resume-offset parsing, bitrate mapping.
 - `test/api.test.js` — boots the server on an ephemeral port and checks static serving, probe-report validation/persistence (no path leak), input validation, and WebSocket rejection of missing/invalid/SSRF URL parameters.
 - `test/auth.test.js` — with `AUTH_TOKEN` set: page/API `401`s, login form, HttpOnly cookie, `?auth=` one-time login, open-redirect protection, and WebSocket auth via cookie/query.
-- `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: direct URL resolution caching for video (per quality) and audio, VOD `-ss` seeking, live-mode reconnect flags, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
+- `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: single-stream video+audio muxing, direct URL resolution caching for video (per quality) and audio, VOD `-ss` seeking, live-mode reconnect flags, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
 - `test/youtube-live.test.js` and `test/youtube-live-api.test.js` — keyless live-result filtering and channel `/live` URL resolution, plus mocked Data API top-live ranking and viewer counts.
-- `test/iptv.test.js` — mocked Xtream account/categories/Live/VOD/Series/EPG responses, secret-free API objects, opaque playback grants, and WebSocket/MP3 playback through the shared FFmpeg paths.
+- `test/iptv.test.js` — mocked Xtream account/categories/Live/VOD/Series/EPG responses, secret-free API objects, opaque playback grants, and single-stream muxed WebSocket playback through the shared FFmpeg paths.
 - `test/youtube-oauth.test.js` — with a mocked Google OAuth/YouTube Data API (`global.fetch`) and a temp token store: login redirect/scope/state cookie, callback state validation and 0600 token persistence, account status, signed-in subscriptions feed (aggregation/cache), playlists, playlist videos, liked videos, automatic access-token refresh, revoked-refresh-token cleanup, and logout.
 
 CI runs the same suite on Node 20 and 22 via [`.github/workflows/test.yml`](.github/workflows/test.yml). The Docker image build remains in its own workflow.

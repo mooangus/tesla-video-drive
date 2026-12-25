@@ -43,8 +43,8 @@ const PROBE_DIR = process.env.PROBE_REPORTS_DIR || path.join(__dirname, '..', 'p
 const YT_DLP = process.env.YT_DLP || 'yt-dlp';
 const PORT = process.env.PORT != null && process.env.PORT !== '' ? parseInt(process.env.PORT, 10) || 0 : 8742;
 const HOST = process.env.HOST || '127.0.0.1';
-// Cap concurrent transcode pipelines (shared Twitch jobs, YouTube video and all
-// audio streams) so a stuck or abusive pipeline cannot exhaust the machine.
+// Cap concurrent transcode pipelines (shared Twitch/IP-TV jobs and YouTube
+// streams) so a stuck or abusive pipeline cannot exhaust the machine.
 const MAX_STREAMS = (function () { var n = parseInt(process.env.MAX_STREAMS, 10); return n > 0 ? n : 8; })();
 
 // Optional shared-secret access control. When set, every page/API/WebSocket
@@ -2469,39 +2469,22 @@ function iptvLiveInputArgs() {
   return ['-rw_timeout', '15000000'];
 }
 
-function mp3EncodeArgs() {
-  return ['-vn', '-c:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-ac', '2', '-af', AUDIO_FILTER, '-f', 'mp3', '-'];
-}
-
-function mpeg1VideoArgs(rate, scale) {
+// One MPEG-TS carries both video and audio so the canvas player decodes and
+// syncs them from a single clock (no separate audio request or A/V drift).
+// audioInput selects which ffmpeg input supplies audio (0 for single-source
+// streams, 1 for YouTube where video and audio are separate direct URLs).
+function mpeg1StreamArgs(rate, scale, audioInput) {
+  audioInput = audioInput || 0;
   return [
-    '-an',
+    '-map', '0:v:0',
+    '-map', audioInput + ':a:0?',
     '-c:v', 'mpeg1video',
     '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
     '-q:v', '5', '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
+    '-c:a', 'mp2', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-af', AUDIO_FILTER,
     '-vf', 'fps=23,scale=' + scale + ':flags=fast_bilinear',
     '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-',
   ];
-}
-
-function h264VideoArgs(rate, scale) {
-  const height = parseInt(String(scale).split(':')[1], 10) || 720;
-  const level = height >= 1080 ? '4.1' : (height >= 720 ? '3.1' : '3.0');
-  return [
-    '-an',
-    '-c:v', 'libx264',
-    '-preset', 'veryfast', '-tune', 'zerolatency',
-    '-profile:v', 'baseline', '-level:v', level,
-    '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
-    '-g', '46', '-keyint_min', '46', '-sc_threshold', '0',
-    '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
-    '-vf', 'fps=23,scale=' + scale + ':flags=fast_bilinear',
-    '-f', 'h264', '-',
-  ];
-}
-
-function videoEncodeArgs(rate, scale, codec) {
-  return codec === 'h264' ? h264VideoArgs(rate, scale) : mpeg1VideoArgs(rate, scale);
 }
 
 // One ffmpeg transcode is shared by every WebSocket viewer of the same
@@ -2552,18 +2535,12 @@ function createMpeg1Job(key, source, scale) {
     if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs(5));
     else if (source.type === 'twitch') args.push.apply(args, liveInputArgs(30));
     args.push('-i', streamUrl);
-    args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
+    args.push.apply(args, mpeg1StreamArgs(rate, scale));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    const h264 = source.codec === 'h264';
     procs.push(ffmpeg);
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
-      for (const sub of job.subs) {
-        // Raw H.264 cannot survive dropped chunks the way MPEG-TS can: a slow
-        // client would get a corrupted bitstream (freezes/artifacts). Close it
-        // instead so it reconnects cleanly at the live edge.
-        if (!safeSend(sub.ws, chunk) && h264) { try { sub.ws.close(); } catch (e) {} }
-      }
+      for (const sub of job.subs) safeSend(sub.ws, chunk);
     });
     ffmpeg.stderr.on('data', function () {});
     ffmpeg.on('error', function (e) {
@@ -2627,11 +2604,9 @@ function createMpeg1Job(key, source, scale) {
 }
 
 function subscribeMpeg1(ws, source, scale) {
-  const codec = source.codec === 'h264' ? 'h264' : 'mpeg1';
-  source.codec = codec;
   const key = source.type === 'url' || source.type === 'iptv'
-    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec)
-    : ('twitch:' + source.channel + '|' + scale + '|' + codec);
+    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale)
+    : ('twitch:' + source.channel + '|' + scale);
   let job = mpeg1Hub.get(key);
   if (!job) {
     if (!capacityAvailable()) {
@@ -2657,7 +2632,7 @@ function subscribeMpeg1(ws, source, scale) {
   ws.on('error', detach);
 }
 
-function streamMpeg1(ws, channelOrUrl, scale, codec) {
+function streamMpeg1(ws, channelOrUrl, scale) {
   scale = scale || '1280:720';
   if (/^https?:\/\//i.test(channelOrUrl)) {
     if (!isAllowedStreamUrl(channelOrUrl)) {
@@ -2665,7 +2640,7 @@ function streamMpeg1(ws, channelOrUrl, scale, codec) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl, codec: codec }, scale);
+    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl }, scale);
     return;
   }
   if (channelOrUrl.indexOf('://') >= 0) {
@@ -2679,10 +2654,10 @@ function streamMpeg1(ws, channelOrUrl, scale, codec) {
     try { ws.close(); } catch (e) {}
     return;
   }
-  subscribeMpeg1(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
+  subscribeMpeg1(ws, { type: 'twitch', channel: channel }, scale);
 }
 
-function streamIptvMpeg1(ws, token, scale, codec) {
+function streamIptvMpeg1(ws, token, scale) {
   const session = iptvPlaybackSession(token);
   if (!session || !iptvStreamUrlIsValid(session.url)) {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
@@ -2693,16 +2668,15 @@ function streamIptvMpeg1(ws, token, scale, codec) {
     type: 'iptv', url: session.url,
     live: session.type === 'live',
     realtime: session.type !== 'live',
-    codec: codec,
   }, scale || '1280:720');
 }
 
 // ============================================================
 // YOUTUBE: direct stream URL resolution (cached) + seeking
-// yt-dlp resolves the H.264 video-only / audio-only URLs once per video
-// (+ quality for video) and the URLs are cached. Playback and every seek
-// then run ffmpeg directly against the CDN URL with `-ss <seconds>` (HTTP
-// range seek), so scrubbing does not spawn yt-dlp again.
+// yt-dlp resolves the video-only / audio-only URLs once per video (+ quality
+// for video) and the URLs are cached. Playback and every seek then run ffmpeg
+// directly against both CDN URLs with `-ss <seconds>` (HTTP range seek) and
+// mux them into one MPEG-TS, so scrubbing does not spawn yt-dlp again.
 // ============================================================
 const YT_DIRECT_TTL_MS = 60 * 60 * 1000; // googlevideo URLs are valid for hours; refresh hourly
 const ytDirectCache = new Map();         // key -> { url, expiresAt }
@@ -2772,200 +2746,16 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
 }
 
 // ============================================================
-// YOUTUBE: audio stream (MP3)
-// ffmpeg reads the cached direct audio URL and transcodes to MP3.
-// Optional ?start=<seconds> seeks with `-ss` before `-i`.
-// ============================================================
-async function streamYouTubeAudio(req, res) {
-  const videoId = String(req.query.video || '');
-  if (!isYouTubeId(videoId)) return res.status(400).json({ error: 'Invalid video id' });
-  const live = req.query.live === '1';
-  const requestedStart = live ? 0 : parseStart(req.query.start);
-  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
-
-  let info;
-  try {
-    info = await resolveYouTubeDirect(videoId, 'audio', null, { live: live });
-  } catch (e) {
-    return res.status(502).json({ error: lastLine(e.message) || 'Could not resolve audio stream' });
-  }
-  if (req.destroyed || res.destroyed) return;
-  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
-
-  res.writeHead(200, {
-    'Content-Type': 'audio/mpeg',
-    'Cache-Control': 'no-cache, no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-
-  const procs = [];
-  let closed = false;
-  const job = {
-    stop: function () {
-      if (closed) return;
-      closed = true;
-      procs.forEach(function (p) { killProc(p); });
-      activeJobs.delete(job);
-    },
-  };
-  activeJobs.add(job);
-
-  function finish() {
-    job.stop();
-    try { res.end(); } catch (e) {}
-  }
-
-  function spawnPipe(url, from, retried) {
-    if (closed) return;
-    const args = ['-hide_banner', '-loglevel', 'error'];
-    if (live) args.push.apply(args, liveInputArgs(5));
-    else if (from > 0) args.push('-ss', String(from));
-    // Live inputs are network-paced; never apply -re to a live playlist.
-    args.push('-i', url);
-    args.push.apply(args, mp3EncodeArgs());
-    const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    procs.push(ffmpeg);
-    let produced = false, errText = '';
-    ffmpeg.stdout.on('data', function (chunk) {
-      if (closed) return;
-      produced = true;
-      try { res.write(chunk); } catch (e) {}
-    });
-    ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
-    ffmpeg.on('error', function (e) {
-      errText = e.message;
-      try { ffmpeg.stdout.destroy(); } catch (err) {}
-    });
-    ffmpeg.on('close', function (code) {
-      if (closed) return;
-      if (!produced) {
-        // Cached URL may have expired or been rejected: get a fresh URL
-        // (with the JS solver) and try once more.
-        invalidateYouTubeDirect(info.key, url);
-        if (!retried) {
-          resolveYouTubeDirect(videoId, 'audio', null, { refresh: true, forceJs: true, live: live })
-            .then(function (fresh) { if (!closed) spawnPipe(fresh.url, from, true); })
-            .catch(function () { finish(); });
-          return;
-        }
-      } else if (code !== 0) {
-        invalidateYouTubeDirect(info.key, url);
-      }
-      finish();
-    });
-  }
-
-  res.on('close', function () { job.stop(); });
-  spawnPipe(info.url, requestedStart, false);
-}
-
-function streamIptvAudio(req, res, token) {
-  const session = iptvPlaybackSession(token);
-  if (!session || !iptvStreamUrlIsValid(session.url)) return res.status(410).json({ error: 'IPTV playback session expired; choose the item again' });
-  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
-  res.writeHead(200, { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'no-cache, no-store' });
-  const procs = [];
-  let closed = false;
-  const job = {
-    stop: function () {
-      if (closed) return;
-      closed = true;
-      procs.forEach(function (p) { killProc(p); });
-      activeJobs.delete(job);
-    },
-  };
-  activeJobs.add(job);
-
-  function finish() {
-    job.stop();
-    try { res.end(); } catch (e) {}
-  }
-  function spawnAudio() {
-    if (closed) return;
-    const args = ['-hide_banner', '-loglevel', 'error'];
-    if (session.type === 'live') args.push.apply(args, iptvLiveInputArgs());
-    else args.push('-re');
-    args.push('-i', session.url);
-    args.push.apply(args, mp3EncodeArgs());
-    const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    procs.push(ffmpeg);
-    ffmpeg.stdout.pipe(res, { end: false });
-    ffmpeg.stderr.on('data', function () {});
-    ffmpeg.on('error', function () { try { ffmpeg.stdout.destroy(); } catch (e) {} });
-    ffmpeg.on('close', function () {
-      const index = procs.indexOf(ffmpeg);
-      if (index >= 0) procs.splice(index, 1);
-      if (closed) return;
-      // End the response so the client can reopen a fresh audio stream cleanly.
-      finish();
-    });
-  }
-  res.on('close', function () { job.stop(); });
-  spawnAudio();
-}
-
-// ============================================================
-// TWITCH: audio stream (MP3)
-// ============================================================
-app.get('/api/live-audio', async function (req, res) {
-  if (req.query.iptv) return streamIptvAudio(req, res, String(req.query.iptv));
-  if (req.query.video) return streamYouTubeAudio(req, res);
-  const channel = sanitizeChannel(req.query.channel || '');
-  if (!channel) return res.status(400).json({ error: 'Missing channel' });
-  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
-
-  let streamUrl;
-  try {
-    const out = await execFileP(YT_DLP, ['-g', '--format', 'best[height<=720]', 'https://www.twitch.tv/' + channel], { timeout: 20000 });
-    streamUrl = out.trim().split('\n')[0];
-    if (!isAllowedStreamUrl(streamUrl)) throw new Error('Channel offline or not found');
-  } catch (e) {
-    return res.status(502).json({ error: e.message || 'Channel offline or not found' });
-  }
-  if (res.destroyed || req.destroyed) return;
-  if (!capacityAvailable()) return res.status(503).json({ error: 'Server busy: too many active streams' });
-
-  res.writeHead(200, {
-    'Content-Type': 'audio/mpeg',
-    'Cache-Control': 'no-cache, no-store',
-    'Access-Control-Allow-Origin': '*',
-  });
-  const ffmpeg = spawn('ffmpeg', [
-    '-hide_banner', '-loglevel', 'error',
-    // A live Twitch input is already paced by the network. Keep normal input
-    // probing and buffering; tiny probe sizes / nobuffer caused truncated or
-    // uneven audio packets on some Twitch HLS variants.
-  ].concat(liveInputArgs(30), ['-i', streamUrl], mp3EncodeArgs()), { stdio: ['ignore', 'pipe', 'pipe'] });
-
-  let closed = false;
-  const job = {
-    stop: function () {
-      if (closed) return;
-      closed = true;
-      killProc(ffmpeg);
-      activeJobs.delete(job);
-    },
-  };
-  activeJobs.add(job);
-
-  ffmpeg.stdout.pipe(res);
-  ffmpeg.stderr.on('data', function () {});
-  ffmpeg.on('error', function () { job.stop(); try { res.end(); } catch (e) {} });
-  ffmpeg.on('close', function () { job.stop(); try { res.end(); } catch (e) {} });
-  res.on('close', function () { job.stop(); });
-});
-
-// ============================================================
 // YOUTUBE: MPEG1 stream over WebSocket
-// ffmpeg reads the cached direct video-only URL, seeks with `-ss N` and
-// encodes to MPEG1-TS. Only one yt-dlp resolution is needed per video+quality.
+// ffmpeg reads the cached direct video and audio URLs as two inputs and muxes
+// them into one MPEG1-TS (MPEG1 video + MP2 audio). The browser gets a single
+// canvas/audio stream and JSMpeg keeps A/V in sync from one clock.
 // ============================================================
-async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
+async function streamYouTube(ws, videoId, quality, startAt, live) {
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
   const rate = scaleBitrate(scale);
   live = !!live;
-  codec = codec === 'h264' ? 'h264' : 'mpeg1';
   const requestedStart = live ? 0 : parseStart(startAt);
 
   if (!capacityAvailable()) {
@@ -2995,14 +2785,32 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     try { ws.close(); } catch (e) {}
   }
 
+  async function resolveSources(opts) {
+    const video = await resolveYouTubeDirect(videoId, 'video', q, opts);
+    let audio = null;
+    try {
+      audio = await resolveYouTubeDirect(videoId, 'audio', null, { live: live, refresh: opts.refresh, forceJs: opts.forceJs });
+    } catch (e) {
+      // A video without an audio track is still watchable; keep going.
+      audio = null;
+    }
+    return { video: video, audio: audio };
+  }
+
   function spawnStream(info, from, retried) {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
-    if (!live && from > 0) args.push('-ss', String(from));
-    if (live) args.push.apply(args, liveInputArgs(5));
-    else args.push('-re');
-    args.push('-i', info.url);
-    args.push.apply(args, videoEncodeArgs(rate, scale, codec));
+    function addInput(url) {
+      if (live) args.push.apply(args, liveInputArgs(5));
+      else {
+        if (from > 0) args.push('-ss', String(from));
+        args.push('-re');
+      }
+      args.push('-i', url);
+    }
+    addInput(info.video.url);
+    if (info.audio) addInput(info.audio.url);
+    args.push.apply(args, mpeg1StreamArgs(rate, scale, info.audio ? 1 : 0));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     const a = { ffmpeg: ffmpeg, from: from, started: false };
@@ -3017,9 +2825,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         sendJson(ws, { type: 'offset', offset: from });
         sendJson(ws, { type: 'status', message: 'Streaming' });
       }
-      // Raw H.264 cannot survive dropped chunks the way MPEG-TS can: a slow
-      // client would get a corrupted bitstream. Close it so it reconnects.
-      if (!safeSend(ws, chunk) && codec === 'h264') { try { ws.close(); } catch (e) {} }
+      safeSend(ws, chunk);
     });
     ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
     ffmpeg.on('error', function (e) {
@@ -3029,11 +2835,12 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     ffmpeg.on('close', function (code) {
       if (closed || attempt !== a) return;
       if (!a.started) {
-        // Cached URL may have expired or been rejected: re-resolve once
+        // Cached URLs may have expired or been rejected: re-resolve both once
         // with the JS solver and retry from the same offset.
-        invalidateYouTubeDirect(info.key, info.url);
+        invalidateYouTubeDirect(info.video.key, info.video.url);
+        if (info.audio) invalidateYouTubeDirect(info.audio.key, info.audio.url);
         if (!retried) {
-          resolveYouTubeDirect(videoId, 'video', q, { refresh: true, forceJs: true, live: live })
+          resolveSources({ refresh: true, forceJs: true, live: live })
             .then(function (fresh) { if (!closed) spawnStream(fresh, from, true); })
             .catch(function (e) {
               fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
@@ -3043,7 +2850,8 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         return fail(lastLine(errText) || ('Could not start YouTube video stream (ffmpeg code ' + code + ')'));
       }
       if (code !== 0) {
-        invalidateYouTubeDirect(info.key, info.url);
+        invalidateYouTubeDirect(info.video.key, info.video.url);
+        if (info.audio) invalidateYouTubeDirect(info.audio.key, info.audio.url);
         sendJson(ws, { type: 'error', message: lastLine(errText) || ('Video stream interrupted (code ' + code + ')') });
       }
       cleanup();
@@ -3057,7 +2865,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
 
   let info;
   try {
-    info = await resolveYouTubeDirect(videoId, 'video', q, { live: live });
+    info = await resolveSources({ live: live });
   } catch (e) {
     fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
     return;
@@ -3092,10 +2900,9 @@ wss.on('connection', function (ws, req) {
   const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
-  const codec = String(url.searchParams.get('codec') || '') === 'h264' ? 'h264' : 'mpeg1';
 
   if (iptvToken) {
-    streamIptvMpeg1(ws, iptvToken, scale, codec);
+    streamIptvMpeg1(ws, iptvToken, scale);
     return;
   }
 
@@ -3105,7 +2912,7 @@ wss.on('connection', function (ws, req) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1', codec);
+    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1');
     return;
   }
 
@@ -3115,7 +2922,7 @@ wss.on('connection', function (ws, req) {
     return;
   }
 
-  streamMpeg1(ws, channelOrUrl, scale, codec);
+  streamMpeg1(ws, channelOrUrl, scale);
 });
 
 // ============================================================
