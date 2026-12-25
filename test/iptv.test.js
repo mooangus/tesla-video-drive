@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const WebSocket = require('ws');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-iptv-'));
@@ -25,6 +26,7 @@ process.env.IPTV_BASE_URL = 'http://provider.test:8080';
 process.env.IPTV_STREAM_BASE_URL = 'http://streams.provider.test:8090';
 process.env.IPTV_USERNAME = 'test-user';
 process.env.IPTV_PASSWORD = 'test-password';
+process.env.IPTV_EPG_URL_TEMPLATE = 'http://epg.test/xmltv-{cc}.xml.gz';
 process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.PATH = bin + path.delimiter + (process.env.PATH || '');
 delete process.env.AUTH_TOKEN;
@@ -46,7 +48,7 @@ global.fetch = async function (input, init) {
     if (action === 'get_series_categories') return jsonResponse([{ category_id: '30', category_name: 'Series', parent_id: 0 }]);
     if (action === 'get_live_streams') return jsonResponse([
       { stream_id: 123, name: 'Live One', stream_icon: 'https://img.example/live.png', category_id: '10', epg_channel_id: 'live.one' },
-      { stream_id: 124, name: 'Live No EPG', stream_icon: 'https://img.example/live2.png', category_id: '10', epg_channel_id: 'live.noepg' },
+      { stream_id: 124, name: 'Live No EPG', stream_icon: 'https://img.example/live2.png', category_id: '10', epg_channel_id: 'live.noepg.uk' },
       { stream_id: 125, name: 'Live Missing EPG id', stream_icon: 'https://img.example/live3.png', category_id: '10', epg_channel_id: '' },
     ]);
     if (action === 'get_vod_streams') return jsonResponse([{ stream_id: 456, name: 'Movie One', stream_icon: 'https://img.example/movie.png', category_id: '20', container_extension: 'm3u8' }]);
@@ -59,6 +61,22 @@ global.fetch = async function (input, init) {
     }
     return jsonResponse({ user_info: { auth: 1, username: username, status: 'Active', exp_date: '1900000000', max_connections: '2', allowed_output_formats: ['ts', 'm3u8'] } });
   }
+  if (url.hostname === 'epg.test' && url.pathname === '/xmltv-uk.xml.gz') {
+    // Public XMLTV fallback feed: the provider returns no EPG for stream 124,
+    // so its guide must be filled from here (channel id live.noepg.uk).
+    const nowSec = Math.floor(Date.now() / 1000);
+    const fmt = function (t) {
+      return new Date(t * 1000).toISOString().replace(/[-:]/g, '').replace('T', '').slice(0, 14) + ' +0000';
+    };
+    const xml = '<?xml version="1.0" encoding="UTF-8"?><tv>'
+      + '<channel id="live.noepg.uk"><display-name>Live No EPG</display-name></channel>'
+      + '<programme start="' + fmt(nowSec - 1800) + '" stop="' + fmt(nowSec + 900) + '" channel="live.noepg.uk"><title lang="en">Fallback Show</title><desc lang="en">Filled from the XMLTV guide & cached.</desc></programme>'
+      + '<programme start="' + fmt(nowSec + 900) + '" stop="' + fmt(nowSec + 3600) + '" channel="live.noepg.uk"><title lang="en">Fallback Next</title></programme>'
+      + '<programme start="' + fmt(nowSec + 3600) + '" stop="' + fmt(nowSec + 7200) + '" channel="other.uk"><title>Unrelated</title></programme>'
+      + '</tv>';
+    return new Response(zlib.gzipSync(xml), { status: 200, headers: { 'content-type': 'application/gzip' } });
+  }
+  if (url.hostname === 'epg.test') return new Response('not found', { status: 404 });
   return realFetch(input, init);
 };
 
@@ -157,13 +175,27 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   d = await r.json();
   assert.equal(d.items[0].title, 'Current Show');
   assert.equal(d.items[0].now, true);
+  assert.equal(d.source, 'provider');
+
+  // Provider EPG is empty for stream 124, so the guide must fall back to the
+  // public XMLTV source using its epg_channel_id (live.noepg.uk).
+  r = await fetch(base + '/api/iptv/epg?stream_id=124');
+  d = await r.json();
+  assert.equal(d.source, 'xmltv');
+  assert.equal(d.items[0].title, 'Fallback Show');
+  assert.equal(d.items[0].now, true);
+  assert.equal(d.items[1].title, 'Fallback Next');
+  assert.ok(!JSON.stringify(d).includes('test-password'));
 
   r = await fetch(base + '/api/iptv/epg/grid?category_id=10&offset=0&limit=24');
   assert.equal(r.status, 200);
   d = await r.json();
-  assert.deepEqual(d.channels.map((ch) => ch.name), ['Live One']);
+  assert.deepEqual(d.channels.map((ch) => ch.name), ['Live One', 'Live No EPG']);
   assert.equal(d.channels[0].id, '123');
   assert.equal(d.channels[0].programs[0].title, 'Current Show');
+  assert.equal(d.channels[1].id, '124');
+  assert.equal(d.channels[1].programs[0].title, 'Fallback Show');
+  assert.equal(d.channels[1].programs[0].now, true);
   assert.equal(d.checked, 2);
   assert.equal(d.totalCandidates, 2);
   assert.equal(d.hasMore, false);

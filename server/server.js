@@ -4,6 +4,9 @@ const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
+const zlib = require('zlib');
+const { Readable } = require('stream');
+const { StringDecoder } = require('string_decoder');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { createStreamPacer } = require('./stream-pacer');
@@ -86,7 +89,13 @@ const IPTV_BASE_URL = process.env.IPTV_BASE_URL || '';
 const IPTV_STREAM_BASE_URL = process.env.IPTV_STREAM_BASE_URL || '';
 const IPTV_USERNAME = process.env.IPTV_USERNAME || '';
 const IPTV_PASSWORD = process.env.IPTV_PASSWORD || '';
+// Some providers publish epg_channel_id values but their get_short_epg API
+// returns no data. For those channels the guide falls back to a public
+// XMLTV file; "{cc}" is replaced by the channel's country code (uk, us, ...).
+const IPTV_EPG_URL_TEMPLATE = (process.env.IPTV_EPG_URL_TEMPLATE || 'https://iptv-epg.org/files/epg-{cc}.xml.gz').trim();
+const IPTV_EPG_CACHE_MS = 6 * 60 * 60 * 1000;
 const iptvMediaSessions = new Map();
+const iptvXmltvCache = new Map();
 const iptvSearchCatalogCache = new Map();
 const iptvEpgCache = new Map();
 const iptvSearchCatalogPending = new Map();
@@ -2333,6 +2342,167 @@ function iptvNormalizeEpgRows(data) {
   }).filter(function (row) { return !!row.title && row.start > 0 && row.end > row.start; });
 }
 
+// ---------- XMLTV fallback guide ----------
+// Providers commonly tag channels with epg_channel_id values (iptv-org style,
+// e.g. "SkyWitness.uk") while their get_short_epg API returns nothing. When
+// that happens the guide is filled from a public XMLTV file keyed by the
+// country code in the epg id. Files are streamed (never stored on disk),
+// parsed once per country, and cached in memory for a few hours.
+
+function iptvXmltvCountry(epgId) {
+  const match = /\.([a-z]{2,3})$/.exec(String(epgId || '').trim().toLowerCase());
+  return match ? match[1] : '';
+}
+
+function xmltvDecode(value) {
+  return String(value || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&#x([0-9a-f]+);/gi, function (_, hex) { try { return String.fromCodePoint(parseInt(hex, 16)); } catch (e) { return ''; } })
+    .replace(/&#(\d+);/g, function (_, dec) { try { return String.fromCodePoint(parseInt(dec, 10)); } catch (e) { return ''; } })
+    .replace(/</g, '<').replace(/>/g, '>').replace(/"/g, '"').replace(/'/g, "'")
+    .replace(/&/g, '&')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function xmltvTime(value) {
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*(?:([+-])(\d{2})(\d{2}))?$/.exec(String(value || '').trim());
+  if (!m) return 0;
+  let ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6] || 0));
+  if (m[7]) {
+    const offsetMinutes = (Number(m[8]) * 60 + Number(m[9])) * (m[7] === '-' ? -1 : 1);
+    ms -= offsetMinutes * 60000;
+  }
+  return Math.floor(ms / 1000);
+}
+
+async function iptvXmltvFetchOnce(url, wanted) {
+  const response = await fetch(url, {
+    headers: { 'User-Agent': 'tesla-video-drive (+https://github.com/mooangus/tesla-video-drive)' },
+    signal: AbortSignal.timeout(120000),
+  });
+  if (!response.ok || !response.body) throw new Error('EPG guide source returned HTTP ' + response.status);
+  const downloaded = Readable.fromWeb(response.body);
+  const stream = /\.gz(?:$|\?)/i.test(url) ? downloaded.pipe(zlib.createGunzip()) : downloaded;
+  const decoder = new StringDecoder('utf8');
+  const byId = new Map();
+  const now = Math.floor(Date.now() / 1000);
+  const windowStart = now - 6 * 3600;
+  const windowEnd = now + 48 * 3600;
+  let buf = '';
+  await new Promise(function (resolve, reject) {
+    stream.on('data', function (chunk) {
+      buf += decoder.write(chunk);
+      const re = /<programme\b([^>]*)>([\s\S]*?)<\/programme>/g;
+      let m;
+      while ((m = re.exec(buf))) {
+        const attrs = m[1];
+        const bodyText = m[2];
+        const channel = (attrs.match(/\bchannel="([^"]*)"/) || [])[1];
+        const start = xmltvTime((attrs.match(/\bstart="([^"]*)"/) || [])[1]);
+        const end = xmltvTime((attrs.match(/\bstop="([^"]*)"/) || [])[1]);
+        if (!channel || !start || !end || end <= start || end < windowStart || start > windowEnd) continue;
+        const id = channel.toLowerCase();
+        if (!wanted.has(id)) continue;
+        const title = xmltvDecode((bodyText.match(/<title\b[^>]*>([\s\S]*?)<\/title>/) || [])[1]).slice(0, 240);
+        if (!title) continue;
+        const description = xmltvDecode((bodyText.match(/<desc\b[^>]*>([\s\S]*?)<\/desc>/) || [])[1]).slice(0, 2000);
+        let rows = byId.get(id);
+        if (!rows) byId.set(id, (rows = []));
+        if (rows.length < 240) rows.push({ title: title, description: description, start: start, end: end });
+      }
+      const keep = buf.lastIndexOf('<');
+      buf = keep >= 0 ? buf.slice(keep) : '';
+    });
+    stream.on('end', function () { buf += decoder.end(); resolve(); });
+    stream.on('error', reject);
+  });
+  for (const rows of byId.values()) rows.sort(function (a, b) { return a.start - b.start; });
+  return byId;
+}
+
+async function iptvXmltvEnsure(country, wantedIds) {
+  const wanted = new Set(wantedIds);
+  let entry = iptvXmltvCache.get(country);
+  if (entry && entry.pending) {
+    try { await entry.pending; } catch (e) { /* handled below via cache state */ }
+    entry = iptvXmltvCache.get(country);
+  }
+  if (entry && entry.expiresAt > Date.now()) {
+    let covered = true;
+    for (const id of wanted) { if (!entry.wanted.has(id)) { covered = false; break; } }
+    if (covered) return entry;
+  }
+  if (entry && entry.failedUntil > Date.now()) throw new Error('EPG guide source is temporarily unavailable');
+  const merged = new Set(wanted);
+  if (entry) for (const id of entry.wanted) merged.add(id);
+  const url = IPTV_EPG_URL_TEMPLATE.replace('{cc}', country);
+  const pending = (async function () {
+    let lastError = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { return await iptvXmltvFetchOnce(url, merged); } catch (e) { lastError = e; }
+    }
+    throw lastError || new Error('EPG guide download failed');
+  })();
+  iptvXmltvCache.set(country, { expiresAt: 0, wanted: merged, byId: new Map(), pending: pending, failedUntil: 0 });
+  try {
+    const byId = await pending;
+    const fresh = { expiresAt: Date.now() + IPTV_EPG_CACHE_MS, wanted: merged, byId: byId, pending: null, failedUntil: 0 };
+    const current = iptvXmltvCache.get(country);
+    // A newer fetch for the same country may have started while this one ran;
+    // never overwrite its in-flight entry with this smaller result.
+    if (!current || current.pending === pending || current.expiresAt <= Date.now()) iptvXmltvCache.set(country, fresh);
+    if (iptvXmltvCache.size > 16) {
+      for (const [key, value] of iptvXmltvCache) {
+        if (key !== country && (!value.pending || value.expiresAt <= Date.now())) iptvXmltvCache.delete(key);
+        if (iptvXmltvCache.size <= 16) break;
+      }
+    }
+    return fresh;
+  } catch (e) {
+    const current = iptvXmltvCache.get(country);
+    if (current && current.pending === pending) {
+      iptvXmltvCache.set(country, { expiresAt: 0, wanted: new Set(), byId: new Map(), pending: null, failedUntil: Date.now() + 10 * 60 * 1000 });
+    }
+    throw e;
+  }
+}
+
+function iptvXmltvPrograms(channel, limit, entry, now, minEnd) {
+  if (!entry) return [];
+  const rows = entry.byId.get(String(channel.epgId || '').toLowerCase()) || [];
+  const cutoff = minEnd == null ? now : minEnd;
+  return rows.filter(function (row) { return row.end > cutoff; }).slice(0, limit).map(function (row) {
+    return { title: row.title, description: row.description, start: row.start, end: row.end, now: row.start <= now && row.end > now };
+  });
+}
+
+// Provider EPG first; fall back to the XMLTV guide only for channels whose
+// provider lookup came back empty but that carry an epg_channel_id.
+async function iptvEpgForChannel(cfg, channel, limit) {
+  let providerError = null;
+  let items = [];
+  try {
+    items = await iptvShortEpg(cfg, channel.id, limit);
+  } catch (e) {
+    providerError = e;
+  }
+  if (items.length) return { items: items, source: 'provider' };
+  const country = iptvXmltvCountry(channel.epgId);
+  if (country) {
+    try {
+      const entry = await iptvXmltvEnsure(country, [String(channel.epgId).toLowerCase()]);
+      const now = Math.floor(Date.now() / 1000);
+      const fallback = iptvXmltvPrograms(channel, limit, entry, now);
+      if (fallback.length) return { items: fallback, source: 'xmltv' };
+    } catch (e) {
+      console.error('XMLTV guide fallback failed for ' + channel.epgId + ': ' + (e && e.message));
+    }
+  }
+  if (providerError) throw providerError;
+  return { items: [], source: 'none' };
+}
+
 async function iptvShortEpg(cfg, streamId, limit) {
   const key = String(streamId) + ':' + String(limit);
   const cached = iptvEpgCache.get(key);
@@ -2351,8 +2521,10 @@ app.get('/api/iptv/epg', async function (req, res) {
   if (!streamId) return res.status(400).json({ error: 'Invalid stream_id' });
   const limit = Math.max(1, Math.min(24, parseInt(req.query.limit, 10) || 10));
   try {
-    const items = await iptvShortEpg(cfg, streamId, limit);
-    res.set('Cache-Control', 'private, max-age=60').json({ streamId: streamId, items: items });
+    const channels = await iptvSearchCatalog(cfg, 'live');
+    const channel = channels.find(function (c) { return c.id === streamId; }) || { id: streamId, name: '', epgId: '' };
+    const result = await iptvEpgForChannel(cfg, channel, limit);
+    res.set('Cache-Control', 'private, max-age=60').json({ streamId: streamId, items: result.items, source: result.source });
   } catch (e) {
     res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load EPG' });
   }
@@ -2373,8 +2545,39 @@ app.get('/api/iptv/epg/grid', async function (req, res) {
       return { id: id, name: String(row.name || 'Live channel').slice(0, 240), logo: String(row.stream_icon || '').slice(0, 1000), epgId: String(row.epg_channel_id).slice(0, 200) };
     }).filter(Boolean);
     const page = candidates.slice(offset, offset + limit);
+    // Group every candidate by XMLTV country once, then prefetch the countries
+    // needed by this page in parallel. Later pages and refreshes reuse the
+    // cached guide, so each country file is downloaded at most every few hours.
+    const wantedByCountry = {};
+    for (const channel of candidates) {
+      const country = iptvXmltvCountry(channel.epgId);
+      if (!country) continue;
+      if (!wantedByCountry[country]) wantedByCountry[country] = new Set();
+      wantedByCountry[country].add(String(channel.epgId).toLowerCase());
+    }
+    const pageCountries = new Set();
+    for (const channel of page) {
+      const country = iptvXmltvCountry(channel.epgId);
+      if (country) pageCountries.add(country);
+    }
+    await Promise.allSettled(Array.from(pageCountries).map(function (country) {
+      return iptvXmltvEnsure(country, wantedByCountry[country]);
+    }));
     const checked = await mapLimit(page, 6, async function (channel) {
-      const programs = await iptvShortEpg(cfg, channel.id, 12);
+      let programs = [];
+      try {
+        programs = await iptvShortEpg(cfg, channel.id, 12);
+      } catch (e) {
+        programs = [];
+      }
+      if (!programs.length) {
+        const country = iptvXmltvCountry(channel.epgId);
+        const entry = country ? iptvXmltvCache.get(country) : null;
+        const now = Math.floor(Date.now() / 1000);
+        // The guide timeline starts one hour in the past, so keep programmes
+        // from that point onward; the client clips anything older.
+        programs = iptvXmltvPrograms(channel, 12, entry, now, now - 3600);
+      }
       return programs.length ? Object.assign({}, channel, { programs: programs }) : null;
     });
     const channels = checked.filter(Boolean);
