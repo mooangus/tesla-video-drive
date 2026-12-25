@@ -176,7 +176,9 @@
       var pts = 0;
       if (d[start+7] & 0x80) {
         var b = start + 9;
-        pts = ((d[b] & 0x0e) << 29) | (d[b+1] << 22) | ((d[b+2] & 0xfe) << 14) | (d[b+3] << 7) | ((d[b+4] & 0xfe) >> 1);
+        // PTS: 3 bits, then 8, 7, 8, 7 bits; avoid 32-bit shift overflow with multiplication
+        pts = ((d[b] & 0x0e) >> 1) * 1073741824 + d[b+1] * 4194304 +
+              ((d[b+2] & 0xfe) >> 1) * 32768 + d[b+3] * 128 + ((d[b+4] & 0xfe) >> 1);
       }
       var payloadLen = pesLen > 0 ? pesLen - 3 - hlen : -1;
       pesByPid[pid] = { buf: new Uint8Array(8192), used: 0, total: 0, need: payloadLen, pts: pts };
@@ -185,26 +187,34 @@
     }
 
     function parsePat(d, off) {
-      if (d[off] !== 0) return;
+      // off points at payload start; first byte is the pointer_field (PUSI)
+      var ptr = d[off];
+      off = off + 1 + ptr;
+      if (d[off] !== 0x00) return;          // PAT table_id = 0
       var secLen = ((d[off+1] & 0x0f) << 8) | d[off+2];
       var end = off + 3 + secLen - 4;
-      for (var k = off; k < end; k += 4) {
+      // 8-byte section header precedes program entries
+      for (var k = off + 8; k + 4 <= end; k += 4) {
         var prog = (d[k] << 8) | d[k+1];
-        if (prog === 0) { pmtPid = ((d[k+2] & 0x1f) << 8) | d[k+3]; }
+        if (prog !== 0) { pmtPid = ((d[k+2] & 0x1f) << 8) | d[k+3]; break; }
       }
     }
 
     function parsePmt(d, off) {
-      if (d[off] !== 0) return;
+      // off points at payload start; first byte is the pointer_field (PSI)
+      var ptr = d[off];
+      off = off + 1 + ptr;
+      if (d[off] !== 0x02) return;         // PMT table_id = 2
       var secLen = ((d[off+1] & 0x0f) << 8) | d[off+2];
       var end = off + 3 + secLen - 4;
-      var pil = ((d[off+13] & 0x0f) << 8) | d[off+14];
-      var esStart = off + 15 + pil;
+      // stream_length(2) + program_loop_length(2) + version/current_next(1) + section_number(1) + last_section_number(1) + PCR_PID(2) + program_info_length(2) = 12 bytes header before entries
+      var pil = ((d[off+10] & 0x0f) << 8) | d[off+11];
+      var esStart = off + 12 + pil;
       for (var k = esStart; k + 5 <= end; ) {
         var type = d[k];
         var pid = ((d[k+1] & 0x1f) << 8) | d[k+2];
-        if (type === 0x1b || type === 0x36) videoPid = pid;
-        else if (type === 0x0f || type === 0x15) audioPid = pid;
+        if (type === 0x1b || type === 0x24 || type === 0x36) videoPid = pid;
+        else if (type === 0x0f || type === 0x15 || type === 0x03) audioPid = pid;
         var esil = ((d[k+3] & 0x0f) << 8) | d[k+4];
         k += 5 + esil;
       }
@@ -230,11 +240,11 @@
           var off = 4;
           if (afc & 2) off += 1 + p[4];
           if (afc & 1) {
-            if (pid === 0 && pusi) { parsePat(p, off + 1); i += 188; continue; }
-            if (pid === pmtPid && pusi) { parsePmt(p, off + 1); i += 188; continue; }
+            if (pid === 0 && pusi) { parsePat(p, off); i += 188; continue; }
+            if (pid === pmtPid && pusi) { parsePmt(p, off); i += 188; continue; }
             if (pid === videoPid || pid === audioPid) {
-              if (pusi) startPes(pid, p, off + 1);
-              else if (pesByPid[pid]) appendPes(pid, p, off + 1);
+              if (pusi) startPes(pid, p, off);
+              else if (pesByPid[pid]) appendPes(pid, p, off);
             }
           }
           i += 188;
