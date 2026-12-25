@@ -61,7 +61,7 @@
     var canvas = opts.canvas;
     if (!canvas || !canvas.getContext) { return createStreamPlayer(opts); }
     var ctx = canvas.getContext('2d');
-    var H264_CODEC = 'avc1.42001e';  // H.264 High profile, level 30 (0x1e)
+    var H264_CODEC = 'avc1.64001f';  // H.264 High profile (libx264 default), level 3.1
     var H265_CODEC = 'hev1.1.6.L93.B0';
     var volume = typeof opts.volume === 'number' ? opts.volume : 1;
 
@@ -139,6 +139,8 @@
     var audioType = -1;
     var pesByPid = {};
     var gotKey = false;
+    var videoResets = 0;
+    var audioResets = 0;
 
     function ptsToUs(pts) {
       return Math.round((pts || 0) * 1000000 / 90000);
@@ -209,14 +211,22 @@
       if (!p) return;
       if (pid === videoPid) {
         if (!videoDecoder) { delete pesByPid[pid]; return; }
-        var isKey = opts.codec === 'h264' ? isAvcKey(p.buf) : isHevcKey(p.buf);
+        // Feed exactly the PES payload, not the full backing allocation.
+        var view = p.buf.subarray(0, p.used);
+        var isKey = opts.codec === 'h264' ? isAvcKey(view) : isHevcKey(view);
         if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
-        if (isKey) gotKey = true;
+        if (!isKey && (videoDecoder.decodeQueueSize | 0) > 60) {
+          // Decoder fell >2.5s behind (slow CPU): skip ahead to the next
+          // keyframe instead of letting the backlog grow without bound.
+          delete pesByPid[pid];
+          return;
+        }
+        if (isKey) { gotKey = true; videoResets = 0; }
         try {
           var chunk = new root.EncodedVideoChunk({
             type: isKey ? 'key' : 'delta',
             timestamp: ptsToUs(p.pts),
-            data: p.buf.buffer ? p.buf : new Uint8Array(p.buf)
+            data: view
           });
           videoDecoder.decode(chunk).catch(function () {});
           if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
@@ -303,6 +313,11 @@
 
     var raw = new root.WebSocket(opts.url);
     raw.binaryType = 'arraybuffer';
+    // WebSocket messages can split a 188-byte TS packet in half. Buffer the
+    // trailing partial packet and prepend it to the next message; dropping it
+    // would corrupt every PES crossing a message boundary, which eventually
+    // wedges the VideoDecoder (video plays a couple of seconds, then freezes).
+    var tsCarry = null;
     raw.onmessage = function (ev) {
       if (typeof ev.data === 'string') {
         if (opts.onMessage) { try { opts.onMessage(JSON.parse(ev.data)); } catch (e) {} }
@@ -310,7 +325,14 @@
       }
       var buf = ev.data;
       if (!buf) return;
-      var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      var incoming = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      var bytes = incoming;
+      if (tsCarry && tsCarry.length) {
+        bytes = new Uint8Array(tsCarry.length + incoming.length);
+        bytes.set(tsCarry, 0);
+        bytes.set(incoming, tsCarry.length);
+      }
+      tsCarry = null;
       var i = 0;
       while (i + 188 <= bytes.length) {
         if (bytes[i] === 0x47) {
@@ -331,6 +353,7 @@
           i += 188;
         } else { i++; }
       }
+      if (i < bytes.length) tsCarry = bytes.slice(i);
     };
     raw.onopen = function () {};
     raw.onerror = function () { if (opts.onAudioBlocked) opts.onAudioBlocked(); };
@@ -373,6 +396,13 @@
           },
           error: function (e) {
             try { opts.onMessage({ type: 'error', message: 'VideoDecoder: ' + e.message }); } catch (err) {}
+            // A decode error closes the decoder and would freeze video
+            // forever. Reconfigure it and wait for the next keyframe
+            // (x264/x265 repeat their parameter sets before each IDR).
+            if (videoResets >= 5) return;
+            videoResets++;
+            gotKey = false;
+            try { videoDecoder.configure({ codec: VID_CODEC }); } catch (e2) {}
           }
         });
         videoDecoder.configure({ codec: VID_CODEC });
@@ -383,7 +413,13 @@
             sampleRate: 44100,
             numberOfChannels: 2,
             output: function (ad) { playAudioData(ad); try { ad.close(); } catch (e) {} },
-            error: function () {}
+            error: function () {
+              if (audioResets >= 3) return;
+              audioResets++;
+              try {
+                audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
+              } catch (e) {}
+            }
           });
           // AudioSpecificConfig for AAC-LC 44100 stereo: 0x12 0x10
           audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });

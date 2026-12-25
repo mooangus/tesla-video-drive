@@ -2710,6 +2710,9 @@ function h265VideoArgs(rate, scale, audioInput) {
     '-c:v', 'libx265',
     '-preset', 'veryfast',
     '-tune', 'zerolatency',
+    // Repeat VPS/SPS/PPS before each keyframe so a decoder that resets on an
+    // error can resync at the next IDR instead of freezing forever.
+    '-x265-params', 'repeat-headers=1',
     '-pix_fmt', 'yuv420p',
     '-b:v', rate.bitrate,
     '-maxrate', rate.maxrate,
@@ -3121,6 +3124,8 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     attempt = a;
     let errText = '';
 
+    let tsMode = null;
+    let tsTail = null;
     ffmpeg.stdout.on('data', function (chunk) {
       if (closed || attempt !== a) return;
       if (!a.started) {
@@ -3129,7 +3134,16 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         sendJson(ws, { type: 'offset', offset: from });
         sendJson(ws, { type: 'status', message: 'Streaming' });
       }
-      safeSend(ws, chunk);
+      // Send only whole 188-byte MPEG-TS packets: a WebSocket message boundary
+      // that splits a packet corrupts the client-side TS demux (it assumes
+      // packets start at message boundaries), which eventually wedges the
+      // WebCodecs decoder. Non-TS output passes through untouched.
+      if (tsMode === null) tsMode = chunk.length && chunk[0] === 0x47 ? 'ts' : 'raw';
+      if (tsMode === 'raw') { safeSend(ws, chunk); return; }
+      const buf = tsTail && tsTail.length ? Buffer.concat([tsTail, chunk]) : chunk;
+      const whole = buf.length - (buf.length % 188);
+      if (whole > 0) safeSend(ws, buf.subarray(0, whole));
+      tsTail = whole < buf.length ? Buffer.from(buf.subarray(whole)) : null;
     });
     ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
     ffmpeg.on('error', function (e) {
