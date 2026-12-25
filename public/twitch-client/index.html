@@ -379,6 +379,10 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
                   <option value="720">720p</option>
                   <option value="1080">1080p</option>
                 </select></label>
+                <label class="qwrap" title="Video format"><span class="ic" data-icon="settings"></span><select id="format" aria-label="Video format">
+                  <option value="mpeg1" selected>MPEG-1 (JSMpeg)</option>
+                  <option value="h265">H.265 (WebCodecs)</option>
+                </select></label>
                 <button class="pbtn" id="fsBtn" type="button" title="Fullscreen" aria-label="Fullscreen"><span class="ic i-on" data-icon="fullscreen"></span><span class="ic i-off" data-icon="fullscreenExit"></span></button>
               </div>
             </div>
@@ -431,6 +435,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   var overlay = $('overlay'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
   var fpsEl = $('fps'), hudState = $('hudState'), ptLabel = $('ptLabel');
   var qualitySel = $('quality'), vol = $('vol');
+  var formatSel = $('format'), format = lsGet('tc_format', 'mpeg1');
+  if (['mpeg1', 'h265'].indexOf(format) < 0) format = 'mpeg1';
+  formatSel.value = format;
   var gridEl = $('grid'), grid2El = $('grid2'), chipsEl = $('chips'), qInput = $('q');
   var playerBox = $('playerBox');
   var DEFAULT_TITLE = 'Twitch \u2014 Tesla Video Drive';
@@ -1635,7 +1642,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (session !== s || s.launched || s.ended) return;
     s.launched = true;
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?channel=' + encodeURIComponent(s.channel.login) + '&quality=' + quality;
+      '/ws/mpeg1?channel=' + encodeURIComponent(s.channel.login) + '&quality=' + quality + '&codec=' + encodeURIComponent(format);
     setOverlay('Buffering ' + (s.channel.displayName || s.channel.login) + '\u2026', true);
     setPStatus('Resolving stream\u2026');
     try {
@@ -1643,6 +1650,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
         url: wsUrl,
         canvas: canvas,
         volume: (parseInt(vol.value, 10) || 0) / 100,
+        codec: format,
         onVideoDecode: function () { onVideoFrame(s); },
         onMessage: function (m) {
           if (session !== s || !m) return;
@@ -1802,6 +1810,12 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     quality = parseInt(this.value, 10) || 720;
     lsSet('tc_quality', String(quality));
     toast('Quality: ' + quality + 'p');
+    if (current && !$('playerView').hidden) startPlayback(current);
+  };
+  formatSel.onchange = function () {
+    format = this.value === 'h265' ? 'h265' : 'mpeg1';
+    lsSet('tc_format', String(format));
+    toast('Format: ' + (format === 'h265' ? 'H.265 (WebCodecs)' : 'MPEG-1 (JSMpeg)'));
     if (current && !$('playerView').hidden) startPlayback(current);
   };
   $('soundBtn').onclick = function () {

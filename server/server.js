@@ -3025,10 +3025,11 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
 // them into one MPEG1-TS (MPEG1 video + MP2 audio). The browser gets a single
 // canvas/audio stream and JSMpeg keeps A/V in sync from one clock.
 // ============================================================
-async function streamYouTube(ws, videoId, quality, startAt, live) {
+async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
   const rate = scaleBitrate(scale);
+  codec = codec === 'h265' ? 'h265' : 'mpeg1';
   live = !!live;
   const requestedStart = live ? 0 : parseStart(startAt);
 
@@ -3084,7 +3085,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live) {
     }
     addInput(info.video.url);
     if (info.audio) addInput(info.audio.url);
-    args.push.apply(args, mpeg1StreamArgs(rate, scale, info.audio ? 1 : 0));
+    args.push.apply(args, videoEncodeArgs(rate, scale, codec, info.audio ? 1 : 0));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     const a = { ffmpeg: ffmpeg, from: from, started: false };
@@ -3188,7 +3189,7 @@ wss.on('connection', function (ws, req) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1');
+    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1', codec);
     return;
   }
 

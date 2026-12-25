@@ -365,6 +365,10 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
                   <option value="720">720p</option>
                   <option value="1080">1080p</option>
                 </select></label>
+                <label class="qwrap" title="Video format"><span class="ic" data-icon="settings"></span><select id="format" aria-label="Video format">
+                  <option value="mpeg1" selected>MPEG-1 (JSMpeg)</option>
+                  <option value="h265">H.265 (WebCodecs)</option>
+                </select></label>
                 <button class="pbtn" id="fsBtn" type="button" title="Fullscreen" aria-label="Fullscreen"><span class="ic i-on" data-icon="fullscreen"></span><span class="ic i-off" data-icon="fullscreenExit"></span></button>
               </div>
             </div>
@@ -416,6 +420,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   var overlay = $('overlay'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
   var fpsEl = $('fps'), hudState = $('hudState');
   var qualitySel = $('quality'), vol = $('vol');
+  var formatSel = $('format'), format = lsGet('yt_format', 'mpeg1');
+  if (['mpeg1', 'h265'].indexOf(format) < 0) format = 'mpeg1';
+  formatSel.value = format;
   var gridEl = $('grid'), chipsEl = $('chips'), qInput = $('q');
   var playerBox = $('playerBox');
   var DEFAULT_TITLE = 'YouTube \u2014 Tesla Video Drive';
@@ -1789,13 +1796,14 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     hudState.textContent = video.id;
 
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality +
+      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality + '&codec=' + encodeURIComponent(format) +
       (video.live ? '&live=1' : (start > 0 ? '&start=' + start : ''));
     try {
       s.player = TVDMedia.createStreamPlayer({
         url: wsUrl,
         canvas: canvas,
         volume: (parseInt(vol.value, 10) || 0) / 100,
+        codec: format,
         onVideoDecode: function () { onVideoFrame(s); },
         onMessage: function (m) {
           if (session !== s || !m) return;
@@ -2069,6 +2077,18 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   qualitySel.onchange = function () {
     quality = parseInt(this.value, 10) || 720;
     lsSet('yt_quality', String(quality));
+    if (current) {
+      renderNowPlaying(current);
+      if (session) {
+        var at = 0;
+        if (!current.live && session.started) { var a = absTime(session); if (a != null && a > 3) at = Math.floor(a); }
+        startPlayback(current, at);
+      }
+    }
+  };
+  formatSel.onchange = function () {
+    format = this.value === 'h265' ? 'h265' : 'mpeg1';
+    lsSet('yt_format', String(format));
     if (current) {
       renderNowPlaying(current);
       if (session) {
