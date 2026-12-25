@@ -143,13 +143,15 @@ test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with 
   assert.match(ff3[3], /fps=23,scale=854:480/);
 });
 
-test('Twitch live stream muxes MPEG-1 video + MP2 audio without forced realtime or tiny-probe settings', async () => {
+test('Twitch live stream muxes MPEG-1 video + MP2 audio without input reconnect loops or forced realtime', async () => {
   const video = await runVideoWs(wsBase + '/ws/mpeg1?channel=cliptest&quality=480');
   assert.equal(video.closed, true, JSON.stringify(video));
   assert.equal(Buffer.concat(video.binaries).toString(), 'FAKE-MEDIA');
   const ff = logLines(ffLog);
   const args = ff[ff.length - 1];
   assert.ok(!/(^| )-re( |$)/.test(args), 'live Twitch stream must not be throttled with -re');
+  assert.ok(!args.includes('-reconnect') && !args.includes('-reconnect_at_eof'), 'Twitch HLS is not a file/EOF reconnect source');
+  assert.match(args, /-rw_timeout 15000000/);
   assert.ok(!args.includes('nobuffer') && !args.includes('low_delay'), 'use normal Twitch input probing/buffering');
   assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
   assert.match(args, /-b:v 1000k/);

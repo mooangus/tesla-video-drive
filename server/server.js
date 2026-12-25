@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { execFile, spawn } = require('child_process');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
+const { createStreamPacer } = require('./stream-pacer');
 
 // Load `.env` from the repo root when present, without overriding variables
 // already set in the process environment (works on Node 18+ with `npm start`).
@@ -2496,6 +2497,7 @@ function createMpeg1Job(key, source, scale) {
   const rate = scaleBitrate(scale);
   const procs = [];
   const timers = [];
+  let pacer = null;
   let stopped = false;
   const job = { key: key, subs: new Set(), status: '', stop: stop };
 
@@ -2508,6 +2510,7 @@ function createMpeg1Job(key, source, scale) {
     if (stopped) return;
     stopped = true;
     timers.forEach(clearTimeout);
+    if (pacer) { pacer.stop(); pacer = null; }
     procs.forEach(function (p) { killProc(p); });
     if (mpeg1Hub.get(key) === job) mpeg1Hub.delete(key);
     activeJobs.delete(job);
@@ -2529,18 +2532,29 @@ function createMpeg1Job(key, source, scale) {
     if (stopped) return;
     setStatus('Starting MPEG1 stream...');
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
-    // VOD files must be paced for the browser clock; live inputs are already
-    // network-paced and should not receive -re.
-    if (source.realtime) args.push('-re');
+    // Live provider streams keep input pacing. Other hub sources (Twitch HLS,
+    // IPTV VOD/series) are paced by the output pacer below: input `-re` stalls
+    // when the remote/HLS connection hiccups, while the pacer can read ahead
+    // into its buffer and release PES frames at real-time PTS.
+    if (source.live) args.push('-re');
     if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs(5));
-    else if (source.type === 'twitch') args.push.apply(args, liveInputArgs(30));
+    else if (source.type === 'twitch') args.push('-rw_timeout', '15000000');
     args.push('-i', streamUrl);
     args.push.apply(args, mpeg1StreamArgs(rate, scale));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
+    pacer = createStreamPacer({
+      send: function (data) {
+        if (stopped) return;
+        for (const sub of job.subs) safeSend(sub.ws, data);
+      },
+      pause: function () { try { ffmpeg.stdout.pause(); } catch (e) {} },
+      resume: function () { try { ffmpeg.stdout.resume(); } catch (e) {} },
+    });
     ffmpeg.stdout.on('data', function (chunk) {
       if (stopped) return;
-      for (const sub of job.subs) safeSend(sub.ws, chunk);
+      if (pacer) pacer.write(chunk);
+      else for (const sub of job.subs) safeSend(sub.ws, chunk);
     });
     ffmpeg.stderr.on('data', function () {});
     ffmpeg.on('error', function (e) {
@@ -2562,9 +2576,20 @@ function createMpeg1Job(key, source, scale) {
         for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
         return;
       }
-      stop();
-      if (code !== 0) broadcastObj({ type: 'status', message: 'Stream ended (code ' + code + ')' });
-      for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
+      function finishClose() {
+        if (stopped) return;
+        stop();
+        if (code !== 0) broadcastObj({ type: 'status', message: 'Stream ended (code ' + code + ')' });
+        for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
+      }
+      const isLiveSource = source.live || source.type === 'twitch' || source.type === 'url';
+      // Let a finished VOD drain its small pacer queue at playback speed before
+      // closing the socket; live streams close immediately to reconnect.
+      if (pacer && !isLiveSource) {
+        pacer.end(finishClose);
+        return;
+      }
+      finishClose();
     });
   }
 

@@ -170,7 +170,7 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   assert.ok(!JSON.stringify(d).includes('test-password'));
 });
 
-test('IPTV playback uses opaque client tokens and one muxed MPEG-TS/WebSocket flow', async () => {
+test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSocket flow', async () => {
   let r = await fetch(base + '/api/iptv/play?type=live&id=123', { method: 'POST' });
   assert.equal(r.status, 200);
   const live = await r.json();
@@ -185,7 +185,7 @@ test('IPTV playback uses opaque client tokens and one muxed MPEG-TS/WebSocket fl
   assert.match(args, /streams\.provider\.test:8090\/live\/test-user\/test-password\/123\.ts/);
   assert.match(args, /-rw_timeout 15000000/);
   assert.ok(!/(^| )-reconnect( |$)/.test(args), 'live IPTV must not auto-reconnect (it loops provider content)');
-  assert.ok(!/(^| )-re( |$)/.test(args), 'live IPTV must not be rate-throttled');
+  assert.match(args, /(^| )-re( |$)/, 'live IPTV input is paced and the output pacer smooths delivery');
   assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
   assert.match(args, /-c:a mp2 -b:a 128k -ar 44100 -ac 2/);
   assert.match(args, /-f mpegts/);
@@ -201,7 +201,7 @@ test('IPTV playback uses opaque client tokens and one muxed MPEG-TS/WebSocket fl
   assert.equal(ff.length, liveCount + 1, 'each playback should use one shared ffmpeg job, not separate audio/video pipes');
   args = ff[ff.length - 1];
   assert.match(args, /streams\.provider\.test:8090\/movie\/test-user\/test-password\/456\.m3u8/);
-  assert.match(args, /(^| )-re( |$)/, 'VOD should be paced for playback');
+  assert.ok(!/(^| )-re( |$)/.test(args), 'IPTV VOD reads ahead into the output pacer instead of stalling on input -re');
   assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
   assert.match(args, /-c:a mp2/);
 });
