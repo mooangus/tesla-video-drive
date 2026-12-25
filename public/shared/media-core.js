@@ -130,21 +130,31 @@
     }
 
     function flushPes(pid) {
-      if (!pesByPid[pid]) return;
       var p = pesByPid[pid];
-      if (!videoDecoder) { delete pesByPid[pid]; return; }
+      if (!p || p.used === 0) { delete pesByPid[pid]; return; }
+      var data = p.buf.subarray(0, p.used);
+      var ts = ptsToUs(p.pts);
       if (pid === videoPid) {
-        var isKey = isHevcKey(p.buf);
+        if (!videoDecoder) { delete pesByPid[pid]; return; }
+        var isKey = isHevcKey(data);
         if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
         if (isKey) gotKey = true;
         try {
-          var chunk = new root.EncodedVideoChunk({
+          videoDecoder.decode(new root.EncodedVideoChunk({
             type: isKey ? 'key' : 'delta',
-            timestamp: ptsToUs(p.pts),
-            data: p.buf.buffer ? p.buf : new Uint8Array(p.buf)
-          });
-          videoDecoder.decode(chunk).catch(function () {});
+            timestamp: ts,
+            data: data
+          })).catch(function () {});
           if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
+        } catch (e) {}
+      } else if (pid === audioPid) {
+        if (!audioDecoder) return; // No AudioDecoder available
+        try {
+          audioDecoder.decode(new root.EncodedAudioChunk({
+            type: 'key',
+            timestamp: ts,
+            data: data
+          })).catch(function () {});
         } catch (e) {}
       }
       delete pesByPid[pid];
@@ -292,13 +302,17 @@
           }
         });
         videoDecoder.configure({ codec: H265_CODEC });
-        audioDecoder = new root.AudioDecoder({
-          codec: 'mp4a.40.2',
-          sampleRate: 44100,
-          numberOfChannels: 2,
-          output: function (ad) { playAudioData(ad); try { ad.close(); } catch (e) {} },
-          error: function () {}
-        });
+        // Audio is optional: a browser without AudioDecoder still gets video.
+        try {
+          audioDecoder = new root.AudioDecoder({
+            codec: 'mp4a.40.2',
+            sampleRate: 44100,
+            numberOfChannels: 2,
+            output: function (ad) { playAudioData(ad); try { ad.close(); } catch (e) {} },
+            error: function () {}
+          });
+          audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2 });
+        } catch (e2) { audioDecoder = null; }
       }).catch(function () { fallbackToJsmpeg(); });
     } catch (e) { fallbackToJsmpeg(); }
 
