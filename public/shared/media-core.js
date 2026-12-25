@@ -131,32 +131,20 @@
 
     function flushPes(pid) {
       var p = pesByPid[pid];
-      if (!p || p.used === 0) { delete pesByPid[pid]; return; }
-      var data = p.buf.subarray(0, p.used);
-      var ts = ptsToUs(p.pts);
-      if (pid === videoPid) {
-        if (!videoDecoder) { delete pesByPid[pid]; return; }
-        var isKey = isHevcKey(data);
-        if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
-        if (isKey) gotKey = true;
-        try {
-          videoDecoder.decode(new root.EncodedVideoChunk({
-            type: isKey ? 'key' : 'delta',
-            timestamp: ts,
-            data: data
-          })).catch(function () {});
-          if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
-        } catch (e) {}
-      } else if (pid === audioPid) {
-        if (!audioDecoder) return; // No AudioDecoder available
-        try {
-          audioDecoder.decode(new root.EncodedAudioChunk({
-            type: 'key',
-            timestamp: ts,
-            data: data
-          })).catch(function () {});
-        } catch (e) {}
-      }
+      if (!p) return;
+      if (!videoDecoder) { delete pesByPid[pid]; return; }
+      var isKey = isHevcKey(p.buf);
+      if (!isKey && !gotKey) { delete pesByPid[pid]; return; }
+      if (isKey) gotKey = true;
+      try {
+        var chunk = new root.EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: ptsToUs(p.pts),
+          data: p.buf.buffer ? p.buf : new Uint8Array(p.buf)
+        });
+        videoDecoder.decode(chunk).catch(function () {});
+        if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
+      } catch (e) {}
       delete pesByPid[pid];
     }
 
