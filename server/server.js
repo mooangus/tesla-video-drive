@@ -2616,6 +2616,8 @@ app.post('/api/iptv/play', function (req, res) {
   if (!cfg) return;
   const type = iptvType(String(req.query.type || ''));
   const id = iptvId(req.query.id);
+  const codec = String(req.query.codec || 'mpeg1');
+  if (codec !== 'mpeg1' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use mpeg1 or h265' });
   if (!type || !id) return res.status(400).json({ error: 'type and numeric id are required' });
   const url = iptvStreamUrl(cfg, type, id, String(req.query.extension || 'mp4'));
   if (!iptvStreamUrlIsValid(url)) return res.status(400).json({ error: 'The configured stream host does not match the IPTV provider' });
@@ -2623,8 +2625,8 @@ app.post('/api/iptv/play', function (req, res) {
   iptvMediaSessions.forEach(function (session, token) { if (!session || session.expiresAt <= now) iptvMediaSessions.delete(token); });
   while (iptvMediaSessions.size >= 3000) iptvMediaSessions.delete(iptvMediaSessions.keys().next().value);
   const token = crypto.randomBytes(24).toString('hex');
-  iptvMediaSessions.set(token, { url: url, type: type, expiresAt: now + 8 * 60 * 60 * 1000 });
-  res.set('Cache-Control', 'no-store').json({ token: token, type: type, expiresIn: 8 * 60 * 60 });
+  iptvMediaSessions.set(token, { url: url, type: type, codec: codec, expiresAt: now + 8 * 60 * 60 * 1000 });
+  res.set('Cache-Control', 'no-store').json({ token: token, type: type, codec: codec, expiresIn: 8 * 60 * 60 });
 });
 
 // ============================================================
@@ -2654,6 +2656,14 @@ function parseStart(v) {
 }
 
 const AUDIO_FILTER = 'alimiter=limit=0.65:level=false:latency=true';
+
+// Check if /dev/dri/renderD128 exists (true on hosts with AMD GPU / VAAPI)
+const hevcVaapiDeviceExists = fs.existsSync('/dev/dri/renderD128');
+
+function hevcVaapiEncoderArgs(rate, scale) {
+  // No VAAPI encoder found or the renderD128 device does not exist -> fall back to libx265 software encoding
+  return h265VideoArgs(rate, scale);
+}
 
 function scaleBitrate(scale) {
   if (scale.endsWith('360')) return { bitrate: '700k', maxrate: '900k', bufsize: '1400k' };
@@ -2691,6 +2701,38 @@ function mpeg1StreamArgs(rate, scale, audioInput) {
   ];
 }
 
+function h265VideoArgs(rate, scale, audioInput) {
+  audioInput = audioInput || 0;
+  const height = parseInt(String(scale).split(':')[1], 10) || 720;
+  return [
+    '-map', '0:v:0',
+    '-map', audioInput + ':a:0?',
+    '-c:v', 'libx265',
+    '-preset', 'veryfast',
+    '-tune', 'zerolatency',
+    '-pix_fmt', 'yuv420p',
+    '-b:v', rate.bitrate,
+    '-maxrate', rate.maxrate,
+    '-bufsize', rate.bufsize,
+    '-g', '60',
+    '-keyint_min', '60',
+    '-sc_threshold', '0',
+    '-bf', '0',
+    '-threads', '2',
+    '-vf', 'fps=23,scale=' + scale + ':flags=fast_bilinear',
+    '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-af', AUDIO_FILTER,
+    '-f', 'mpegts',
+    '-muxdelay', '0.1', '-muxpreload', '0',
+    '-',
+  ];
+}
+
+// Video encode args selector: choose the right codec args based on source.codec
+function videoEncodeArgs(rate, scale, codec, audioInput) {
+  if (codec === 'h265') return h265VideoArgs(rate, scale, audioInput);
+  return mpeg1StreamArgs(rate, scale, audioInput);
+}
+
 // One ffmpeg transcode is shared by every WebSocket viewer of the same
 // Twitch channel (or direct URL) + scale. The job lives until the last
 // subscriber disconnects, then all its processes are killed.
@@ -2698,11 +2740,12 @@ const mpeg1Hub = new Map();
 
 function createMpeg1Job(key, source, scale) {
   const rate = scaleBitrate(scale);
+  const codec = source.codec || 'mpeg1';
   const procs = [];
   const timers = [];
   let pacer = null;
   let stopped = false;
-  const job = { key: key, subs: new Set(), status: '', stop: stop };
+  const job = { key: key, subs: new Set(), status: '', stop: stop, codec: codec };
 
   function broadcastObj(obj) {
     const str = JSON.stringify(obj);
@@ -2743,7 +2786,7 @@ function createMpeg1Job(key, source, scale) {
     if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs(5));
     else if (source.type === 'twitch') args.push('-rw_timeout', '15000000');
     args.push('-i', streamUrl);
-    args.push.apply(args, mpeg1StreamArgs(rate, scale));
+    args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     pacer = createStreamPacer({
@@ -2832,9 +2875,11 @@ function createMpeg1Job(key, source, scale) {
 }
 
 function subscribeMpeg1(ws, source, scale) {
+  const codec = source.codec === 'h265' ? 'h265' : 'mpeg1';
+  source.codec = codec;
   const key = source.type === 'url' || source.type === 'iptv'
-    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale)
-    : ('twitch:' + source.channel + '|' + scale);
+    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec)
+    : ('twitch:' + source.channel + '|' + scale + '|' + codec);
   let job = mpeg1Hub.get(key);
   if (!job) {
     if (!capacityAvailable()) {
@@ -2860,7 +2905,7 @@ function subscribeMpeg1(ws, source, scale) {
   ws.on('error', detach);
 }
 
-function streamMpeg1(ws, channelOrUrl, scale) {
+function streamMpeg1(ws, channelOrUrl, scale, codec) {
   scale = scale || '1280:720';
   if (/^https?:\/\//i.test(channelOrUrl)) {
     if (!isAllowedStreamUrl(channelOrUrl)) {
@@ -2868,7 +2913,7 @@ function streamMpeg1(ws, channelOrUrl, scale) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl }, scale);
+    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl, codec: codec }, scale);
     return;
   }
   if (channelOrUrl.indexOf('://') >= 0) {
@@ -2882,10 +2927,10 @@ function streamMpeg1(ws, channelOrUrl, scale) {
     try { ws.close(); } catch (e) {}
     return;
   }
-  subscribeMpeg1(ws, { type: 'twitch', channel: channel }, scale);
+  subscribeMpeg1(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
 }
 
-function streamIptvMpeg1(ws, token, scale) {
+function streamIptvMpeg1(ws, token, scale, codec) {
   const session = iptvPlaybackSession(token);
   if (!session || !iptvStreamUrlIsValid(session.url)) {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
@@ -2896,6 +2941,7 @@ function streamIptvMpeg1(ws, token, scale) {
     type: 'iptv', url: session.url,
     live: session.type === 'live',
     realtime: session.type !== 'live',
+    codec: codec,
   }, scale || '1280:720');
 }
 
@@ -3128,9 +3174,11 @@ wss.on('connection', function (ws, req) {
   const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
+  const codec = String(url.searchParams.get('codec') || 'mpeg1');
+  if (codec !== 'mpeg1' && codec !== 'h265') return; // ignored invalid codec
 
   if (iptvToken) {
-    streamIptvMpeg1(ws, iptvToken, scale);
+    streamIptvMpeg1(ws, iptvToken, scale, codec);
     return;
   }
 
@@ -3150,7 +3198,7 @@ wss.on('connection', function (ws, req) {
     return;
   }
 
-  streamMpeg1(ws, channelOrUrl, scale);
+  streamMpeg1(ws, channelOrUrl, scale, codec);
 });
 
 // ============================================================

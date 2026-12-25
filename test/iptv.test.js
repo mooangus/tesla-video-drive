@@ -248,3 +248,31 @@ test('IPTV routes validate identifiers and deny malformed playback grants', asyn
   r = await fetch(base + '/api/iptv/epg/grid?category_id=../../bad');
   assert.equal(r.status, 400);
 });
+
+test('IPTV /api/iptv/play accepts a codec parameter', async () => {
+  let r = await fetch(base + '/api/iptv/play?type=live&id=123&codec=h265', { method: 'POST' });
+  assert.equal(r.status, 200);
+  const live = await r.json();
+  assert.equal(live.codec, 'h265');
+  assert.ok(!JSON.stringify(live).includes('test-password'));
+});
+
+test('IPTV /api/iptv/play defaults to mpeg1 when no codec specified', async () => {
+  let r = await fetch(base + '/api/iptv/play?type=live&id=123', { method: 'POST' });
+  assert.equal(r.status, 200);
+  const live = await r.json();
+  assert.equal(live.codec, 'mpeg1');
+  assert.ok(!JSON.stringify(live).includes('test-password'));
+});
+
+test('IPTV WebSocket with codec=h265 produces libx265 args', async () => {
+  let r = await fetch(base + '/api/iptv/play?type=live&id=123&codec=h265', { method: 'POST' });
+  assert.equal(r.status, 200);
+  const live = await r.json();
+  const ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720&codec=h265');
+  assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
+  let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
+  let args = ff[ff.length - 1];
+  assert.match(args, /-c:v libx265/, 'H.265 WebSocket must use libx265 encoder');
+  assert.match(args, /-f mpegts/, 'must still produce MPEG-TS');
+});

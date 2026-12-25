@@ -59,6 +59,7 @@
         <button class="btn primary" id="soundBtn" hidden>Tap to enable sound</button>
         <input id="volume" type="range" min="0" max="100" value="90" aria-label="Volume">
         <select class="btn" id="quality" aria-label="Video quality"><option value="360">360p</option><option value="480">480p</option><option value="720" selected>720p</option><option value="1080">1080p</option></select>
+        <select class="btn" id="format" aria-label="Video format"><option value="mpeg1" selected>MPEG-1 (JSMpeg)</option><option value="h265">H.265 (WebCodecs)</option></select>
       </div>
       <div class="title" id="playerTitle"></div>
       <div class="playerInfo"><span id="playerChannel"></span><span id="playerMeta"></span><span id="playerStatus"></span></div>
@@ -76,7 +77,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0, epgCategory: '', epgOffset: 0, epgHasMore: false, epgChannels: [] };
   var current = null, mediaToken = '', player = null, watch = null, fpsCount = 0, lastFps = 0, toastTimer = null, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
-  var quality = $('quality'), volume = $('volume'), muted = false;
+  var quality = $('quality'), volume = $('volume'), muted = false, format = $('format');
   var LS_FAV = 'iptv_favorites', LS_RECENT = 'iptv_recent';
 
   function json(url, options) {
@@ -454,7 +455,7 @@
       reconnectTimer = setTimeout(function () { reconnectTimer = null; if (current === item && seq === playSeq) playItem(item, { keepAttempt: true }); }, delay);
     }
 
-    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720);
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (format.value || 'mpeg1');
     function onVideoFrame() {
       if (mediaToken !== id) return;
       if (Date.now() - openedAt > 5000) reconnectAttempt = 0;
@@ -491,6 +492,7 @@
         url: wsUrl,
         canvas: $('canvas'),
         volume: muted ? 0 : (parseInt(volume.value, 10) || 0) / 100,
+        codec: format.value,
         onVideoDecode: onVideoFrame,
         onMessage: onMessage,
         onAudioBlocked: onAudioBlocked,
@@ -529,6 +531,7 @@
   };
   volume.oninput = function () { muted = false; $('muteBtn').textContent = 'Mute'; applyVolume(); TVDMedia.resumeAudio(player); };
   quality.onchange = function () { if (current) playItem(current); };
+  format.onchange = function () { if (current) playItem(current); };
   $('moreBtn').onclick = function () { loadList(true); };
   $('guideMore').onclick = function () { loadGuide(true); };
   $('guideReload').onclick = function () { loadGuide(false); };

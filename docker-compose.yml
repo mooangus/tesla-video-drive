@@ -22,6 +22,10 @@ services:
       - tesla-reports:/app/probe-reports
       # Persists the optional YouTube OAuth token store (youtube-oauth.json)
       - tesla-oauth:/app/data
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "render"
 
 volumes:
   tesla-reports:
