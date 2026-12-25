@@ -75,9 +75,26 @@
     var audioGain = audioCtx.createGain();
     audioGain.gain.value = volume;
     audioGain.connect(audioCtx.destination);
-    var videoDecoder = new root.VideoDecoder({ codec: H265_CODEC });
-    var audioDecoder = new root.AudioDecoder({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2 });
-    // Render decoded frames to the canvas using 2D context.
+    var videoDecoder = new root.VideoDecoder({
+      codec: H265_CODEC,
+      output: function (frame) {
+        try { renderFrame(frame); } catch (e) {}
+        try { frame.close(); } catch (e) {}
+      },
+      error: function (e) {
+        try { opts.onMessage({ type: 'error', message: 'VideoDecoder: ' + e.message }); } catch (err) {}
+      }
+    });
+    var audioDecoder = new root.AudioDecoder({
+      codec: 'mp4a.40.2',
+      sampleRate: 44100,
+      numberOfChannels: 2,
+      output: function (ad) {
+        try { playAudioData(ad); } catch (e) {}
+        try { ad.close(); } catch (e) {}
+      },
+      error: function (e) {}
+    });
     function renderFrame(frame) {
       if (!frame || !ctx) return;
       var w = frame.displayWidth || frame.codedWidth || canvas.width || 1280;
@@ -85,8 +102,30 @@
       if (canvas.width !== w) canvas.width = w;
       if (canvas.height !== h) canvas.height = h;
       try { ctx.drawImage(frame, 0, 0, w, h); } catch (e) {}
+      if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
     }
-    videoDecoder.onframe = function (frame) { renderFrame(frame); };
+    // Schedule decoded AAC audio into the AudioContext via an AudioBuffer.
+    var audioCursor = 0;
+    function playAudioData(ad) {
+      if (!ad || audioCtx.state !== 'running') return;
+      var frames = ad.numberOfFrames;
+      if (!frames || frames <= 0) return;
+      var channels = ad.numberOfChannels || 1;
+      var rate = ad.sampleRate || 44100;
+      var buf;
+      try { buf = audioCtx.createBuffer(channels, frames, rate); } catch (e) { return; }
+      var tmp = new Float32Array(frames);
+      for (var ch = 0; ch < channels; ch++) {
+        try { ad.copyTo(tmp, ch); } catch (e) { continue; }
+        buf.getChannelData(ch).set(tmp);
+      }
+      var src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioGain);
+      var t = Math.max(audioCtx.currentTime, audioCursor);
+      try { src.start(t); } catch (e) {}
+      audioCursor = t + frames / rate;
+    }
     // Minimal MPEG-TS demux: discover PAT/PMT to locate the video PID and
     // feed video PES payloads to the VideoDecoder via EncodedVideoChunk.
     var pmtPid = -1;
