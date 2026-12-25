@@ -138,13 +138,17 @@
         var buf = audioCtx.createBuffer(2, frames, 44100);
         var channelData = buf.getChannelData(0);
         for (var i = 0; i < frames; i++) {
-          var s = (data[i * 4] | (data[i * 4 + 1] << 8)) / 32768.0;
-          channelData[i] = s;
+          // Read signed 16-bit little-endian, properly sign-extend
+          var raw = data[i * 4] | (data[i * 4 + 1] << 8);
+          if (raw >= 0x8000) raw -= 0x10000;
+          channelData[i] = raw / 32768.0;
         }
         channelData = buf.getChannelData(1);
         for (var i = 0; i < frames; i++) {
-          var s = (data[i * 4 + 2] | (data[i * 4 + 3] << 8)) / 32768.0;
-          channelData[i] = s;
+          // Read signed 16-bit little-endian, properly sign-extend
+          var raw = data[i * 4 + 2] | (data[i * 4 + 3] << 8);
+          if (raw >= 0x8000) raw -= 0x10000;
+          channelData[i] = raw / 32768.0;
         }
         var src = audioCtx.createBufferSource();
         src.buffer = buf;
