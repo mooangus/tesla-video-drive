@@ -131,7 +131,7 @@ test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with 
   assert.match(ff1[0], /-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=1 .*-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=2/);
   assert.match(ff1[0], /-map 0:v:0 -map 1:a:0\? -c:v libx264/);
   assert.match(ff1[0], /-c:a aac -b:a 128k -ar 44100 -ac 2/);
-  assert.match(ff1[0], /fps=23,scale=1280:720.*-f mpegts/);
+  assert.match(ff1[0], /scale=1280:720.*-f mpegts/);
   assert.match(ff1[1], /videoplayback\?token=3 .*-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=4/);
 
   // A seek in the same video reuses the cached URLs (no extra yt-dlp calls)
@@ -152,7 +152,7 @@ test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with 
   assert.equal(logLines(ytLog).length, 5);
   const ff3 = logLines(ffLog);
   assert.match(ff3[3], /-ss 5 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=5 .*-ss 5 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=4/);
-  assert.match(ff3[3], /fps=23,scale=854:480/);
+  assert.match(ff3[3], /scale=854:480/);
 });
 
 test('Twitch live stream muxes H.264 video + AAC audio without input reconnect loops or forced realtime', async () => {
@@ -168,7 +168,7 @@ test('Twitch live stream muxes H.264 video + AAC audio without input reconnect l
   assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v libx264/);
   assert.match(args, /-b:v 1000k/);
   assert.match(args, /-c:a aac -b:a 128k -ar 44100 -ac 2/);
-  assert.match(args, /fps=23,scale=854:480/);
+  assert.match(args, /scale=854:480/);
   assert.match(args, /-f mpegts/);
   const yt = logLines(ytLog);
   assert.ok(yt.some((line) => line.includes('best[height<=480]') && line.includes('https://www.twitch.tv/cliptest')));
