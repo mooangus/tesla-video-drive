@@ -2636,7 +2636,7 @@ app.post('/api/iptv/play', function (req, res) {
 });
 
 // ============================================================
-// STREAMING: shared helpers, capacity, MPEG1 hub
+// STREAMING: shared helpers, capacity, stream job hub
 // ============================================================
 function safeSend(ws, data) {
   if (!ws || ws.readyState !== 1) return false;
@@ -2722,7 +2722,7 @@ function h265VideoArgs(rate, scale, audioInput) {
 }
 
 // Video encode args selector: choose the right codec args based on source.codec
-// (only H.264/H.265 + AAC; the MPEG-1/MP2 path was removed)
+// (H.264/H.265 video + AAC audio only)
 function videoEncodeArgs(rate, scale, codec, audioInput) {
   if (codec === 'h265') return h265VideoArgs(rate, scale, audioInput);
   return h264VideoArgs(rate, scale, audioInput);
@@ -2757,9 +2757,9 @@ function h264VideoArgs(rate, scale, audioInput) {
 // One ffmpeg transcode is shared by every WebSocket viewer of the same
 // Twitch channel (or direct URL) + scale. The job lives until the last
 // subscriber disconnects, then all its processes are killed.
-const mpeg1Hub = new Map();
+const streamHub = new Map();
 
-function createMpeg1Job(key, source, scale) {
+function createStreamJob(key, source, scale) {
   const rate = scaleBitrate(scale);
   const codec = source.codec === 'h265' ? 'h265' : 'h264';
   const procs = [];
@@ -2779,7 +2779,7 @@ function createMpeg1Job(key, source, scale) {
     timers.forEach(clearTimeout);
     if (pacer) { pacer.stop(); pacer = null; }
     procs.forEach(function (p) { killProc(p); });
-    if (mpeg1Hub.get(key) === job) mpeg1Hub.delete(key);
+    if (streamHub.get(key) === job) streamHub.delete(key);
     activeJobs.delete(job);
   }
 
@@ -2797,7 +2797,7 @@ function createMpeg1Job(key, source, scale) {
 
   function startFfmpeg(streamUrl) {
     if (stopped) return;
-    setStatus('Starting MPEG1 stream...');
+    setStatus('Starting stream...');
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     // Live provider streams keep input pacing. Other hub sources (Twitch HLS,
     // IPTV VOD/series) are paced by the output pacer below: input `-re` stalls
@@ -2897,21 +2897,21 @@ function createMpeg1Job(key, source, scale) {
   return job;
 }
 
-function subscribeMpeg1(ws, source, scale) {
+function subscribeStream(ws, source, scale) {
   const codec = source.codec === 'h265' ? 'h265' : 'h264';
   source.codec = codec;
   const key = source.type === 'url' || source.type === 'iptv'
     ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec)
     : ('twitch:' + source.channel + '|' + scale + '|' + codec);
-  let job = mpeg1Hub.get(key);
+  let job = streamHub.get(key);
   if (!job) {
     if (!capacityAvailable()) {
       sendJson(ws, { type: 'error', message: 'Server busy: too many active streams' });
       try { ws.close(); } catch (e) {}
       return;
     }
-    job = createMpeg1Job(key, source, scale);
-    mpeg1Hub.set(key, job);
+    job = createStreamJob(key, source, scale);
+    streamHub.set(key, job);
     activeJobs.add(job);
   }
   const sub = { ws: ws };
@@ -2928,7 +2928,7 @@ function subscribeMpeg1(ws, source, scale) {
   ws.on('error', detach);
 }
 
-function streamMpeg1(ws, channelOrUrl, scale, codec) {
+function streamChannelOrUrl(ws, channelOrUrl, scale, codec) {
   scale = scale || '1280:720';
   if (/^https?:\/\//i.test(channelOrUrl)) {
     if (!isAllowedStreamUrl(channelOrUrl)) {
@@ -2936,7 +2936,7 @@ function streamMpeg1(ws, channelOrUrl, scale, codec) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    subscribeMpeg1(ws, { type: 'url', url: channelOrUrl, codec: codec }, scale);
+    subscribeStream(ws, { type: 'url', url: channelOrUrl, codec: codec }, scale);
     return;
   }
   if (channelOrUrl.indexOf('://') >= 0) {
@@ -2950,17 +2950,17 @@ function streamMpeg1(ws, channelOrUrl, scale, codec) {
     try { ws.close(); } catch (e) {}
     return;
   }
-  subscribeMpeg1(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
+  subscribeStream(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
 }
 
-function streamIptvMpeg1(ws, token, scale, codec) {
+function streamIptv(ws, token, scale, codec) {
   const session = iptvPlaybackSession(token);
   if (!session || !iptvStreamUrlIsValid(session.url)) {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
     try { ws.close(); } catch (e) {}
     return;
   }
-  subscribeMpeg1(ws, {
+  subscribeStream(ws, {
     type: 'iptv', url: session.url,
     live: session.type === 'live',
     realtime: session.type !== 'live',
@@ -3235,7 +3235,7 @@ let server = null;
 function handleUpgrade(req, socket, head) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch (e) { socket.destroy(); return; }
-  if (url.pathname !== '/ws/mpeg1') { socket.destroy(); return; }
+  if (url.pathname !== '/ws/stream') { socket.destroy(); return; }
   if (!isAuthedUpgrade(req, url.searchParams.get('auth'))) {
     try { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); } catch (e) {}
     return;
@@ -3254,16 +3254,16 @@ wss.on('connection', function (ws, req) {
   const scale = qualMap[quality] || '1280:720';
   const codec = String(url.searchParams.get('codec') || 'h264');
   if (codec !== 'h264' && codec !== 'h265') {
-    // Old cached pages may still request MPEG-1 (removed). Send an explicit
-    // error instead of silently hanging the socket, so the client shows a
-    // message instead of "Starting stream…" forever.
+    // Stale cached pages may still request a codec that no longer exists.
+    // Send an explicit error instead of silently hanging the socket, so the
+    // client shows a message instead of "Starting stream…" forever.
     sendJson(ws, { type: 'error', message: 'Unsupported codec "' + codec + '"; only H.264/H.265 are supported — reload the page' });
     try { ws.close(); } catch (e) {}
     return;
   }
 
   if (iptvToken) {
-    streamIptvMpeg1(ws, iptvToken, scale, codec);
+    streamIptv(ws, iptvToken, scale, codec);
     return;
   }
 
@@ -3283,7 +3283,7 @@ wss.on('connection', function (ws, req) {
     return;
   }
 
-  streamMpeg1(ws, channelOrUrl, scale, codec);
+  streamChannelOrUrl(ws, channelOrUrl, scale, codec);
 });
 
 // ============================================================
@@ -3322,7 +3322,7 @@ function stop() {
   return new Promise(function (resolve) {
     for (const job of Array.from(activeJobs)) { try { job.stop(); } catch (e) {} }
     for (const p of Array.from(helperProcs)) killProc(p);
-    mpeg1Hub.clear();
+    streamHub.clear();
     for (const ws of wss.clients) { try { ws.terminate(); } catch (e) {} }
     if (!server) return resolve();
     const s = server;

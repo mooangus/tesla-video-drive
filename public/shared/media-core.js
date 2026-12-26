@@ -427,9 +427,8 @@
         });
         videoDecoder.configure({ codec: VID_CODEC });
         // AAC audio decode requires AudioDecoder. A browser without it (or
-        // one whose configure rejects the AAC config) cannot play sound
-        // (the MPEG-1/MP2 fallback was removed along with JSMpeg); keep the
-        // video playing and surface the limitation.
+        // one whose configure rejects the AAC config) cannot play sound;
+        // keep the video playing and surface the limitation.
         try {
           if (!root.AudioDecoder) throw new Error('AudioDecoder unavailable');
           audioDecoder = new root.AudioDecoder({
@@ -539,8 +538,8 @@
   }
 
   // Entry point used by the UIs. Only H.264/H.265 (+ AAC audio) are supported;
-  // the MPEG-1/JSMpeg player was removed. H.265 automatically retries as
-  // H.264 when the browser has no HEVC VideoDecoder.
+  // H.265 automatically retries as H.264 when the browser has no HEVC
+  // VideoDecoder.
   function createStreamPlayer(opts) {
     opts = opts || {};
     opts.codec = opts.codec === 'h265' ? 'h265' : 'h264';

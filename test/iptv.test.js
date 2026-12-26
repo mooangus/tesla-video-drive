@@ -209,7 +209,7 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   assert.ok(live.token);
   assert.ok(!JSON.stringify(live).includes('test-password'));
 
-  let ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720');
+  let ws = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(live.token) + '&quality=720');
   assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
   assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
   let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
@@ -226,7 +226,7 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   r = await fetch(base + '/api/iptv/play?type=vod&id=456&extension=m3u8', { method: 'POST' });
   assert.equal(r.status, 200);
   const vod = await r.json();
-  ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(vod.token) + '&quality=720');
+  ws = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(vod.token) + '&quality=720');
   assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
   assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
   ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
@@ -243,7 +243,7 @@ test('IPTV routes validate identifiers and deny malformed playback grants', asyn
   assert.equal(r.status, 400);
   r = await fetch(base + '/api/iptv/play?type=live&id=../../etc/passwd', { method: 'POST' });
   assert.equal(r.status, 400);
-  const expired = await wsPlay(wsBase + '/ws/mpeg1?iptv=not-a-valid-token');
+  const expired = await wsPlay(wsBase + '/ws/stream?iptv=not-a-valid-token');
   assert.ok(expired.messages.some((m) => m.type === 'error' && /expired/i.test(m.message)), JSON.stringify(expired));
   r = await fetch(base + '/api/iptv/epg/grid?category_id=../../bad');
   assert.equal(r.status, 400);
@@ -269,7 +269,7 @@ test('IPTV WebSocket with codec=h265 produces libx265 args', async () => {
   let r = await fetch(base + '/api/iptv/play?type=live&id=123&codec=h265', { method: 'POST' });
   assert.equal(r.status, 200);
   const live = await r.json();
-  const ws = await wsPlay(wsBase + '/ws/mpeg1?iptv=' + encodeURIComponent(live.token) + '&quality=720&codec=h265');
+  const ws = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(live.token) + '&quality=720&codec=h265');
   assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
   let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
   let args = ff[ff.length - 1];

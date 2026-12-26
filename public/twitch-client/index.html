@@ -424,7 +424,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 </div>
 
 <div class="toast" id="toast" role="status" hidden></div>
-<script src="/shared/media-core.js?v=20261227"></script>
+<script src="/shared/media-core.js?v=20261228"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -1641,7 +1641,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (session !== s || s.launched || s.ended) return;
     s.launched = true;
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?channel=' + encodeURIComponent(s.channel.login) + '&quality=' + quality + '&codec=' + encodeURIComponent(format);
+      '/ws/stream?channel=' + encodeURIComponent(s.channel.login) + '&quality=' + quality + '&codec=' + encodeURIComponent(format);
     setOverlay('Buffering ' + (s.channel.displayName || s.channel.login) + '\u2026', true);
     setPStatus('Resolving stream\u2026');
     try {

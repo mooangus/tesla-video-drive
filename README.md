@@ -195,7 +195,7 @@ By default the server trusts everyone who can reach it. Set `AUTH_TOKEN` in `.en
 
 ### Stream security notes
 
-- `?url=` on `/ws/mpeg1` (direct stream passthrough) is restricted to the streaming CDN allowlist (`twitch.tv`, `ttvnw.net`, `youtube.com`, `googlevideo.com`, `ytimg.com`) on standard ports; `file://`, localhost/private IPs, arbitrary hosts and URLs with credentials are rejected. Resolved yt-dlp URLs are checked against the same allowlist before ffmpeg sees them.
+- `?url=` on `/ws/stream` (direct stream passthrough) is restricted to the streaming CDN allowlist (`twitch.tv`, `ttvnw.net`, `youtube.com`, `googlevideo.com`, `ytimg.com`) on standard ports; `file://`, localhost/private IPs, arbitrary hosts and URLs with credentials are rejected. Resolved yt-dlp URLs are checked against the same allowlist before ffmpeg sees them.
 - yt-dlp/ffmpeg are always launched with argument arrays (no shell interpolation), and channel names are sanitized to `[A-Za-z0-9_]`.
 - Twitch and Google sign-in can be completed on a phone: the TV/browser shows a locally generated QR code, the phone completes the provider's normal OAuth flow, and the original screen polls with a separate random secret to receive its `HttpOnly` session cookie. The QR contains only a short-lived pairing ID; it never contains provider tokens or the screen's polling secret. Mobile pairing expires after 10 minutes. With `AUTH_TOKEN` enabled, only the high-entropy pairing page/authorization and a matching server-issued OAuth callback are reachable without the app cookie; creating a pairing and polling for the resulting session remain protected by separate credentials.
 - The Twitch OAuth access token is kept in an `HttpOnly` cookie set by the callback; it is not placed in redirect URLs, `localStorage`, or any page-readable location. `/api/twitch/follows`, `/api/twitch/following`, and `/api/twitch/account` read it from the cookie (or an `Authorization: Bearer` header). `/api/twitch/logout` clears it. Standard OAuth CSRF `state` and the post-login local redirect target are bound to short-lived `HttpOnly` cookies and validated on callback. App-only Helix calls (top streams, games, search, live status) use a server-side client-credentials token that is cached in memory and never sent to the browser.
@@ -301,7 +301,7 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `WS` | `/ws/mpeg1?channel=X&quality=720[&codec=h264\|h265]` | Muxed MPEG-TS stream (H.264/H.265 video + AAC audio) via WebSocket (one shared ffmpeg per channel+quality+codec, fanned out to all viewers) |
+| `WS` | `/ws/stream?channel=X&quality=720[&codec=h264\|h265]` | Muxed MPEG-TS stream (H.264/H.265 video + AAC audio) via WebSocket (one shared ffmpeg per channel+quality+codec, fanned out to all viewers) |
 | `GET` | `/api/twitch/live?channel=X` | Check if channel is live (Helix when configured, yt-dlp fallback) |
 | `GET` | `/api/twitch/status?channel=X` | Channel live status, title and viewer count (Helix when configured, yt-dlp fallback) |
 | `GET` | `/api/twitch/streams?channels=a,b,c` | Batch channel lookup with live status, title, game, viewers, avatars and thumbnails (`channel=` still accepted; max 100) |
@@ -329,7 +329,7 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `WS` | `/ws/mpeg1?video=ID&quality=720[&start=SECONDS][&live=1][&codec=h264\|h265]` | Muxed MPEG-TS stream (H.264/H.265 video + AAC audio) over WebSocket; use `live=1` for an active YouTube live broadcast (no VOD seeking) |
+| `WS` | `/ws/stream?video=ID&quality=720[&start=SECONDS][&live=1][&codec=h264\|h265]` | Muxed MPEG-TS stream (H.264/H.265 video + AAC audio) over WebSocket; use `live=1` for an active YouTube live broadcast (no VOD seeking) |
 | `GET` | `/api/youtube/catalog?category=music&offset=0&limit=24` | Popular videos this week in a category, or `category=live` for top live channels; returns `{source, category, categories, total, offset, items, hasMore}` |
 | `GET` | `/api/youtube/live/resolve?url=CHANNEL_LIVE_URL` | Resolve a YouTube channel `/live` link to its current live video; returns `404` if offline and `409` if scheduled but not yet live |
 | `GET` | `/api/youtube/search?q=QUERY` | Search YouTube |
@@ -362,7 +362,7 @@ Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` on the server. `
 | `GET` | `/api/iptv/list?type=live\|vod\|series[&category_id=ID&q=TEXT&offset=0&limit=60]` | Paginated channel/movie/series catalog |
 | `GET` | `/api/iptv/series/ID` | Series seasons and episodes |
 | `GET` | `/api/iptv/epg?stream_id=ID` | Short now/next program guide for a live channel |
-| `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT][&codec=h264\|h265]` | Create an opaque playback token; use it with `/ws/mpeg1?iptv=TOKEN&quality=720` (audio is AAC) |
+| `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT][&codec=h264\|h265]` | Create an opaque playback token; use it with `/ws/stream?iptv=TOKEN&quality=720` (audio is AAC) |
 
 ### Resume offsets, seeking, concurrency and shutdown
 
@@ -436,7 +436,7 @@ With no `YOUTUBE_API_KEY`, the catalog uses yt-dlp on YouTube search results fil
 
 ### Why H.264/H.265 over WebSocket?
 
-Modern video codecs decoded with the browser's native WebCodecs API beat both raw-frame approaches and the old MPEG-1/JSMpeg path on quality per bit:
+Modern video codecs decoded with the browser's native WebCodecs API beat raw-frame approaches on quality per bit:
 
 | Metric | JPEG frames | H.264/H.265 + WebCodecs |
 |--------|:-----------:|:--------------:|

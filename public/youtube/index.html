@@ -409,7 +409,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 </div>
 
 <div class="toast" id="toast" role="status" hidden></div>
-<script src="/shared/media-core.js?v=20261227"></script>
+<script src="/shared/media-core.js?v=20261228"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -1789,7 +1789,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     hudState.textContent = video.id;
 
     var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host +
-      '/ws/mpeg1?video=' + encodeURIComponent(video.id) + '&quality=' + quality + '&codec=' + encodeURIComponent(format) +
+      '/ws/stream?video=' + encodeURIComponent(video.id) + '&quality=' + quality + '&codec=' + encodeURIComponent(format) +
       (video.live ? '&live=1' : (start > 0 ? '&start=' + start : ''));
     try {
       s.player = TVDMedia.createStreamPlayer({

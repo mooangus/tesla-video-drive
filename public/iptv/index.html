@@ -69,7 +69,7 @@
   </main>
 </div>
 <div class="toast" id="toast" hidden></div>
-<script src="/shared/media-core.js?v=20261227"></script>
+<script src="/shared/media-core.js?v=20261228"></script>
 <script>
 (function () {
   'use strict';
@@ -454,7 +454,7 @@
       reconnectTimer = setTimeout(function () { reconnectTimer = null; if (current === item && seq === playSeq) playItem(item, { keepAttempt: true }); }, delay);
     }
 
-    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264');
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/stream?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264');
     function onVideoFrame() {
       if (mediaToken !== id) return;
       if (Date.now() - openedAt > 5000) reconnectAttempt = 0;

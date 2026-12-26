@@ -120,13 +120,13 @@ test('input validation on API endpoints', async () => {
 });
 
 test('websocket rejects missing/invalid stream parameters', async () => {
-  let res = await wsMessages(wsBase + '/ws/mpeg1');
+  let res = await wsMessages(wsBase + '/ws/stream');
   assert.ok(res.msgs.some((m) => m.type === 'error' && /Missing \?channel/.test(m.message)), JSON.stringify(res));
 
-  res = await wsMessages(wsBase + '/ws/mpeg1?video=bad');
+  res = await wsMessages(wsBase + '/ws/stream?video=bad');
   assert.ok(res.msgs.some((m) => m.type === 'error' && /Invalid \?video= id/.test(m.message)), JSON.stringify(res));
 
-  res = await wsMessages(wsBase + '/ws/mpeg1?channel=***');
+  res = await wsMessages(wsBase + '/ws/stream?channel=***');
   assert.ok(res.msgs.some((m) => m.type === 'error' && /Invalid channel/.test(m.message)), JSON.stringify(res));
 });
 
@@ -138,7 +138,7 @@ test('websocket blocks SSRF and non-allowlisted stream URLs', async () => {
     'file:///etc/passwd',
   ];
   for (const u of urls) {
-    const res = await wsMessages(wsBase + '/ws/mpeg1?url=' + encodeURIComponent(u));
+    const res = await wsMessages(wsBase + '/ws/stream?url=' + encodeURIComponent(u));
     assert.ok(
       res.msgs.some((m) => m.type === 'error' && /Stream URL not allowed/.test(m.message)),
       'expected rejection for ' + u + ' got ' + JSON.stringify(res)

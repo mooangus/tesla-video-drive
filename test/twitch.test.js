@@ -221,7 +221,6 @@ test('twitch client page is served and references the expanded UI', async () => 
   assert.match(html, /TVDMedia\.createStreamPlayer/);
   assert.ok(!html.includes('/api/live-audio'));
   assert.doesNotMatch(html, /alignAudio/);
-  assert.doesNotMatch(html, /jsmpeg/i, 'the JSMpeg player was removed along with MPEG-1/MP2 support');
   assert.match(html, /\/api\/twitch\/following/);
   assert.match(html, /\/mobile-auth\.js/);
   assert.match(html, /localStorage/);

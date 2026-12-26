@@ -159,21 +159,21 @@ test('?auth=TOKEN sets a cookie and strips the token from the URL', async () => 
 });
 
 test('websocket requires auth via cookie or ?auth= query', async () => {
-  let res = await wsAttempt(wsBase + '/ws/mpeg1');
+  let res = await wsAttempt(wsBase + '/ws/stream');
   assert.equal(res.opened, false);
   assert.equal(res.status, 401);
 
-  res = await wsAttempt(wsBase + '/ws/mpeg1?auth=wrong');
+  res = await wsAttempt(wsBase + '/ws/stream?auth=wrong');
   assert.equal(res.opened, false);
   assert.equal(res.status, 401);
 
-  res = await wsAttempt(wsBase + '/ws/mpeg1?auth=s3cret-token');
+  res = await wsAttempt(wsBase + '/ws/stream?auth=s3cret-token');
   assert.equal(res.opened, true);
   assert.ok(res.msgs.some((m) => m.type === 'error' && /Missing \?channel/.test(m.message)), JSON.stringify(res));
 
   const r = await login('s3cret-token');
   const cookie = extractCookie(r.headers.get('set-cookie'));
-  res = await wsAttempt(wsBase + '/ws/mpeg1?video=bad', { headers: { Cookie: cookie } });
+  res = await wsAttempt(wsBase + '/ws/stream?video=bad', { headers: { Cookie: cookie } });
   assert.equal(res.opened, true);
   assert.ok(res.msgs.some((m) => m.type === 'error' && /Invalid \?video= id/.test(m.message)), JSON.stringify(res));
 });
