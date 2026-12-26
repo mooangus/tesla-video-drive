@@ -1655,15 +1655,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       failPlayback(s, 'Timed out waiting for video. The video may be restricted or unavailable.');
       return;
     }
-    var sock = s.player && s.player.source && s.player.source.socket;
-    if (sock && sock.readyState === 3 && !s.closedHandled) { // WebSocket.CLOSED
+    if (s.errorMessage && !s.started && !s.closedHandled) {
       s.closedHandled = true;
-      if (s.errorMessage) {
-        failPlayback(s, (s.started ? 'Stream interrupted: ' : 'Can\u2019t play this video: ') + s.errorMessage);
-      } else if (s.video.live) {
-        failPlayback(s, 'The live stream ended or disconnected. Retry to reconnect.');
-      } else if (s.started) finishPlayback(s);
-      else failPlayback(s, 'Stream ended before video started. The video may be unavailable or restricted.');
+      failPlayback(s, 'Can\u2019t play this video: ' + s.errorMessage);
     }
   }
 
@@ -1813,7 +1807,10 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
             s.offset = Math.max(0, Math.floor(m.offset));
             setPStatus(s.offset > 0 ? 'Resumed at ' + fmtDur(s.offset) : 'Playing');
           } else if (m.type === 'status' && m.message) {
-            if (!s.started && !s.errorMessage) setPStatus(String(m.message));
+            // Any status (including the server's resolving heartbeats) resets
+            // the silent-stream watchdog, so slow live-stream resolution is
+            // not reported as a premature timeout.
+            if (!s.started && !s.errorMessage) { s.t0 = Date.now(); setPStatus(String(m.message)); }
           }
         },
         onAudioBlocked: function () {

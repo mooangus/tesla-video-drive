@@ -2979,7 +2979,14 @@ const YT_DIRECT_TTL_MS = 60 * 60 * 1000; // googlevideo URLs are valid for hours
 const ytDirectCache = new Map();         // key -> { url, expiresAt }
 const ytDirectPending = new Map();       // key -> in-flight resolution promise
 
-function videoFormat(q) {
+function videoFormat(q, live) {
+  if (live) {
+    // Live streams deliver HLS/m3u8 formats (yt-dlp protocol m3u8_native), so
+    // the http-protocol filter used for VOD would reject everything; prefer
+    // an H.264 variant at/below the quality cap with /best fallbacks for
+    // muxed HLS variants.
+    return 'best[height<=' + q + '][vcodec^=avc1]/best[height<=' + q + ']/best';
+  }
   return 'bestvideo[height<=' + q + '][vcodec^=avc1][protocol^=http]'
     + '/bestvideo[height<=' + q + '][protocol^=http]'
     + '/best[height<=' + q + '][protocol^=http]'
@@ -3012,7 +3019,7 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
     if (inflight) return inflight;
   }
 
-  const fmt = kind === 'audio' ? YT_AUDIO_FORMAT : videoFormat(quality);
+  const fmt = kind === 'audio' ? YT_AUDIO_FORMAT : videoFormat(quality, !!opts.live);
   const watchUrl = 'https://www.youtube.com/watch?v=' + videoId;
   async function get(withJs) {
     const args = (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat(['-g', '-f', fmt, watchUrl]);
@@ -3074,7 +3081,25 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   };
   activeJobs.add(job);
 
-  function cleanup() { job.stop(); }
+  const timers = [];
+  let heartbeat = null;
+  function startHeartbeat(message) {
+    stopHeartbeat();
+    let waited = 0;
+    heartbeat = setInterval(function () {
+      if (closed) return;
+      waited += 8;
+      sendJson(ws, { type: 'status', message: message + ' ' + waited + 's' });
+    }, 8000);
+  }
+  function stopHeartbeat() {
+    if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+  }
+  function cleanup() {
+    timers.forEach(clearTimeout);
+    stopHeartbeat();
+    job.stop();
+  }
 
   function fail(message) {
     if (closed) return;
@@ -3084,15 +3109,17 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   }
 
   async function resolveSources(opts) {
-    const video = await resolveYouTubeDirect(videoId, 'video', q, opts);
-    let audio = null;
-    try {
-      audio = await resolveYouTubeDirect(videoId, 'audio', null, { live: live, refresh: opts.refresh, forceJs: opts.forceJs });
-    } catch (e) {
-      // A video without an audio track is still watchable; keep going.
-      audio = null;
-    }
-    return { video: video, audio: audio };
+    // Resolve video and audio concurrently: live streams can need yt-dlp's
+    // slow JS-challenge solver, and extracting the two URLs sequentially
+    // doubled the wait before ffmpeg could start.
+    const results = await Promise.allSettled([
+      resolveYouTubeDirect(videoId, 'video', q, opts),
+      resolveYouTubeDirect(videoId, 'audio', null, opts),
+    ]);
+    if (results[0].status === 'rejected') throw results[0].reason;
+    // A video without an audio track is still watchable; keep going.
+    const audio = results[1].status === 'fulfilled' ? results[1].value : null;
+    return { video: results[0].value, audio: audio };
   }
 
   function spawnStream(info, from, retried) {
@@ -3114,6 +3141,15 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     const a = { ffmpeg: ffmpeg, from: from, started: false };
     attempt = a;
     let errText = '';
+    // Startup watchdog: if ffmpeg never produces output (dead URL, blocked
+    // live input, hung reconnect loop), kill it so the client gets a clear
+    // error quickly instead of a silent hang until its own timeout.
+    const startupWatchdog = setTimeout(function () {
+      if (closed || attempt !== a || a.started) return;
+      errText = 'ffmpeg produced no data after 30s' + (errText ? ' (' + lastLine(errText) + ')' : '');
+      killProc(ffmpeg);
+    }, 30000);
+    timers.push(startupWatchdog);
 
     let tsMode = null;
     let tsTail = null;
@@ -3121,6 +3157,8 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
       if (closed || attempt !== a) return;
       if (!a.started) {
         a.started = true;
+        clearTimeout(startupWatchdog);
+        stopHeartbeat();
         // Tell the client where this stream actually begins (N seconds in).
         sendJson(ws, { type: 'offset', offset: from });
         sendJson(ws, { type: 'status', message: 'Streaming' });
@@ -3142,6 +3180,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
       try { ffmpeg.stdout.destroy(); } catch (err) {}
     });
     ffmpeg.on('close', function (code) {
+      clearTimeout(startupWatchdog);
       if (closed || attempt !== a) return;
       if (!a.started) {
         // Cached URLs may have expired or been rejected: re-resolve both once
@@ -3171,6 +3210,10 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   ws.on('close', cleanup);
   ws.on('error', cleanup);
   sendJson(ws, { type: 'status', message: 'Resolving YouTube video...' });
+  // Keep the client informed while resolution runs: live streams can need
+  // yt-dlp's JS-challenge solver, which takes far longer than the client's
+  // silent-stream watchdog. The heartbeat statuses reset that watchdog.
+  startHeartbeat('Resolving YouTube video\u2026');
 
   let info;
   try {
@@ -3210,7 +3253,14 @@ wss.on('connection', function (ws, req) {
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
   const codec = String(url.searchParams.get('codec') || 'h264');
-  if (codec !== 'h264' && codec !== 'h265') return; // ignored invalid codec
+  if (codec !== 'h264' && codec !== 'h265') {
+    // Old cached pages may still request MPEG-1 (removed). Send an explicit
+    // error instead of silently hanging the socket, so the client shows a
+    // message instead of "Starting stream…" forever.
+    sendJson(ws, { type: 'error', message: 'Unsupported codec "' + codec + '"; only H.264/H.265 are supported — reload the page' });
+    try { ws.close(); } catch (e) {}
+    return;
+  }
 
   if (iptvToken) {
     streamIptvMpeg1(ws, iptvToken, scale, codec);
