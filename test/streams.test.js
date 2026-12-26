@@ -174,14 +174,17 @@ test('Twitch live stream muxes H.264 video + AAC audio without input reconnect l
   assert.ok(yt.some((line) => line.includes('best[height<=480]') && line.includes('https://www.twitch.tv/cliptest')));
 });
 
-test('YouTube live mode uses live reconnect inputs without VOD seeking or realtime throttling', async () => {
+test('YouTube live mode uses HLS-safe inputs without VOD seeking or realtime throttling', async () => {
   const live = await runVideoWs(wsBase + '/ws/stream?video=LIVEabc1234&quality=720&live=1');
   assert.equal(live.closed, true, JSON.stringify(live));
   assert.ok(live.texts.some((m) => m.type === 'offset' && m.offset === 0));
   assert.equal(Buffer.concat(live.binaries).toString(), 'FAKE-MEDIA');
   const ff = logLines(ffLog);
   const args = ff[ff.length - 1];
-  assert.match(args, /-reconnect 1 -reconnect_at_eof 1.*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+ -reconnect 1 -reconnect_at_eof 1.*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+/);
+  // ffmpeg's -reconnect* options make googlevideo HLS live inputs loop on
+  // "End of file" without producing output; HLS renews its own playlists.
+  assert.ok(!args.includes('-reconnect') && !args.includes('-reconnect_at_eof') && !args.includes('-reconnect_streamed'));
+  assert.match(args, /-rw_timeout 15000000 -protocol_whitelist http,https,tcp,tls,crypto -i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+ -rw_timeout 15000000 -protocol_whitelist http,https,tcp,tls,crypto -i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+/);
   assert.ok(!/(^| )-re( |$)/.test(args));
   assert.ok(!args.includes('-ss'), 'live video must not receive VOD offsets');
   assert.match(args, /-map 0:v:0 -map 1:a:0\? -c:v libx264/);

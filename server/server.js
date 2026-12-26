@@ -2808,8 +2808,13 @@ function scaleBitrate(scale) {
   return { bitrate: '2800k', maxrate: '3500k', bufsize: '5600k' };
 }
 
-function liveInputArgs(maxDelay) {
-  return ['-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', String(maxDelay || 5), '-rw_timeout', '15000000'];
+// Live HLS inputs must NOT use ffmpeg's -reconnect* HTTP options: against
+// YouTube's googlevideo live segments those flags can loop forever on "End of
+// file" (ffmpeg logs errors and produces no output until killed). The HLS
+// demuxer reloads live playlists itself; -rw_timeout makes stalled reads fail
+// so the client can reconnect to a fresh live edge.
+function liveInputArgs() {
+  return ['-rw_timeout', '15000000'];
 }
 
 // Restrict ffmpeg's input protocols to network HTTP(S) (+ the TCP/TLS/crypto
@@ -2941,7 +2946,7 @@ function createStreamJob(key, source, scale) {
     // when the remote/HLS connection hiccups, while the pacer can read ahead
     // into its buffer and release PES frames at real-time PTS.
     if (source.live) args.push('-re');
-    if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs(5));
+    if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs());
     else if (source.type === 'twitch') args.push('-rw_timeout', '15000000');
     args.push.apply(args, FFMPEG_INPUT_SAFETY);
     args.push('-i', streamUrl);
@@ -3161,7 +3166,11 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
   const watchUrl = 'https://www.youtube.com/watch?v=' + videoId;
   async function get(withJs) {
     const args = (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat(['-g', '-f', fmt, watchUrl]);
-    const out = await execFileP(YT_DLP, args, { timeout: 45000 });
+    // Give the no-runtime fast path a short leash: from datacenter IPs the
+    // YouTube JS challenge can make it hang until timeout, while the Node
+    // solver fallback resolves in a few seconds. Keep a longer budget for the
+    // solver path itself (it may fetch/cache the EJS component first).
+    const out = await execFileP(YT_DLP, args, { timeout: withJs ? 45000 : 15000 });
     const first = out.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean)[0] || '';
     if (!isAllowedStreamUrl(first)) throw new Error('Could not resolve a playable stream URL');
     return first;
@@ -3236,6 +3245,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   function cleanup() {
     timers.forEach(clearTimeout);
     stopHeartbeat();
+    if (attempt && attempt.pacer) { try { attempt.pacer.stop(); } catch (e) {} }
     job.stop();
   }
 
@@ -3264,7 +3274,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     function addInput(url) {
-      if (live) args.push.apply(args, liveInputArgs(5));
+      if (live) args.push.apply(args, liveInputArgs());
       else {
         if (from > 0) args.push('-ss', String(from));
         args.push('-re');
@@ -3277,8 +3287,22 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     args.push.apply(args, videoEncodeArgs(rate, scale, codec, info.audio ? 1 : 0));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
-    const a = { ffmpeg: ffmpeg, from: from, started: false };
+    const a = { ffmpeg: ffmpeg, from: from, started: false, pacer: null };
     attempt = a;
+    // Live HLS arrives in segment bursts (often 5s at once), and the browser
+    // renders decoded frames immediately / schedules audio on a wall clock.
+    // Sending a burst makes the picture skip ahead then freeze while audio
+    // lags. Pace live PES by PTS (like the IPTV/Twitch live path) so frames
+    // and audio arrive smoothly in real time.
+    if (live) {
+      a.pacer = createStreamPacer({
+        send: function (data) { if (!closed && attempt === a) safeSend(ws, data); },
+        pause: function () { try { ffmpeg.stdout.pause(); } catch (e) {} },
+        resume: function () { try { ffmpeg.stdout.resume(); } catch (e) {} },
+        maxBufferSeconds: 10.0,
+        startTimeoutMs: 5000
+      });
+    }
     let errText = '';
     // Startup watchdog: if ffmpeg never produces output (dead URL, blocked
     // live input, hung reconnect loop), kill it so the client gets a clear
@@ -3307,10 +3331,13 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
       // packets start at message boundaries), which eventually wedges the
       // WebCodecs decoder. Non-TS output passes through untouched.
       if (tsMode === null) tsMode = chunk.length && chunk[0] === 0x47 ? 'ts' : 'raw';
-      if (tsMode === 'raw') { safeSend(ws, chunk); return; }
+      if (tsMode === 'raw') { if (a.pacer) a.pacer.write(chunk); else safeSend(ws, chunk); return; }
       const buf = tsTail && tsTail.length ? Buffer.concat([tsTail, chunk]) : chunk;
       const whole = buf.length - (buf.length % 188);
-      if (whole > 0) safeSend(ws, buf.subarray(0, whole));
+      if (whole > 0) {
+        const out = buf.subarray(0, whole);
+        if (a.pacer) a.pacer.write(out); else safeSend(ws, out);
+      }
       tsTail = whole < buf.length ? Buffer.from(buf.subarray(whole)) : null;
     });
     ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
@@ -3321,6 +3348,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     ffmpeg.on('close', function (code) {
       clearTimeout(startupWatchdog);
       if (closed || attempt !== a) return;
+      if (a.pacer) { try { a.pacer.stop(); } catch (e) {} a.pacer = null; }
       if (!a.started) {
         // Cached URLs may have expired or been rejected: re-resolve both once
         // with the JS solver and retry from the same offset.
