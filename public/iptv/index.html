@@ -179,11 +179,11 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 .spacer{flex:1}
 .volwrap{display:flex;align-items:center;gap:2px}
 #vol{width:84px;height:24px;accent-color:#fff;cursor:pointer}
-.qwrap{display:inline-flex;align-items:center;gap:2px;height:40px;padding:0 8px;border-radius:20px;cursor:pointer}
-.qwrap:active{background:rgba(255,255,255,.16)}
-.qwrap .ic{width:20px;height:20px;color:#fff}
-#quality,#format{background:transparent;border:none;color:#fff;font-size:12px;font-weight:700;padding:6px 2px;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
-#quality option,#format option{background:#212121;color:#f1f1f1}
+.pselect{display:inline-flex;align-items:center;gap:4px;height:40px;padding:0 10px;border-radius:20px;cursor:pointer}
+.pselect:active{background:rgba(255,255,255,.16)}
+.pselect select{background:transparent;border:none;color:#fff;font-size:12px;font-weight:600;padding:0;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
+.pselect select option{background:#212121;color:#f1f1f1}
+.pselect .caret{width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid rgba(255,255,255,.9);flex:none}
 
 /* watch info */
 .wtitle{font-size:20px;font-weight:700;line-height:1.35;margin:14px 0 10px;color:#f1f1f1;word-break:break-word}
@@ -242,8 +242,8 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   .pbtn .ic{width:22px;height:22px}
   .ptime{font-size:12px;margin-left:2px}
   #vol{width:52px}
-  .qwrap{margin-left:auto;padding:0 4px;height:36px}
-  .qwrap .ic{width:18px;height:18px}
+  .pselect{margin-left:auto;padding:0 4px 0 8px;height:36px}
+  .pselect select{font-size:11px}
   .pcontrols{padding-top:22px}
   .overlay{padding-bottom:104px}
   .upthumb{width:140px}
@@ -346,16 +346,13 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
                   <button class="pbtn" id="muteBtn" type="button" title="Mute" aria-label="Mute"><span class="ic i-on" data-icon="volumeUp"></span><span class="ic i-off" data-icon="volumeOff"></span></button>
                   <input type="range" id="vol" min="0" max="100" value="90" aria-label="Volume">
                 </span>
-                <label class="qwrap" title="Quality"><span class="ic" data-icon="settings"></span><select id="quality" aria-label="Quality">
+                <label class="pselect" title="Quality"><select id="quality" aria-label="Quality">
                   <option value="360">360p</option>
                   <option value="480">480p</option>
                   <option value="720" selected>720p</option>
                   <option value="1080">1080p</option>
-                </select></label>
-                <label class="qwrap" title="Video format"><span class="ic" data-icon="settings"></span><select id="format" aria-label="Video format">
-                  <option value="h264" selected>H.264 (WebCodecs)</option>
-                  <option value="h265">H.265 (WebCodecs)</option>
-                </select></label>
+                </select><span class="caret"></span></label>
+                <button class="pbtn" id="codecBtn" type="button" title="Video codec: H.264 — tap to switch to H.265 (lower bandwidth; falls back to H.264 if unsupported)" aria-label="Video codec">H.264</button>
                 <button class="pbtn" id="fsBtn" type="button" title="Fullscreen" aria-label="Fullscreen"><span class="ic i-on" data-icon="fullscreen"></span><span class="ic i-off" data-icon="fullscreenExit"></span></button>
               </div>
             </div>
@@ -463,7 +460,16 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0, epgCategory: '', epgOffset: 0, epgHasMore: false, epgChannels: [] };
   var current = null, mediaToken = '', player = null, watch = null, fpsCount = 0, lastFps = 0, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
   var paused = null, playOffset = 0, publicMode = false;
-  var quality = $('quality'), vol = $('vol'), muted = false, format = $('format');
+  var quality = $('quality'), vol = $('vol'), muted = false;
+  var formatCodec = lsGet('iptv_format', 'h264');
+  if (['h264', 'h265'].indexOf(formatCodec) < 0) formatCodec = 'h264';
+  function setCodecLabel() {
+    var btn = $('codecBtn');
+    btn.textContent = formatCodec === 'h265' ? 'H.265' : 'H.264';
+    var other = formatCodec === 'h265' ? 'H.264' : 'H.265';
+    btn.title = 'Video codec: ' + (formatCodec === 'h265' ? 'H.265' : 'H.264') + ' \u2014 tap to switch to ' + other + (formatCodec === 'h265' ? '' : ' (lower bandwidth; falls back to H.264 if unsupported)');
+  }
+  setCodecLabel();
   var playerBox = $('playerBox');
   var pBar = $('pBar'), pThumb = $('pThumb');
   var scrub = { active: false, pointerId: null, ratio: 0 };
@@ -1155,7 +1161,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     updatePlayUi();
     updateClockUi(start);
     var seq = playSeq;
-    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4') + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264') + (publicMode ? '&source=public' : ''), { method: 'POST' }).then(function (d) {
+    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4') + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264') + (publicMode ? '&source=public' : ''), { method: 'POST' }).then(function (d) {
       if (current !== item || seq !== playSeq) return;
       mediaToken = d.token;
       startPipes(d.token, item, seq, start);
@@ -1181,7 +1187,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(function () { reconnectTimer = null; if (current === item && seq === playSeq) playItem(item, { keepAttempt: true }); }, delay);
     }
-    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/stream?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264') + (item.type !== 'live' && start > 0 ? '&start=' + start : '');
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/stream?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264') + (item.type !== 'live' && start > 0 ? '&start=' + start : '');
     function onVideoFrame() {
       if (mediaToken !== id) return;
       if (Date.now() - openedAt > 5000) reconnectAttempt = 0;
@@ -1219,7 +1225,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
         url: wsUrl,
         canvas: $('canvas'),
         volume: muted ? 0 : (parseInt(vol.value, 10) || 0) / 100,
-        codec: format.value,
+        codec: formatCodec,
         onVideoDecode: onVideoFrame,
         onMessage: onMessage,
         onAudioBlocked: onAudioBlocked,
@@ -1267,7 +1273,13 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   };
   vol.oninput = function () { muted = false; applyVolume(); TVDMedia.resumeAudio(player); };
   quality.onchange = function () { if (current) playItem(current, { start: current.type === 'live' ? 0 : currentPlayTime() }); };
-  format.onchange = function () { if (current) playItem(current, { start: current.type === 'live' ? 0 : currentPlayTime() }); };
+  $('codecBtn').onclick = function () {
+    formatCodec = formatCodec === 'h265' ? 'h264' : 'h265';
+    lsSet('iptv_format', String(formatCodec));
+    setCodecLabel();
+    toast('Codec: ' + (formatCodec === 'h265' ? 'H.265' : 'H.264'));
+    if (current) playItem(current, { start: current.type === 'live' ? 0 : currentPlayTime() });
+  };
   $('fsBtn').onclick = function () {
     try {
       if (isFullscreen()) exitFs();

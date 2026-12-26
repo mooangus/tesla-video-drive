@@ -160,9 +160,11 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 .spacer{flex:1}
 .volwrap{display:flex;align-items:center;gap:2px}
 #vol{width:84px;height:24px;accent-color:#fff;cursor:pointer}
-.qwrap{display:inline-flex;align-items:center;gap:2px;height:40px;padding:0 8px;border-radius:20px;cursor:pointer}
-.qwrap:active{background:rgba(255,255,255,.16)}
-.qwrap .ic{width:20px;height:20px;color:#fff}
+.pselect{display:inline-flex;align-items:center;gap:4px;height:40px;padding:0 10px;border-radius:20px;cursor:pointer}
+.pselect:active{background:rgba(255,255,255,.16)}
+.pselect select{background:transparent;border:none;color:#fff;font-size:12px;font-weight:600;padding:0;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
+.pselect select option{background:#212121;color:#f1f1f1}
+.pselect .caret{width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid rgba(255,255,255,.9);flex:none}
 #quality{background:transparent;border:none;color:#fff;font-size:12px;font-weight:700;padding:6px 2px;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
 #quality option{background:#212121;color:#f1f1f1}
 
@@ -269,8 +271,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   .pbtn .ic{width:22px;height:22px}
   .ptime{font-size:12px;margin-left:2px}
   #vol{width:52px}
-  .qwrap{margin-left:auto;padding:0 4px;height:36px}
-  .qwrap .ic{width:18px;height:18px}
+  .pselect{margin-left:auto;padding:0 4px 0 8px;height:36px}
+  .pselect select{font-size:11px}
   .pcontrols{padding-top:22px}
   .overlay{padding-bottom:104px}
   .upthumb{width:140px}
@@ -362,16 +364,13 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
                   <button class="pbtn" id="muteBtn" type="button" title="Mute" aria-label="Mute"><span class="ic i-on" data-icon="volumeUp"></span><span class="ic i-off" data-icon="volumeOff"></span></button>
                   <input type="range" id="vol" min="0" max="100" value="100" aria-label="Volume">
                 </span>
-                <label class="qwrap" title="Quality"><span class="ic" data-icon="settings"></span><select id="quality" aria-label="Quality">
+                <label class="pselect" title="Quality"><select id="quality" aria-label="Quality">
                   <option value="360">360p</option>
                   <option value="480">480p</option>
                   <option value="720">720p</option>
                   <option value="1080">1080p</option>
-                </select></label>
-                <label class="qwrap" title="Video format"><span class="ic" data-icon="settings"></span><select id="format" aria-label="Video format">
-                  <option value="h264" selected>H.264 (WebCodecs)</option>
-                  <option value="h265">H.265 (WebCodecs)</option>
-                </select></label>
+                </select><span class="caret"></span></label>
+                <button class="pbtn" id="codecBtn" type="button" title="Video codec: H.264 — tap to switch to H.265 (lower bandwidth; falls back to H.264 if unsupported)" aria-label="Video codec">H.264</button>
                 <button class="pbtn" id="fsBtn" type="button" title="Fullscreen" aria-label="Fullscreen"><span class="ic i-on" data-icon="fullscreen"></span><span class="ic i-off" data-icon="fullscreenExit"></span></button>
               </div>
             </div>
@@ -422,9 +421,14 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   var overlay = $('overlay'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
   var fpsEl = $('fps'), hudState = $('hudState');
   var qualitySel = $('quality'), vol = $('vol');
-  var formatSel = $('format'), format = lsGet('yt_format', 'h264');
+  var codecBtn = $('codecBtn'), format = lsGet('yt_format', 'h264');
   if (['h264', 'h265'].indexOf(format) < 0) format = 'h264';
-  formatSel.value = format;
+  function setCodecLabel() {
+    codecBtn.textContent = format === 'h265' ? 'H.265' : 'H.264';
+    var other = format === 'h265' ? 'H.264' : 'H.265';
+    codecBtn.title = 'Video codec: ' + (format === 'h265' ? 'H.265' : 'H.264') + ' \u2014 tap to switch to ' + other + (format === 'h265' ? '' : ' (lower bandwidth; falls back to H.264 if unsupported)');
+  }
+  setCodecLabel();
   var gridEl = $('grid'), chipsEl = $('chips'), qInput = $('q');
   var playerBox = $('playerBox');
   var DEFAULT_TITLE = 'YouTube \u2014 Tesla Video Drive';
@@ -2225,9 +2229,11 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       }
     }
   };
-  formatSel.onchange = function () {
-    format = this.value === 'h265' ? 'h265' : 'h264';
+  codecBtn.onclick = function () {
+    format = format === 'h265' ? 'h264' : 'h265';
     lsSet('yt_format', String(format));
+    setCodecLabel();
+    toast('Codec: ' + (format === 'h265' ? 'H.265' : 'H.264'));
     if (current) {
       renderNowPlaying(current);
       if (session) {
