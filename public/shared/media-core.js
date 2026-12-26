@@ -370,14 +370,25 @@
         try { raw.close(); } catch (e) {}
         try { audioCtx.close(); } catch (e) {}
       },
-      volume: function (v) { if (audioGain) audioGain.gain.value = Math.max(0, Math.min(1, v || 0)); },
-      setVolume: function (v) { if (audioGain) audioGain.gain.value = Math.max(0, Math.min(1, v || 0)); },
+      setVolume: function (v) {
+        volume = Math.max(0, Math.min(1, Number(v) || 0));
+        if (audioGain) audioGain.gain.value = volume;
+      },
       audioOut: {
         context: audioCtx,
         resume: function () { return audioCtx.resume(); },
         running: function () { return audioCtx.state === 'running'; }
       }
     };
+    // The UIs assign player.volume = x (property style, like JSMpeg); expose
+    // volume as a getter/setter so assignment reaches the AudioContext gain
+    // instead of clobbering the property.
+    Object.defineProperty(api, 'volume', {
+      get: function () { return volume; },
+      set: function (v) { api.setVolume(v); },
+      configurable: true,
+      enumerable: true
+    });
 
     // VideoDecoder/AudioDecoder constructors need output + error callbacks.
     var videoDecoder = null;
@@ -406,8 +417,12 @@
           }
         });
         videoDecoder.configure({ codec: VID_CODEC });
-        // Audio is optional: a browser without AudioDecoder still gets video.
+        // AAC audio decode requires AudioDecoder. A browser without it (or
+        // one whose configure rejects the AAC config) cannot play sound on
+        // this path; fall back to the JSMpeg player so the stream still has
+        // audio (MPEG-1 video + MP2) instead of silent HD video.
         try {
+          if (!root.AudioDecoder) throw new Error('AudioDecoder unavailable');
           audioDecoder = new root.AudioDecoder({
             codec: 'mp4a.40.2',
             sampleRate: 44100,
@@ -422,17 +437,54 @@
             }
           });
           // AudioSpecificConfig for AAC-LC 44100 stereo: 0x12 0x10
-          audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
-        } catch (e2) { audioDecoder = null; }
+          var audioCfg = audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
+          if (audioCfg && audioCfg.catch) audioCfg.catch(function () {
+            try { opts.onMessage({ type: 'status', message: 'AAC audio decode unsupported here; switching to MPEG-1' }); } catch (e) {}
+            fallbackToJsmpeg();
+          });
+        } catch (e2) {
+          audioDecoder = null;
+          try { opts.onMessage({ type: 'status', message: 'AudioDecoder unavailable; switching to MPEG-1' }); } catch (e) {}
+          fallbackToJsmpeg();
+        }
       }).catch(function () { fallbackToJsmpeg(); });
     } catch (e) { fallbackToJsmpeg(); }
 
+    var fellBack = false;
     function fallbackToJsmpeg() {
+      if (fellBack) return;
+      fellBack = true;
       try { raw.close(); } catch (e) {}
       var u = String(opts.url || '').replace(/([?&])codec=(h265|h264)/g, '$1codec=mpeg1');
       opts.codec = 'mpeg1';
       opts.url = u;
-      try { createStreamPlayer(opts); } catch (e) {}
+      try {
+        var fb = createStreamPlayer(opts);
+        // The fallback player lives inside this closure; re-route the exposed
+        // api (unlock button, volume, teardown) to it so the page keeps
+        // controlling the stream that is actually playing.
+        if (fb) {
+          if (fb.audioOut) api.audioOut = fb.audioOut;
+          if (typeof fb.setVolume === 'function') {
+            api.setVolume = function (v) {
+              volume = Math.max(0, Math.min(1, Number(v) || 0));
+              try { fb.setVolume(volume); } catch (e) {}
+            };
+          }
+          if (typeof fb.destroy === 'function') {
+            api.destroy = function () {
+              try { fb.destroy(); } catch (e) {}
+              try { if (videoDecoder) videoDecoder.close(); } catch (e) {}
+              try { if (audioDecoder) audioDecoder.close(); } catch (e) {}
+              try { raw.close(); } catch (e) {}
+              try { audioCtx.close(); } catch (e) {}
+              gestureEvents.forEach(function (name) {
+                root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
+              });
+            };
+          }
+        }
+      } catch (e) {}
     }
 
     // Audio unlock: same gesture wiring as the JSMpeg path.
@@ -451,6 +503,17 @@
     gestureEvents.forEach(function (name) {
       root.document.addEventListener(name, onGesture, { passive: true, capture: true });
     });
+
+    // Autoplay-blocked detection (mirrors the JSMpeg path): if the context is
+    // still suspended shortly after startup, tell the UI so it can show the
+    // "Tap to enable sound" button. Without this the WebCodecs path played
+    // silent video with no hint that a tap would unlock it.
+    setTimeout(function () {
+      if (!audioRunning(api)) {
+        blocked = true;
+        if (opts.onAudioBlocked) opts.onAudioBlocked();
+      }
+    }, 350);
 
     return api;
   }

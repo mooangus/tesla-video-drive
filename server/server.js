@@ -310,7 +310,13 @@ app.post('/auth', express.urlencoded({ extended: false, limit: '16kb' }), (req, 
 });
 
 app.use(authMiddleware);
-app.use(express.static(PUBLIC_DIR));
+// Serve static assets with no-cache so browsers and any CDN in front
+// (Cloudflare) revalidate on every request — ETag/304 keeps it cheap.
+// Without this, edge caches serve stale player JS after a redeploy and
+// clients keep running old code with old bugs.
+app.use(express.static(PUBLIC_DIR, {
+  setHeaders: function (res) { res.setHeader('Cache-Control', 'no-cache'); },
+}));
 
 // ============================================================
 // PROBE: diagnostic report receiver
