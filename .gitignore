@@ -5,3 +5,4 @@ probe-reports/
 youtube-cookies.txt
 youtube-oauth.json
 youtube-oauth.json.*
+.ui-preview/

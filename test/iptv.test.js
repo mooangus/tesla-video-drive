@@ -52,7 +52,7 @@ global.fetch = async function (input, init) {
       { stream_id: 124, name: 'Live No EPG', stream_icon: 'https://img.example/live2.png', category_id: '10', epg_channel_id: 'live.noepg.uk' },
       { stream_id: 125, name: 'Live Missing EPG id', stream_icon: 'https://img.example/live3.png', category_id: '10', epg_channel_id: '' },
     ]);
-    if (action === 'get_vod_streams') return jsonResponse([{ stream_id: 456, name: 'Movie One', stream_icon: 'https://img.example/movie.png', category_id: '20', container_extension: 'm3u8' }]);
+    if (action === 'get_vod_streams') return jsonResponse([{ stream_id: 456, name: 'Movie One', stream_icon: 'https://img.example/movie.png', category_id: '20', container_extension: 'm3u8', info: { duration: '1:30:00', plot: 'A test movie', releaseDate: '2024' } }]);
     if (action === 'get_series') return jsonResponse([{ series_id: 789, name: 'Series One', cover: 'https://img.example/series.png', category_id: '30' }]);
     if (action === 'get_series_info') return jsonResponse({ info: { name: 'Series One', plot: 'A test series', cover: 'https://img.example/series.png' }, episodes: { '1': [{ id: 987, episode_num: 1, title: 'Episode One', container_extension: 'mp4', info: { duration: '45:00', plot: 'Pilot' } }] } });
     if (action === 'get_short_epg') {
@@ -167,6 +167,11 @@ test('IPTV client is served and credentials stay server-side while catalogs are 
   assert.match(html, /\/shared\/media-core\.js/);
   assert.match(html, /iptv-org/);
   assert.match(html, /source=public/);
+  assert.match(html, /class="masthead"/);
+  assert.match(html, /class="pcontrols"/);
+  assert.match(html, /id="fsBtn"/);
+  assert.match(html, /id="watchSide"/);
+  assert.match(html, /renderRecentSide/);
   assert.ok(!html.includes('/api/live-audio'));
   assert.ok(!html.includes('test-password'));
 
@@ -183,6 +188,7 @@ test('IPTV client is served and credentials stay server-side while catalogs are 
   const c = await channels.json();
   assert.equal(c.items[0].name, 'Live One');
   assert.equal(c.items[0].epgId, 'live.one');
+  assert.equal(c.items[0].duration, null, 'live channels have no duration');
   assert.ok(!JSON.stringify(c).includes('test-password'));
   assert.ok(upstreamCalls.every((call) => call.username === 'test-user' && call.password === 'test-password'));
 });
@@ -205,6 +211,8 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   let d = await r.json();
   assert.equal(d.items[0].id, '456');
   assert.equal(d.items[0].extension, 'm3u8');
+  assert.equal(d.items[0].duration, 5400, 'VOD "1:30:00" maps to seconds for the seek bar');
+  assert.equal(d.items[0].year, '2024');
 
   r = await fetch(base + '/api/iptv/list?type=series&category_id=30');
   d = await r.json();
@@ -214,6 +222,7 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   assert.equal(d.series.name, 'Series One');
   assert.equal(d.episodes[0].id, '987');
   assert.equal(d.episodes[0].season, 1);
+  assert.equal(d.episodes[0].duration, 2700, 'episode "45:00" maps to seconds');
 
   r = await fetch(base + '/api/iptv/epg?stream_id=123');
   d = await r.json();

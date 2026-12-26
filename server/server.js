@@ -2304,6 +2304,25 @@ function iptvListAction(type) {
   return type === 'live' ? 'get_live_streams' : (type === 'vod' ? 'get_vod_streams' : 'get_series');
 }
 
+// Xtream panels report durations as "HH:MM:SS", "MM:SS" or plain seconds.
+function iptvParseDuration(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) {
+    const n = parseInt(raw, 10);
+    return n > 0 && n <= 24 * 60 * 60 ? n : null;
+  }
+  const parts = raw.split(':');
+  if (parts.length > 3) return null;
+  let seconds = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parseInt(parts[i], 10);
+    if (!isFinite(p) || p < 0 || (i > 0 && p > 59) || (i === 0 && parts.length < 3 && p > 59)) return null;
+    seconds = seconds * 60 + p;
+  }
+  return seconds > 0 && seconds <= 24 * 60 * 60 ? seconds : null;
+}
+
 function iptvListItem(type, item) {
   if (!item || typeof item !== 'object') return null;
   const id = iptvId(type === 'series' ? item.series_id : item.stream_id);
@@ -2320,6 +2339,7 @@ function iptvListItem(type, item) {
     plot: String(info.plot || item.plot || '').slice(0, 2000),
     rating: String(info.rating || item.rating || '').slice(0, 20),
     year: String(info.releaseDate || info.year || item.year || '').slice(0, 12),
+    duration: type === 'live' ? null : (iptvParseDuration(info.duration) || iptvParseDuration(item.duration)),
   };
 }
 
@@ -2682,7 +2702,7 @@ app.get('/api/iptv/series/:id', async function (req, res) {
           episode: parseInt(episode.episode_num, 10) || 0,
           extension: /^[a-z0-9]{2,8}$/i.test(String(episode.container_extension || '')) ? String(episode.container_extension).toLowerCase() : 'mp4',
           plot: String(episode.info && episode.info.plot || '').slice(0, 2000),
-          duration: String(episode.info && episode.info.duration || '').slice(0, 20),
+          duration: iptvParseDuration(episode.info && episode.info.duration),
         });
       });
     });
