@@ -104,6 +104,10 @@ const IPTV_PASSWORD = process.env.IPTV_PASSWORD || '';
 // returns no data. For those channels the guide falls back to a public
 // XMLTV file; "{cc}" is replaced by the channel's country code (uk, us, ...).
 const IPTV_EPG_URL_TEMPLATE = (process.env.IPTV_EPG_URL_TEMPLATE || 'https://iptv-epg.org/files/epg-{cc}.xml.gz').trim();
+// Free public channels (iptv-org) used when no Xtream provider is configured
+// or the subscription has expired. The playlist is fetched and parsed
+// server-side only; clients reference channels by opaque ids.
+const IPTV_PUBLIC_URL = (process.env.IPTV_PUBLIC_PLAYLIST_URL || 'https://iptv-org.github.io/iptv/index.m3u').trim();
 const IPTV_EPG_CACHE_MS = 6 * 60 * 60 * 1000;
 const iptvMediaSessions = new Map();
 const iptvXmltvCache = new Map();
@@ -2319,6 +2323,197 @@ function iptvListItem(type, item) {
   };
 }
 
+// ---------- Public channel catalog (iptv-org) ----------
+// Fallback catalog for when no Xtream provider is configured or its
+// subscription has expired: the free iptv-org playlist of publicly
+// accessible live channels. The playlist is downloaded server-side, parsed
+// once and cached for hours. Clients only ever reference channels by opaque
+// sha1 ids and receive short-lived playback tokens, so no user-supplied URL
+// reaches ffmpeg. Entries pointing at private/loopback networks or non-HTTP
+// protocols are dropped, and a channel's declared HTTP headers (user agent /
+// referrer) are replayed by ffmpeg for streams that require them.
+const IPTV_PUBLIC_TTL_MS = 6 * 60 * 60 * 1000;
+const IPTV_PUBLIC_ERROR_MS = 10 * 60 * 1000;
+const IPTV_PUBLIC_MAX_CHANNELS = 20000;
+let iptvPublicCache = { expiresAt: 0, failedUntil: 0, pending: null, channels: [], byId: new Map(), categories: [] };
+
+function iptvPublicRequested(req) {
+  return String((req.query && req.query.source) || '') === 'public';
+}
+
+function iptvPublicHeaderValue(value, maxLen) {
+  // Header values are external input: strip anything that could inject
+  // additional headers (CRLF) before ffmpeg replays them.
+  // eslint-disable-next-line no-control-regex -- strip control characters on purpose
+  return String(value || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, maxLen);
+}
+
+function iptvPublicHostBlocked(host) {
+  host = String(host || '').toLowerCase();
+  if (!host) return true;
+  if (host === 'localhost' || host.slice(-10) === '.localhost') return true;
+  let h = host.replace(/^\[|\]$/g, '');
+  if (/^::ffff:/.test(h)) h = h.slice(7).replace(/^\[|\]$/g, '');
+  const parts = h.indexOf(':') < 0 ? h.split('.') : null;
+  if (parts && parts.length === 4 && parts.every(function (part) { return /^\d{1,3}$/.test(part) && Number(part) <= 255; })) {
+    const a = Number(parts[0]), b = Number(parts[1]);
+    // Loopback, this-network, RFC1918, link-local, multicast/reserved.
+    return a === 0 || a === 127 || a === 10
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 169 && b === 254)
+      || a >= 224;
+  }
+  if (h.indexOf(':') >= 0) {
+    // IPv6 literals: unspecified/loopback, unique-local (fc00::/7), link-local (fe80::/10).
+    return h === '::' || h === '::1' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h);
+  }
+  return false;
+}
+
+function iptvPublicStreamUrl(raw) {
+  let u;
+  try { u = new URL(String(raw).trim()); } catch (e) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  if (iptvPublicHostBlocked(u.hostname)) return null;
+  return u;
+}
+
+// "#EXTINF:-1 attr="v",Title" — find the comma that ends the attribute block
+// (attribute values are quoted and may themselves contain commas).
+function iptvPublicParseExtinf(line) {
+  const body = line.slice(line.indexOf(':') + 1);
+  let inQuote = false;
+  let comma = -1;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body.charAt(i);
+    if (ch === '"') inQuote = !inQuote;
+    else if (ch === ',' && !inQuote) { comma = i; break; }
+  }
+  if (comma < 0) return null;
+  const attrs = body.slice(0, comma);
+  function pick(name) {
+    const m = new RegExp(name + '="([^"]*)"').exec(attrs);
+    return m ? m[1] : '';
+  }
+  return {
+    title: body.slice(comma + 1).trim(),
+    tvgId: pick('tvg-id'),
+    logo: pick('tvg-logo'),
+    groups: pick('group-title'),
+    userAgent: pick('http-user-agent'),
+    referrer: pick('http-referrer'),
+  };
+}
+
+function iptvPublicParsePlaylist(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const byId = new Map();
+  const channels = [];
+  const catCounts = new Map();
+  let entry = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (channels.length >= IPTV_PUBLIC_MAX_CHANNELS) break;
+    const line = lines[i].trim();
+    if (!line) continue;
+    if (line.charCodeAt(0) === 0x23) { // '#'
+      if (/^#EXTINF:/i.test(line)) {
+        entry = iptvPublicParseExtinf(line);
+      } else if (entry && /^#EXTVLCOPT:/i.test(line)) {
+        const opt = line.slice(11).trim();
+        const eq = opt.indexOf('=');
+        if (eq > 0) {
+          const key = opt.slice(0, eq).trim().toLowerCase();
+          const val = opt.slice(eq + 1).trim();
+          if (key === 'http-user-agent' && !entry.userAgent) entry.userAgent = val;
+          else if (key === 'http-referrer' && !entry.referrer) entry.referrer = val;
+        }
+      }
+      continue;
+    }
+    if (!entry) continue;
+    const current = entry;
+    entry = null;
+    const url = iptvPublicStreamUrl(line);
+    if (!url) continue;
+    const urlText = url.href;
+    let id;
+    try { id = crypto.createHash('sha1').update(urlText).digest('hex').slice(0, 12); } catch (e) { continue; }
+    if (byId.has(id)) continue;
+    const groups = String(current.groups || '').split(';').map(function (g) { return g.trim(); }).filter(Boolean);
+    if (!groups.length) groups.push('Other');
+    const item = {
+      id: id,
+      type: 'live',
+      name: String(current.title || '').trim().slice(0, 240) || 'Channel',
+      categoryId: groups[0],
+      groups: groups,
+      logo: /^https?:\/\//i.test(String(current.logo || '')) ? String(current.logo).trim().slice(0, 1000) : '',
+      epgId: String(current.tvgId || '').slice(0, 200),
+      extension: 'm3u8',
+      url: urlText,
+      userAgent: iptvPublicHeaderValue(current.userAgent, 300),
+      referrer: iptvPublicHeaderValue(current.referrer, 500),
+    };
+    channels.push(item);
+    byId.set(id, item);
+    groups.forEach(function (g) { catCounts.set(g, (catCounts.get(g) || 0) + 1); });
+  }
+  const categories = Array.from(catCounts.keys()).sort(function (a, b) { return a.toLowerCase().localeCompare(b.toLowerCase()); })
+    .map(function (name) { return { id: name, name: name, count: catCounts.get(name) }; });
+  return { channels: channels, byId: byId, categories: categories };
+}
+
+async function iptvPublicFetchOnce() {
+  const response = await fetch(IPTV_PUBLIC_URL, {
+    headers: { 'User-Agent': 'tesla-video-drive (+https://github.com/mooangus/tesla-video-drive)' },
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!response.ok) throw new Error('Public playlist returned HTTP ' + response.status);
+  const text = await response.text();
+  if (!text || text.length < 64 || text.indexOf('#EXTINF') < 0) throw new Error('Public playlist is not a valid M3U list');
+  const parsed = iptvPublicParsePlaylist(text);
+  if (!parsed.channels.length) throw new Error('Public playlist contained no playable channels');
+  return parsed;
+}
+
+// Single-flight cached accessor: concurrent requests share one fetch, a
+// stale catalog keeps serving for a grace period when a refresh fails, and a
+// cold cache that cannot be filled is negative-cached briefly.
+async function iptvPublicCatalog() {
+  if (iptvPublicCache.pending) {
+    try { await iptvPublicCache.pending; } catch (e) { /* handled below via cache state */ }
+  }
+  if (iptvPublicCache.expiresAt > Date.now()) return iptvPublicCache;
+  if (iptvPublicCache.failedUntil > Date.now()) throw new Error('The public channel list is temporarily unavailable; try again in a few minutes');
+  if (iptvPublicCache.pending) return iptvPublicCache.pending;
+  const pending = iptvPublicFetchOnce().then(function (parsed) {
+    const fresh = { expiresAt: Date.now() + IPTV_PUBLIC_TTL_MS, failedUntil: 0, pending: null, channels: parsed.channels, byId: parsed.byId, categories: parsed.categories };
+    iptvPublicCache = fresh;
+    return fresh;
+  }, function (e) {
+    const previous = iptvPublicCache;
+    iptvPublicCache = {
+      expiresAt: previous.channels.length ? Date.now() + IPTV_PUBLIC_ERROR_MS : 0,
+      failedUntil: previous.channels.length ? 0 : Date.now() + IPTV_PUBLIC_ERROR_MS,
+      pending: null,
+      channels: previous.channels,
+      byId: previous.byId,
+      categories: previous.categories,
+    };
+    throw e;
+  });
+  iptvPublicCache = Object.assign({}, iptvPublicCache, { pending: pending });
+  return pending;
+}
+
+// Client-facing shape matches the Xtream live item (minus internals: the
+// direct stream URL and its required HTTP headers never leave the server).
+function iptvPublicListItem(item) {
+  return { id: item.id, type: 'live', name: item.name, categoryId: item.categoryId, logo: item.logo, extension: item.extension, epgId: item.epgId };
+}
+
 app.get('/api/iptv/account', async function (req, res) {
   const cfg = iptvReady(res);
   if (!cfg) return;
@@ -2341,6 +2536,13 @@ app.get('/api/iptv/account', async function (req, res) {
 });
 
 app.get('/api/iptv/categories', async function (req, res) {
+  if (iptvPublicRequested(req)) {
+    let catalog;
+    try { catalog = await iptvPublicCatalog(); } catch (e) {
+      return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
+    }
+    return res.set('Cache-Control', 'private, max-age=300').json({ type: 'live', categories: catalog.categories });
+  }
   const cfg = iptvReady(res);
   if (!cfg) return;
   const type = iptvType(String(req.query.type || 'live'));
@@ -2359,6 +2561,27 @@ app.get('/api/iptv/categories', async function (req, res) {
 });
 
 app.get('/api/iptv/list', async function (req, res) {
+  if (iptvPublicRequested(req)) {
+    let catalog;
+    try { catalog = await iptvPublicCatalog(); } catch (e) {
+      return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
+    }
+    const categoryId = String(req.query.category_id || '').slice(0, 120);
+    const q = String(req.query.q || '').trim().slice(0, 120).toLowerCase();
+    const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+    const limit = Math.max(1, Math.min(250, parseInt(req.query.limit, 10) || 60));
+    let items = catalog.channels;
+    if (categoryId) items = items.filter(function (ch) { return ch.groups.indexOf(categoryId) >= 0; });
+    if (q) items = items.filter(function (ch) { return ch.name.toLowerCase().indexOf(q) >= 0; });
+    const total = items.length;
+    return res.set('Cache-Control', 'private, max-age=60').json({
+      type: 'live',
+      items: items.slice(offset, offset + limit).map(iptvPublicListItem),
+      offset: offset,
+      total: total,
+      hasMore: offset + limit < total,
+    });
+  }
   const cfg = iptvReady(res);
   if (!cfg) return;
   const type = iptvType(String(req.query.type || ''));
@@ -2395,6 +2618,22 @@ function iptvSearchCatalog(cfg, type) {
 }
 
 app.get('/api/iptv/search', async function (req, res) {
+  if (iptvPublicRequested(req)) {
+    let catalog;
+    try { catalog = await iptvPublicCatalog(); } catch (e) {
+      return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
+    }
+    const q = String(req.query.q || '').trim().toLowerCase().slice(0, 120);
+    if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search' });
+    const matching = catalog.channels.filter(function (ch) { return ch.name.toLowerCase().indexOf(q) >= 0; })
+      .sort(function (a, b) {
+        const aStarts = a.name.toLowerCase().indexOf(q) === 0 ? 0 : 1;
+        const bStarts = b.name.toLowerCase().indexOf(q) === 0 ? 0 : 1;
+        return aStarts - bStarts || a.name.localeCompare(b.name);
+      })
+      .slice(0, 40).map(iptvPublicListItem);
+    return res.set('Cache-Control', 'private, max-age=30').json({ query: q, groups: { live: matching }, total: matching.length, partial: false });
+  }
   const cfg = iptvReady(res);
   if (!cfg) return;
   const q = String(req.query.q || '').trim().toLowerCase().slice(0, 120);
@@ -2757,21 +2996,38 @@ function iptvStreamUrlIsValid(raw) {
   return /^\/(?:[^/]+\/)*(?:live|movie|series)\/[^/]+\/[^/]+\/\d{1,20}\.[a-z0-9]{2,8}$/i.test(u.pathname);
 }
 
-app.post('/api/iptv/play', function (req, res) {
+function iptvMintPlaybackToken(session) {
+  const now = Date.now();
+  iptvMediaSessions.forEach(function (existing, token) { if (!existing || existing.expiresAt <= now) iptvMediaSessions.delete(token); });
+  while (iptvMediaSessions.size >= 3000) iptvMediaSessions.delete(iptvMediaSessions.keys().next().value);
+  const token = crypto.randomBytes(24).toString('hex');
+  iptvMediaSessions.set(token, Object.assign({ expiresAt: now + 8 * 60 * 60 * 1000 }, session));
+  return token;
+}
+
+app.post('/api/iptv/play', async function (req, res) {
+  const codec = String(req.query.codec || 'h264');
+  if (codec !== 'h264' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
+  if (iptvPublicRequested(req)) {
+    let catalog;
+    try { catalog = await iptvPublicCatalog(); } catch (e) {
+      return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
+    }
+    const id = String(req.query.id || '');
+    if (!/^[0-9a-f]{12}$/.test(id)) return res.status(400).json({ error: 'Invalid channel id' });
+    const item = catalog.byId.get(id);
+    if (!item) return res.status(404).json({ error: 'That channel is no longer in the public list \u2014 refresh and pick it again' });
+    const token = iptvMintPlaybackToken({ url: item.url, type: 'live', codec: codec, source: 'public', userAgent: item.userAgent, referrer: item.referrer });
+    return res.set('Cache-Control', 'no-store').json({ token: token, type: 'live', codec: codec, source: 'public', expiresIn: 8 * 60 * 60 });
+  }
   const cfg = iptvReady(res);
   if (!cfg) return;
   const type = iptvType(String(req.query.type || ''));
   const id = iptvId(req.query.id);
-  const codec = String(req.query.codec || 'h264');
-  if (codec !== 'h264' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
   if (!type || !id) return res.status(400).json({ error: 'type and numeric id are required' });
   const url = iptvStreamUrl(cfg, type, id, String(req.query.extension || 'mp4'));
   if (!iptvStreamUrlIsValid(url)) return res.status(400).json({ error: 'The configured stream host does not match the IPTV provider' });
-  const now = Date.now();
-  iptvMediaSessions.forEach(function (session, token) { if (!session || session.expiresAt <= now) iptvMediaSessions.delete(token); });
-  while (iptvMediaSessions.size >= 3000) iptvMediaSessions.delete(iptvMediaSessions.keys().next().value);
-  const token = crypto.randomBytes(24).toString('hex');
-  iptvMediaSessions.set(token, { url: url, type: type, codec: codec, expiresAt: now + 8 * 60 * 60 * 1000 });
+  const token = iptvMintPlaybackToken({ url: url, type: type, codec: codec });
   res.set('Cache-Control', 'no-store').json({ token: token, type: type, codec: codec, expiresIn: 8 * 60 * 60 });
 });
 
@@ -2949,6 +3205,10 @@ function createStreamJob(key, source, scale) {
     if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs());
     else if (source.type === 'twitch') args.push('-rw_timeout', '15000000');
     else if (source.start > 0) args.push('-ss', String(Math.floor(source.start)));
+    // Some public channels only serve requests carrying a specific user
+    // agent / referrer declared alongside them in the playlist.
+    if (source.userAgent) args.push('-user_agent', source.userAgent);
+    if (source.referrer) args.push('-headers', 'Referer: ' + source.referrer + '\r\n');
     args.push.apply(args, FFMPEG_INPUT_SAFETY);
     args.push('-i', streamUrl);
     args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
@@ -3099,11 +3359,26 @@ function streamChannelOrUrl(ws, channelOrUrl, scale, codec) {
 
 function streamIptv(ws, token, scale, codec, start) {
   const session = iptvPlaybackSession(token);
-  if (!session || !iptvStreamUrlIsValid(session.url)) {
+  const expired = function () {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
     try { ws.close(); } catch (e) {}
+  };
+  if (!session) { expired(); return; }
+  if (session.source === 'public') {
+    // The URL was validated against the cached iptv-org playlist when the
+    // playback token was minted; public channels are live-only.
+    subscribeStream(ws, {
+      type: 'iptv', url: session.url,
+      live: true,
+      realtime: false,
+      codec: codec,
+      start: 0,
+      userAgent: session.userAgent || '',
+      referrer: session.referrer || '',
+    }, scale || '1280:720');
     return;
   }
+  if (!iptvStreamUrlIsValid(session.url)) { expired(); return; }
   // Seeking applies to provider VOD files only; live channels always join at
   // the live edge regardless of any start parameter.
   const seekStart = session.type === 'live' ? 0 : parseStart(start);

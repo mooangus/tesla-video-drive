@@ -79,7 +79,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0, epgCategory: '', epgOffset: 0, epgHasMore: false, epgChannels: [] };
   var current = null, mediaToken = '', player = null, watch = null, fpsCount = 0, lastFps = 0, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
-  var paused = null, playOffset = 0;
+  var paused = null, playOffset = 0, publicMode = false;
   var quality = $('quality'), volume = $('volume'), muted = false, format = $('format');
   var LS_FAV = 'iptv_favorites', LS_RECENT = 'iptv_recent';
 
@@ -152,7 +152,9 @@
     var body = document.createElement('div'); body.className = 'body';
     var name = document.createElement('div'); name.className = 'name'; name.textContent = item.name || 'Untitled'; body.appendChild(name);
     var sub = document.createElement('div'); sub.className = 'sub';
-    sub.textContent = item.type === 'live' ? (item.epgId ? 'EPG: ' + item.epgId : 'Live channel') : (item.type === 'series' ? 'Series' : (item.year || item.extension || 'Movie'));
+    sub.textContent = item.type === 'live'
+      ? (publicMode ? (item.categoryId || 'Live channel') : (item.epgId ? 'EPG: ' + item.epgId : 'Live channel'))
+      : (item.type === 'series' ? 'Series' : (item.year || item.extension || 'Movie'));
     body.appendChild(sub);
     var actions = document.createElement('div'); actions.className = 'actions';
     var play = document.createElement('button'); play.className = 'btn primary'; play.type = 'button'; play.textContent = item.type === 'series' ? 'Episodes' : 'Play';
@@ -161,7 +163,7 @@
     var fav = document.createElement('button'); fav.className = 'btn icon' + (isFavorite(item) ? ' saved' : ''); fav.type = 'button'; fav.textContent = isFavorite(item) ? '★' : '☆'; fav.title = 'Toggle favorite';
     fav.onclick = function () { toggleFavorite(item); };
     actions.appendChild(fav);
-    if (item.type === 'live') {
+    if (item.type === 'live' && !publicMode) {
       var guide = document.createElement('button'); guide.className = 'btn icon'; guide.type = 'button'; guide.textContent = 'EPG'; guide.onclick = function () { loadEpg(item, 'guidePanel'); };
       actions.appendChild(guide);
     }
@@ -198,7 +200,7 @@
     $('listTitle').textContent = 'Searching Live TV, Movies and Series…'; $('listMeta').textContent = '';
     setNotice(''); $('grid').innerHTML = '<div class="empty">Searching all sections…</div>';
     $('search').value = q; setActiveNav();
-    json('/api/iptv/search?q=' + encodeURIComponent(q)).then(function (d) {
+    json('/api/iptv/search?q=' + encodeURIComponent(q) + (publicMode ? '&source=public' : '')).then(function (d) {
       if (req !== state.req) return;
       var count = renderGlobalResults(d.groups || {});
       $('listTitle').textContent = 'Search results';
@@ -211,7 +213,8 @@
     });
   }
   function loadCategories() {
-    return json('/api/iptv/categories?type=' + encodeURIComponent(state.type)).then(function (d) {
+    if (publicMode) state.type = 'live';
+    return json('/api/iptv/categories?type=' + encodeURIComponent(state.type) + (publicMode ? '&source=public' : '')).then(function (d) {
       renderCategories(d.categories || []);
     }).catch(function (e) { renderCategories([]); setNotice(e.message, true); });
   }
@@ -219,7 +222,8 @@
     if (state.view !== 'list') return;
     var req = ++state.req;
     var offset = append ? state.offset : 0;
-    var params = new URLSearchParams({ type: state.type, offset: String(offset), limit: '60' });
+    var params = new URLSearchParams({ type: publicMode ? 'live' : state.type, offset: String(offset), limit: '60' });
+    if (publicMode) params.set('source', 'public');
     if (state.category) params.set('category_id', state.category);
     if (state.q) params.set('q', state.q);
     setNotice('');
@@ -242,7 +246,7 @@
   }
   function switchType(type) {
     stopPlayer();
-    state.view = 'list'; state.type = type; state.category = ''; state.q = '';
+    state.view = 'list'; state.type = publicMode ? 'live' : type; state.category = ''; state.q = '';
     $('search').value = ''; $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false;
     setActiveNav();
     loadCategories().then(function () { loadList(false); });
@@ -524,14 +528,14 @@
     $('playerTitle').textContent = item.name || 'IPTV stream';
     $('playerChannel').textContent = item.type === 'live' ? 'LIVE TV' : (item.type === 'vod' ? 'Movie' : 'Series episode');
     $('playerMeta').textContent = item.year || item.extension || '';
-    $('playerGuide').hidden = true; $('playerEpg').hidden = item.type !== 'live';
+    $('playerGuide').hidden = true; $('playerEpg').hidden = item.type !== 'live' || publicMode;
     $('hud').textContent = item.type === 'live' ? 'LIVE' : 'VOD';
     renderPlayerFavorite(); setOverlay('Requesting secure stream…', true, null);
     playOffset = start;
     updatePlayUi();
     updatePlayerTime(start);
     var seq = playSeq;
-    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4') + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264'), { method: 'POST' }).then(function (d) {
+    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4') + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264') + (publicMode ? '&source=public' : ''), { method: 'POST' }).then(function (d) {
       if (current !== item || seq !== playSeq) return;
       mediaToken = d.token;
       startPipes(d.token, item, seq, start);
@@ -657,13 +661,31 @@
   };
 
   updatePlayUi();
+  var publicNotice = '';
+  function usePublicChannels(reason) {
+    publicMode = true;
+    publicNotice = reason;
+    $('accountStatus').textContent = 'Free channels · iptv-org';
+    setNotice(reason, false);
+    ['navGuide', 'navVod', 'navSeries'].forEach(function (id) { $(id).hidden = true; });
+  }
   json('/api/iptv/account').then(function (d) {
-    $('accountStatus').textContent = d.connected ? ('Connected · ' + (d.status || d.username || 'Xtream')) : 'Provider not connected';
-  }).catch(function (e) {
-    $('accountStatus').textContent = 'Provider not connected';
-    setNotice(e.message + ' Configure the IPTV_BASE_URL, IPTV_USERNAME and IPTV_PASSWORD variables on the server.', true);
+    if (d && d.connected && d.status !== 'Expired' && !(d.expiresAt && d.expiresAt <= Date.now())) {
+      $('accountStatus').textContent = 'Connected · ' + (d.status || d.username || 'Xtream');
+    } else if (d && d.connected) {
+      usePublicChannels('The IPTV subscription has expired \u2014 showing free public channels from iptv-org.');
+    } else {
+      usePublicChannels('No IPTV provider is configured or reachable \u2014 showing free public channels from iptv-org.');
+    }
+  }, function () {
+    usePublicChannels('No IPTV provider is configured or reachable \u2014 showing free public channels from iptv-org.');
+  }).then(function () {
+    if (publicMode) state.type = 'live';
+    loadCategories().then(function () { loadList(false); }).then(function () {
+      // loadList clears notices; re-show why free channels are being listed.
+      if (publicMode && publicNotice) setNotice(publicNotice, false);
+    });
   });
-  loadCategories().then(function () { loadList(false); });
 })();
 </script>
 </body>

@@ -89,8 +89,38 @@ global.fetch = async function (input, init) {
     return new Response(stream, { status: 200, headers: { 'content-type': 'application/gzip' } });
   }
   if (url.hostname === 'epg.test') return new Response('not found', { status: 404 });
+  if (url.hostname === 'iptv-org.github.io' && url.pathname === '/iptv/index.m3u') {
+    return new Response(PUBLIC_PLAYLIST, { status: 200, headers: { 'content-type': 'audio/x-mpegurl' } });
+  }
   return realFetch(input, init);
 };
+
+// Small iptv-org-style playlist: plain entry, multi-group entry with
+// #EXTVLCOPT headers, inline http-user-agent attribute, an entry without a
+// group, and entries that must be dropped (private/loopback IP, duplicate
+// URL, non-HTTP protocol).
+const PUBLIC_PLAYLIST = [
+  '#EXTM3U x-tvg-url="https://epg.example/guide.xml.gz"',
+  '#EXTINF:-1 tvg-id="AlphaOne.us" tvg-logo="https://img.example/alpha.png" group-title="News",Alpha One (720p)',
+  'https://cdn.example.com/alpha/index.m3u8',
+  '#EXTINF:-1 tvg-id="BetaTwo.us" tvg-logo="https://img.example/beta.png" group-title="News;Business",Beta Two (1080p)',
+  '#EXTVLCOPT:http-user-agent=BetaAgent/1.0',
+  '#EXTVLCOPT:http-referrer=https://ref.example/beta',
+  'https://cdn.example.com/beta/index.m3u8',
+  '#EXTINF:-1 tvg-id="GammaThree.us" http-user-agent="GammaAgent/2.0" group-title="Kids",Gamma Three',
+  'https://cdn.example.com/gamma/index.m3u8',
+  '#EXTINF:-1 tvg-id="NoGroup.us",No Group Channel',
+  'https://cdn.example.com/nogroup/index.m3u8',
+  '#EXTINF:-1 tvg-id="Private.home" group-title="News",Private Network',
+  'http://192.168.1.5/secret/index.m3u8',
+  '#EXTINF:-1 tvg-id="Loop.home" group-title="News",Loopback',
+  'http://127.0.0.1:8080/x/index.m3u8',
+  '#EXTINF:-1 tvg-id="Dup.us" group-title="News",Duplicate URL',
+  'https://cdn.example.com/alpha/index.m3u8',
+  '#EXTINF:-1 tvg-id="Ftp.us" group-title="News",FTP Protocol',
+  'ftp://cdn.example.com/x.m3u8',
+  '',
+].join('\n');
 
 const srv = require('../server/server');
 let server, base, wsBase;
@@ -135,6 +165,8 @@ test('IPTV client is served and credentials stay server-side while catalogs are 
   assert.match(html, /epgGrid/);
   assert.match(html, /TVDMedia\.createStreamPlayer/);
   assert.match(html, /\/shared\/media-core\.js/);
+  assert.match(html, /iptv-org/);
+  assert.match(html, /source=public/);
   assert.ok(!html.includes('/api/live-audio'));
   assert.ok(!html.includes('test-password'));
 
@@ -283,6 +315,96 @@ test('IPTV VOD accepts a start offset that input-seeks the provider file; live i
   assert.ok(!liveArgs.includes('-ss'), 'live streams must never receive a seek offset');
   assert.match(liveArgs, /-re /);
   assert.match(liveArgs, /\/live\/test-user\/test-password\/123\.ts/);
+});
+
+test('public iptv-org fallback serves a filtered catalog, opaque tokens and header-aware ffmpeg args', async () => {
+  // Catalog + categories: multi-group entries appear under every group,
+  // ungrouped channels land in Other, and hostile entries are dropped.
+  let r = await fetch(base + '/api/iptv/categories?type=live&source=public');
+  assert.equal(r.status, 200);
+  let d = await r.json();
+  assert.deepEqual(d.categories.map(function (c) { return c.id; }), ['Business', 'Kids', 'News', 'Other']);
+  assert.ok(!JSON.stringify(d).includes('cdn.example.com'), 'categories must not leak stream URLs');
+
+  r = await fetch(base + '/api/iptv/list?type=live&source=public&limit=2');
+  d = await r.json();
+  assert.equal(d.type, 'live');
+  assert.equal(d.total, 4, 'private/loopback/duplicate/ftp entries must be dropped');
+  assert.equal(d.items.length, 2);
+  assert.equal(d.hasMore, true);
+  assert.ok(d.items.every(function (item) { return /^[0-9a-f]{12}$/.test(item.id); }), 'ids are opaque 12-hex hashes');
+  assert.ok(!JSON.stringify(d.items).includes('cdn.example.com'), 'list items must not leak stream URLs');
+  assert.ok(!JSON.stringify(d.items).includes('BetaAgent'), 'list items must not leak channel headers');
+
+  r = await fetch(base + '/api/iptv/list?type=live&source=public&category_id=' + encodeURIComponent('Business'));
+  d = await r.json();
+  assert.equal(d.items.map(function (item) { return item.name; }).join(), 'Beta Two (1080p)');
+
+  r = await fetch(base + '/api/iptv/list?type=live&source=public&q=alpha');
+  d = await r.json();
+  assert.equal(d.items.map(function (item) { return item.name; }).join(), 'Alpha One (720p)');
+
+  r = await fetch(base + '/api/iptv/list?type=live&source=public&category_id=' + encodeURIComponent('News'));
+  d = await r.json();
+  const names = d.items.map(function (item) { return item.name; });
+  assert.ok(!names.includes('Private Network') && !names.includes('Loopback') && !names.includes('Duplicate URL') && !names.includes('FTP Protocol'), JSON.stringify(names));
+
+  // Global search: live-only group, same shape the page already renders.
+  r = await fetch(base + '/api/iptv/search?q=two&source=public');
+  d = await r.json();
+  assert.deepEqual(Object.keys(d.groups), ['live']);
+  assert.equal(d.groups.live[0].name, 'Beta Two (1080p)');
+
+  // Playback: opaque token -> ffmpeg reads the exact playlist URL, live-paced,
+  // and replays the channel's declared headers.
+  const beta = (await (await fetch(base + '/api/iptv/list?type=live&source=public&category_id=' + encodeURIComponent('Business'))).json()).items[0];
+  r = await fetch(base + '/api/iptv/play?type=live&id=' + beta.id + '&source=public', { method: 'POST' });
+  assert.equal(r.status, 200);
+  const granted = await r.json();
+  assert.equal(granted.source, 'public');
+  assert.equal(granted.type, 'live');
+  assert.ok(!JSON.stringify(granted).includes('cdn.example.com'), 'the play response must not leak the stream URL');
+
+  const ws = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(granted.token) + '&quality=480');
+  assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
+  assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
+  // The -headers argument legitimately contains a CRLF; the fake ffmpeg's
+  // `echo "$@"` splits its log line there, so rejoin before matching.
+  function publicFfArgs() {
+    const raw = fs.readFileSync(ffLog, 'utf8').replace(/\r\n/g, '');
+    const lines = raw.trim().split('\n').filter(Boolean);
+    return lines[lines.length - 1];
+  }
+  let args = publicFfArgs();
+  assert.match(args, /-re -rw_timeout 15000000 -user_agent BetaAgent\/1.0 -headers Referer: https:\/\/ref\.example\/beta -protocol_whitelist/);
+  assert.match(args, /-i https:\/\/cdn\.example\.com\/beta\/index\.m3u8/);
+  assert.ok(!args.includes('-ss'), 'public channels are live-only and never seek');
+
+  // Inline EXTINF header attributes are replayed too.
+  const gamma = (await (await fetch(base + '/api/iptv/list?type=live&source=public&category_id=' + encodeURIComponent('Kids'))).json()).items[0];
+  r = await fetch(base + '/api/iptv/play?type=live&id=' + gamma.id + '&source=public&codec=h265', { method: 'POST' });
+  const gammaGrant = await r.json();
+  assert.equal(gammaGrant.codec, 'h265');
+  await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(gammaGrant.token) + '&quality=480&codec=h265');
+  args = publicFfArgs();
+  assert.match(args, /-user_agent GammaAgent\/2.0/);
+  assert.match(args, /-c:v libx265/);
+
+  // Unknown or malformed ids are rejected; the stream URL is never guessable.
+  r = await fetch(base + '/api/iptv/play?type=live&id=000000000000&source=public', { method: 'POST' });
+  assert.equal(r.status, 404);
+  r = await fetch(base + '/api/iptv/play?type=live&id=not-a-hash&source=public', { method: 'POST' });
+  assert.equal(r.status, 400);
+  r = await fetch(base + '/api/iptv/play?type=live&id=000000000000&source=public&codec=h266', { method: 'POST' });
+  assert.equal(r.status, 400);
+  const bad = await wsPlay(wsBase + '/ws/stream?iptv=' + '0'.repeat(48) + '&quality=480');
+  assert.ok(bad.messages.some(function (m) { return m.type === 'error'; }), JSON.stringify(bad));
+
+  // The Xtream endpoints stay untouched when source=public is absent.
+  r = await fetch(base + '/api/iptv/categories?type=live');
+  assert.equal(r.status, 200);
+  d = await r.json();
+  assert.ok(d.categories.some(function (c) { return c.name === 'News'; }), 'provider categories still served without source=public');
 });
 
 test('IPTV routes validate identifiers and deny malformed playback grants', async () => {

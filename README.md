@@ -183,6 +183,7 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 | `IPTV_STREAM_BASE_URL` | Optional separate Xtream stream/CDN base URL; defaults to `IPTV_BASE_URL` |
 | `IPTV_USERNAME` / `IPTV_PASSWORD` | Xtream account credentials; kept server-side and never returned to the browser |
 | `IPTV_EPG_URL_TEMPLATE` | Optional public XMLTV fallback used when a provider's EPG API returns no data for a channel that carries an `epg_channel_id`. `"{cc}"` is replaced with the channel's country code (uk, us, ca, …). Defaults to `https://iptv-epg.org/files/epg-{cc}.xml.gz`; guides are streamed, parsed in memory and cached for 6 hours |
+| `IPTV_PUBLIC_PLAYLIST_URL` | Free public channel list used when no provider is configured or the subscription has expired. Defaults to `https://iptv-org.github.io/iptv/index.m3u`; it is fetched and parsed server-side, filtered (HTTP(S) only, private/loopback hosts dropped) and cached for 6 hours |
 | `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
 | `ALLOWED_ORIGINS` | Optional comma-separated extra browser origins allowed to open WebSocket streams (e.g. `https://tesla.moo.pics`). Only needed when a reverse proxy rewrites the `Host` header and does not forward `X-Forwarded-Host`/`Forwarded` and the browser does not send `Sec-Fetch-Site: same-origin` |
 | `TRUST_PROXY` | Set to `1`/`true` only when behind a trusted reverse proxy that sets `X-Forwarded-For`; makes per-IP rate limits key on the client address instead of the proxy's |
@@ -370,6 +371,8 @@ Requires `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` and a signed-in `tvd_yt_sessi
 ### IPTV (Xtream-compatible provider)
 
 Configure `IPTV_BASE_URL`, `IPTV_USERNAME`, and `IPTV_PASSWORD` on the server. `IPTV_STREAM_BASE_URL` is optional for providers that use a separate CDN. The provider password and full playback URLs are not returned by the API; `/api/iptv/play` returns a short-lived opaque playback token used by the single muxed stream.
+
+When no provider is configured — or the account check reports an expired subscription — the IPTV page automatically falls back to the free [iptv-org](https://iptv-org.github.io/) public channel list (Live TV only; Movies, Series and the guide need a provider). Channels are referenced by opaque ids, playback URLs are minted server-side into short-lived tokens, and playlist entries pointing at private networks or non-HTTP protocols are dropped. Some entries declare a required user agent / referrer; ffmpeg replays those headers for the stream to accept the request.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
