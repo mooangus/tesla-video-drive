@@ -352,6 +352,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
               <div class="pbar" id="pBar" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="pfill" id="pFill"></div><div class="pthumb" id="pThumb"></div></div>
               <div class="prow">
                 <button class="pbtn" id="backBtn" type="button" title="Back to browse" aria-label="Back to browse"><span class="ic" data-icon="arrowBack"></span></button>
+                <button class="pbtn" id="playBtn" type="button" title="Pause" aria-label="Pause"><span class="ic i-on" data-icon="pause"></span><span class="ic i-off" data-icon="play"></span></button>
+                <button class="pbtn" id="back10Btn" type="button" title="Back 10 seconds" aria-label="Back 10 seconds"><span class="ic" data-icon="replay10"></span></button>
+                <button class="pbtn" id="fwd10Btn" type="button" title="Forward 10 seconds" aria-label="Forward 10 seconds"><span class="ic" data-icon="forward10"></span></button>
                 <button class="pbtn" id="restartBtn" type="button" title="Restart from the beginning" aria-label="Restart"><span class="ic" data-icon="replay"></span></button>
                 <span class="ptime" id="pTime">0:00 / --:--</span>
                 <span class="spacer"></span>
@@ -409,7 +412,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 </div>
 
 <div class="toast" id="toast" role="status" hidden></div>
-<script src="/shared/media-core.js?v=20261229"></script>
+<script src="/shared/media-core.js?v=20261230"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -429,6 +432,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   // ---------- icons (static SVG paths) ----------
   var ICONS = {
     play: 'M8 5v14l11-7z',
+    pause: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
+    replay10: 'M11.99 5V1l-5 5 5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6h-2c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8.01-8zM10.89 16h-.85v-3.26l-1.01.31v-.69l1.77-.63h.09V16zm3.86-4.5c0 .32-.03.6-.1.82s-.17.42-.29.57-.28.26-.45.33-.37.1-.59.1-.41-.03-.59-.1-.33-.18-.46-.33-.23-.34-.3-.57-.11-.5-.11-.82V13.5c0-.32.03-.6.1-.82s.17-.42.29-.57.28-.26.45-.33.37-.1.59-.1.41.03.59.1c.18.07.33.18.46.33s.23.34.3.57.11.5.11.82V14.24zm-.85-.86c0-.19-.01-.35-.04-.48s-.07-.23-.12-.31-.11-.14-.19-.17-.16-.05-.25-.05-.18.02-.25.05-.14.09-.19.17-.09.18-.12.31-.04.29-.04.48v.97c0 .19.01.35.04.48s.07.24.12.32.11.14.19.17.16.05.25.05.18-.02.25-.05.14-.09.19-.17.09-.19.11-.32.04-.29.04-.48v-.97z',
+    forward10: 'M18 13c0 3.31-2.69 6-6 6s-6-2.69-6-6 2.69-6 6-6v4l5-5-5-5v4c-4.42 0-8 3.58-8 8s3.58 8 8 8 8-3.58 8-8h-2zM10.86 15.94v-4.27h-.09L9 12.3v.69l1.01-.31v4.26h.85zm1.39-2.5v.74c0 1.9 1.31 1.82 1.44 1.82.14 0 1.44.09 1.44-1.82v-.74c0-1.9-1.31-1.82-1.44-1.82-.13 0-1.43-.09-1.44 1.82zm2.04-.12v.97c0 .77-.21 1.03-.59 1.03-.38 0-.6-.26-.6-1.03v-.97c0-.75.22-1.01.59-1.01.38-.01.6.26.6 1.01z',
     menu: 'M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z',
     search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
     close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
@@ -556,6 +562,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   function isAccountView() { return !!ACCOUNT_VIEWS[state.view]; }
   var current = null;   // metadata of the video being played
   var session = null;   // active playback session
+  var paused = null;    // paused state: {at: seconds} for VOD, {at: null} for live
   var quality = parseInt(lsGet('yt_quality', '720'), 10);
   if ([360, 480, 720, 1080].indexOf(quality) < 0) quality = 720;
   qualitySel.value = String(quality);
@@ -1462,7 +1469,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
   }
   function seekTo(seconds) {
-    if (!current) return;
+    if (!current || current.live) return;
     var dur = playerDuration();
     var target = Math.max(0, Math.floor(seconds));
     if (dur != null) target = Math.min(target, Math.max(0, Math.floor(dur - 1)));
@@ -1550,6 +1557,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (state.source) dm.push(sourceLabel(state.source));
     $('descMeta').textContent = dm.join(' \u00b7 ');
     $('pBar').hidden = !!v.live;
+    $('back10Btn').hidden = !!v.live;
+    $('fwd10Btn').hidden = !!v.live;
     $('restartBtn').title = v.live ? 'Reconnect to live stream' : 'Restart from the beginning';
     $('restartBtn').setAttribute('aria-label', v.live ? 'Reconnect to live stream' : 'Restart');
     if (v.live) $('pTime').textContent = 'LIVE';
@@ -1595,6 +1604,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   function stopPlayback() {
     clearNextTimers();
     resetScrubState();
+    paused = null;
     var s = session;
     session = null;
     if (s) {
@@ -1607,6 +1617,115 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     $('soundBtn').hidden = true;
     setOverlay(null);
     setClockZero(null);
+    updatePlayPauseUi();
+  }
+
+  // ---------- play / pause / skip ----------
+  function updatePlayPauseUi() {
+    var btn = $('playBtn');
+    if (!btn) return;
+    var playing = !!(session && !session.ended && !paused);
+    var label = playing ? 'Pause' : 'Play';
+    toggleClass(btn, 'on', !playing);
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+  }
+  function showPausedUi() {
+    if (!paused) return;
+    if (paused.at == null) {
+      setOverlay('Paused', false, '\u25b6 Resume', resumePlayback, null, null);
+      setPStatus('Paused');
+      return;
+    }
+    var dur = playerDuration();
+    setOverlay('Paused', false, '\u25b6 Resume', resumePlayback, null, null);
+    var txt = 'Paused at ' + fmtDur(paused.at) + (dur != null ? ' / ' + fmtDur(dur) : '');
+    setPStatus(txt);
+    lastClock = fmtDur(paused.at) + ' / ' + (dur != null ? fmtDur(dur) : '--:--');
+    $('pTime').textContent = lastClock;
+    setProgressUi(dur && dur > 0 ? Math.min(100, paused.at / dur * 100) : 0);
+  }
+  function pausePlayback() {
+    if (!current || paused) return;
+    if (current.live) {
+      if (!session || session.ended) return;
+      paused = { at: null };
+      if (session.player && session.player.pause) { try { session.player.pause(); } catch (e) {} }
+      fpsEl.textContent = '0 FPS';
+      showPausedUi();
+      updatePlayPauseUi();
+      return;
+    }
+    var s = session;
+    if (!s || s.ended) return;
+    var at = (s.player && s.started) ? absTime(s) : null;
+    if (at == null) at = s.offset || 0;
+    at = Math.max(0, Math.floor(at));
+    saveProgress(s, true);
+    clearNextTimers();
+    resetScrubState();
+    if (s.watch) { clearInterval(s.watch); s.watch = null; }
+    if (s.player) { try { s.player.destroy(); } catch (e) {} s.player = null; }
+    session = null;
+    paused = { at: at };
+    fpsEl.textContent = '0 FPS';
+    $('soundBtn').hidden = true;
+    showPausedUi();
+    updatePlayPauseUi();
+  }
+  function resumePlayback() {
+    if (!paused) return;
+    var p = paused;
+    if (p.at != null) {
+      var at = p.at;
+      paused = null;
+      if (!current) { updatePlayPauseUi(); return; }
+      startPlayback(current, at);
+      return;
+    }
+    paused = null;
+    var s = session;
+    if (!s || s.ended || !s.player) {
+      if (current) startPlayback(current, 0);
+      return;
+    }
+    setOverlay(null);
+    var pr = null;
+    if (s.player.resume) { try { pr = s.player.resume(); } catch (e) {} }
+    if (pr && pr.then) {
+      pr.then(function (ok) {
+        if (session === s && !paused && (ok || TVDMedia.audioRunning(s.player))) {
+          s.audioBlocked = false;
+          $('soundBtn').hidden = true;
+        }
+      }, function () {});
+    }
+    setPStatus(s.offset > 0 ? 'Playing from ' + fmtDur(s.offset) : 'Playing');
+    updatePlayPauseUi();
+  }
+  function togglePlayPause() {
+    if (!current) return;
+    if (paused) { resumePlayback(); return; }
+    if (session && !session.ended) { pausePlayback(); return; }
+    startPlayback(current, 0);
+  }
+  function skipBy(delta) {
+    if (!current || current.live) return;
+    var dur = playerDuration();
+    var cur = null;
+    if (paused && paused.at != null) cur = paused.at;
+    else if (session && session.started && !session.ended) cur = absTime(session);
+    else if (session && session.ended && dur != null) cur = dur;
+    else if (session && session.offset) cur = session.offset;
+    if (cur == null) cur = 0;
+    var target = Math.max(0, Math.floor(cur + delta));
+    if (dur != null) target = Math.min(target, Math.max(0, Math.floor(dur - 1)));
+    if (paused && paused.at != null) {
+      paused.at = target;
+      showPausedUi();
+      return;
+    }
+    seekTo(target);
   }
 
   function videoTime(s) {
@@ -1649,7 +1768,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
 
   function watchSession(s) {
-    if (session !== s) return;
+    if (session !== s || paused) return;
     updateClock(s);
     if (s.started) saveProgress(s, false);
     if (!s.started && Date.now() - s.t0 > 45000 && !s.errorMessage) {
@@ -1722,12 +1841,14 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
   function finishPlayback(s) {
     clearNextTimers();
+    paused = null;
     if (s.watch) { clearInterval(s.watch); s.watch = null; }
     if (s.player) { try { s.player.destroy(); } catch (e) {} s.player = null; }
     s.ended = true;
     if (s.video) clearPos(s.video.id);
     hudState.textContent = 'ENDED';
     setPStatus('Finished.');
+    updatePlayPauseUi();
     var dur = s.video && s.video.duration != null ? s.video.duration : (current ? current.duration : null);
     if (dur != null) {
       lastClock = fmtDur(dur) + ' / ' + fmtDur(dur);
@@ -1754,11 +1875,13 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   function failPlayback(s, msg) {
     if (session !== s) return;
     clearNextTimers();
+    paused = null;
     if (s.watch) { clearInterval(s.watch); s.watch = null; }
     if (s.player) { try { s.player.destroy(); } catch (e) {} s.player = null; }
     s.ended = true;
     hudState.textContent = 'ERROR';
     setPStatus(msg);
+    updatePlayPauseUi();
     setOverlay(msg, false, '\u21ba Retry', function () {
       if (current) startPlayback(current, s.startAt || 0);
     }, null, null);
@@ -1847,6 +1970,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       return;
     }
     s.watch = setInterval(function () { watchSession(s); }, 250);
+    updatePlayPauseUi();
   }
 
   // ---------- routing ----------
@@ -2086,6 +2210,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   $('restartBtn').onclick = function () {
     if (current) { if (!current.live) clearPos(current.id); startPlayback(current, 0); }
   };
+  $('playBtn').onclick = togglePlayPause;
+  $('back10Btn').onclick = function () { skipBy(-10); };
+  $('fwd10Btn').onclick = function () { skipBy(10); };
   qualitySel.onchange = function () {
     quality = parseInt(this.value, 10) || 720;
     lsSet('yt_quality', String(quality));
@@ -2123,7 +2250,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
         $('soundBtn').hidden = true;
         if (s && session === s) {
           s.audioBlocked = false;
-          if (s.started) setPStatus('Playing');
+          // While paused the overlay/status keeps saying "Paused"; audio
+          // unlock alone must not flip the label back to "Playing".
+          if (s.started && !paused) setPStatus('Playing');
         }
       }
     });

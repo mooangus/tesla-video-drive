@@ -34,6 +34,7 @@
     var H265_CODEC = 'hev1.1.6.L93.B0';
     var volume = typeof opts.volume === 'number' ? opts.volume : 1;
     var retired = false;
+    var paused = false;
 
     // AudioContext for audio playback (unlock on gesture). Some stripped-down
     // browsers expose no AudioContext at all; keep video playing in that case.
@@ -57,7 +58,7 @@
 
     // Render decoded frames to the canvas using 2D context.
     function renderFrame(frame) {
-      if (retired || !frame || !ctx) return;
+      if (retired || paused || !frame || !ctx) return;
       var w = frame.displayWidth || frame.codedWidth || canvas.width || 1280;
       var h = frame.displayHeight || frame.codedHeight || canvas.height || 720;
       if (canvas.width !== w) canvas.width = w;
@@ -81,7 +82,7 @@
       return false;
     }
     function playAudioData(ad) {
-      if (!ad || audioCtx.state !== 'running') return;
+      if (paused || !ad || audioCtx.state !== 'running') return;
       var frames = ad.numberOfFrames;
       if (!frames || frames <= 0) return;
       var channels = ad.numberOfChannels || 1;
@@ -157,7 +158,7 @@
     // Uses a relative wall-clock cursor (like playAudioData) so streams with
     // non-zero PTS bases don't schedule playback far into the future.
     function playPcmAudio(data, ptsUs) {
-      if (!audioCtx || audioCtx.state !== 'running') return;
+      if (paused || !audioCtx || audioCtx.state !== 'running') return;
       var frames = Math.floor(data.length / 4);   // Ensure complete frames only (4 bytes per frame)
       if (frames <= 0) return;
       try {
@@ -382,6 +383,25 @@
     var api = {
       source: { socket: raw },
       destroy: function () { cleanupRetiredPlayer(); },
+      // Freeze the rendered frame and audio while keeping the stream alive.
+      // Used for live streams, where the server keeps sending the live edge;
+      // resuming jumps straight back to live. VOD pause teardown/restarts
+      // from a known offset instead (see the page UIs).
+      pause: function () {
+        if (retired) return;
+        paused = true;
+        try {
+          if (audioCtx && audioCtx.state === 'running' && audioCtx.suspend) {
+            var sp = audioCtx.suspend();
+            if (sp && sp.catch) sp.catch(function () {});
+          }
+        } catch (e) {}
+      },
+      resume: function () {
+        if (retired) return Promise.resolve(false);
+        paused = false;
+        return resumeAudio(api);
+      },
       setVolume: function (v) {
         volume = Math.max(0, Math.min(1, Number(v) || 0));
         if (audioGain) audioGain.gain.value = volume;
@@ -411,6 +431,11 @@
         var d = lastPts - firstPts;
         return d > 0 ? d / 90000 : 0;
       },
+      configurable: true,
+      enumerable: true
+    });
+    Object.defineProperty(api, 'paused', {
+      get: function () { return paused; },
       configurable: true,
       enumerable: true
     });
@@ -536,6 +561,21 @@
             configurable: true,
             enumerable: true
           });
+          if (typeof fb.pause === 'function') {
+            api.pause = function () {
+              try { fb.pause(); } catch (e) {}
+            };
+          }
+          if (typeof fb.resume === 'function') {
+            api.resume = function () {
+              try { return fb.resume(); } catch (e) { return Promise.resolve(false); }
+            };
+          }
+          Object.defineProperty(api, 'paused', {
+            get: function () { return fb.paused; },
+            configurable: true,
+            enumerable: true
+          });
           if (typeof fb.destroy === 'function') {
             api.destroy = function () {
               try { fb.destroy(); } catch (e) {}
@@ -551,7 +591,7 @@
 
     // Audio unlock: any user gesture resumes a suspended AudioContext.
     function tryUnlock() {
-      if (retired) return Promise.resolve(false);
+      if (retired || paused) return Promise.resolve(false);
       return resumeAudio(api).then(function (ok) {
         if (ok || audioRunning(api)) {
           if (blocked) { blocked = false; if (opts.onAudioUnlocked) opts.onAudioUnlocked(); }
@@ -560,7 +600,7 @@
         return false;
       });
     }
-    function onGesture() { if (!retired) tryUnlock(); }
+    function onGesture() { if (!retired && !paused) tryUnlock(); }
     var blocked = false;
     var gestureEvents = ['pointerdown', 'touchstart', 'keydown'];
     gestureEvents.forEach(function (name) {

@@ -253,6 +253,38 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   assert.match(args, /-c:a aac/);
 });
 
+test('IPTV VOD accepts a start offset that input-seeks the provider file; live ignores it', async () => {
+  let r = await fetch(base + '/api/iptv/play?type=vod&id=456&extension=m3u8', { method: 'POST' });
+  assert.equal(r.status, 200);
+  const vod = await r.json();
+  const ws = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(vod.token) + '&quality=720&start=123');
+  assert.ok(!ws.timeout && !ws.error, JSON.stringify(ws));
+  assert.equal(Buffer.concat(ws.binaries).toString(), 'FAKE-IPTV-MEDIA');
+  let ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
+  let args = ff[ff.length - 1];
+  assert.match(args, /-ss 123 -protocol_whitelist http,https,tcp,tls,crypto -i https?:\/\/streams\.provider\.test:8090\/movie\/test-user\/test-password\/456\.m3u8/);
+  assert.ok(!/(^| )-re( |$)/.test(args), 'a seeked VOD still reads ahead into the output pacer');
+
+  // A different offset input-seeks to that point instead.
+  const wsOther = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(vod.token) + '&quality=720&start=456');
+  assert.ok(!wsOther.timeout && !wsOther.error, JSON.stringify(wsOther));
+  ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
+  assert.match(ff[ff.length - 1], /-ss 456 /);
+
+  // Live channels always join at the live edge: start is dropped entirely.
+  r = await fetch(base + '/api/iptv/play?type=live&id=123', { method: 'POST' });
+  const live = await r.json();
+  const liveCount = ff.length;
+  const wsLive = await wsPlay(wsBase + '/ws/stream?iptv=' + encodeURIComponent(live.token) + '&quality=720&start=999');
+  assert.ok(!wsLive.timeout && !wsLive.error, JSON.stringify(wsLive));
+  ff = fs.readFileSync(ffLog, 'utf8').trim().split('\n');
+  assert.equal(ff.length, liveCount + 1);
+  const liveArgs = ff[ff.length - 1];
+  assert.ok(!liveArgs.includes('-ss'), 'live streams must never receive a seek offset');
+  assert.match(liveArgs, /-re /);
+  assert.match(liveArgs, /\/live\/test-user\/test-password\/123\.ts/);
+});
+
 test('IPTV routes validate identifiers and deny malformed playback grants', async () => {
   let r = await fetch(base + '/api/iptv/list?type=bogus');
   assert.equal(r.status, 400);

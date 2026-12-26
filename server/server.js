@@ -2948,6 +2948,7 @@ function createStreamJob(key, source, scale) {
     if (source.live) args.push('-re');
     if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs());
     else if (source.type === 'twitch') args.push('-rw_timeout', '15000000');
+    else if (source.start > 0) args.push('-ss', String(Math.floor(source.start)));
     args.push.apply(args, FFMPEG_INPUT_SAFETY);
     args.push('-i', streamUrl);
     args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
@@ -3044,7 +3045,7 @@ function subscribeStream(ws, source, scale) {
   const codec = source.codec === 'h265' ? 'h265' : 'h264';
   source.codec = codec;
   const key = source.type === 'url' || source.type === 'iptv'
-    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec)
+    ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec + '|' + (source.start || 0))
     : ('twitch:' + source.channel + '|' + scale + '|' + codec);
   let job = streamHub.get(key);
   if (!job) {
@@ -3096,18 +3097,22 @@ function streamChannelOrUrl(ws, channelOrUrl, scale, codec) {
   subscribeStream(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
 }
 
-function streamIptv(ws, token, scale, codec) {
+function streamIptv(ws, token, scale, codec, start) {
   const session = iptvPlaybackSession(token);
   if (!session || !iptvStreamUrlIsValid(session.url)) {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
     try { ws.close(); } catch (e) {}
     return;
   }
+  // Seeking applies to provider VOD files only; live channels always join at
+  // the live edge regardless of any start parameter.
+  const seekStart = session.type === 'live' ? 0 : parseStart(start);
   subscribeStream(ws, {
     type: 'iptv', url: session.url,
     live: session.type === 'live',
     realtime: session.type !== 'live',
     codec: codec,
+    start: seekStart,
   }, scale || '1280:720');
 }
 
@@ -3468,7 +3473,7 @@ wss.on('connection', function (ws, req) {
   }
 
   if (iptvToken) {
-    streamIptv(ws, iptvToken, scale, codec);
+    streamIptv(ws, iptvToken, scale, codec, parseStart(url.searchParams.get('start')));
     return;
   }
 

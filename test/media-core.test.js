@@ -83,7 +83,8 @@ function loadMediaCore(cfg) {
         },
         createBuffer: function () { throw new Error('unused'); },
         createBufferSource: function () { throw new Error('unused'); },
-        resume: function () { return Promise.resolve(); },
+        suspend: function () { ctx.state = 'suspended'; return Promise.resolve(); },
+        resume: function () { ctx.state = 'running'; return Promise.resolve(); },
         close: function () { ctx.closed = true; return Promise.resolve(); },
       };
       audioContexts.push(ctx);
@@ -160,4 +161,39 @@ test('onVideoDecode fires once per decoder output frame', async () => {
   assert.equal(h.counts().onVideoDecodeCalls, 2);
   assert.equal(h.counts().audioBlockedCalls, 0);
   h.api.destroy();
+});
+
+test('pause() freezes rendering and suspends audio; resume() restores both', async () => {
+  const h = loadMediaCore({ videoSupported: function () { return true; } });
+  await new Promise(function (resolve) { setTimeout(resolve, 15); });
+  assert.equal(h.wsInstances.length, 1);
+
+  h.emitFrame();
+  assert.equal(h.counts().onVideoDecodeCalls, 1);
+  assert.equal(h.api.paused, false);
+
+  h.api.pause();
+  assert.equal(h.api.paused, true, 'api.paused should report the frozen state');
+  assert.equal(h.audioContexts[0].state, 'suspended', 'pause must suspend the AudioContext');
+
+  // Frames decoded while paused are discarded, not rendered to the canvas.
+  h.emitFrame();
+  h.emitFrame();
+  assert.equal(h.counts().onVideoDecodeCalls, 1, 'no onVideoDecode while paused');
+
+  const resumed = h.api.resume();
+  assert.equal(h.api.paused, false);
+  await resumed;
+  assert.equal(h.audioContexts[0].state, 'running', 'resume must restart the AudioContext');
+
+  h.emitFrame();
+  assert.equal(h.counts().onVideoDecodeCalls, 2, 'rendering resumes after resume()');
+
+  // Pausing twice and resuming after destroy must stay harmless.
+  h.api.pause();
+  h.api.pause();
+  assert.equal(h.api.paused, true);
+  h.api.destroy();
+  h.api.resume();
+  assert.equal(h.wsInstances[0].closed, true);
 });
