@@ -23,9 +23,18 @@ fs.writeFileSync(fakeYtdlp, [
   '  *BADBADBADBA*) echo "ERROR: [youtube] BADBADBADBA: Video unavailable" >&2; exit 1;;',
   '  *EVILVIDEOID*) echo "https://evil.example/video"; exit 0;;',
   'esac',
-  'n=1',
-  'if [ -f "$FAKE_YTDLP_COUNT" ]; then n=$(cat "$FAKE_YTDLP_COUNT"); n=$((n + 1)); fi',
-  'echo "$n" > "$FAKE_YTDLP_COUNT"',
+  '# Deterministic per-request token. A shared counter file raced once video',
+  '# and audio URL resolution went concurrent (both processes read the same',
+  '# count and returned the same token). Tokens: 720p video=1, audio=2,',
+  '# JS-solver retry video=3/audio=4, 480p video=5.',
+  'case "$*" in',
+  '  *bestaudio*)',
+  '    case "$*" in *--js-runtimes*) n=4;; *) n=2;; esac;;',
+  '  *"height<=480"*)',
+  '    case "$*" in *--js-runtimes*) n=7;; *) n=5;; esac;;',
+  '  *)',
+  '    case "$*" in *--js-runtimes*) n=3;; *) n=1;; esac;;',
+  'esac',
   'echo "https://rr1---sn.googlevideo.com/videoplayback?token=$n"',
   '',
 ].join('\n'));
@@ -109,10 +118,14 @@ test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with 
 
   const yt1 = logLines(ytLog);
   assert.equal(yt1.length, 4, 'initial video+audio resolve followed by a refresh of both');
-  assert.ok(yt1[0].includes('-g') && yt1[0].includes('AAAAAAAAAAA') && yt1[0].includes('bestvideo'));
-  assert.ok(yt1[1].includes('-g') && yt1[1].includes('AAAAAAAAAAA') && yt1[1].includes('bestaudio'));
-  assert.ok(yt1[2].includes('bestvideo'));
-  assert.ok(yt1[3].includes('bestaudio'));
+  // Video and audio URLs resolve concurrently now, so the order within each
+  // pair is not fixed; require both to be present in each pair.
+  const firstPair = yt1.slice(0, 2);
+  const secondPair = yt1.slice(2, 4);
+  assert.ok(firstPair.some((l) => l.includes('-g') && l.includes('AAAAAAAAAAA') && l.includes('bestvideo')), JSON.stringify(firstPair));
+  assert.ok(firstPair.some((l) => l.includes('-g') && l.includes('AAAAAAAAAAA') && l.includes('bestaudio')), JSON.stringify(firstPair));
+  assert.ok(secondPair.some((l) => l.includes('bestvideo')), JSON.stringify(secondPair));
+  assert.ok(secondPair.some((l) => l.includes('bestaudio')), JSON.stringify(secondPair));
 
   const ff1 = logLines(ffLog);
   assert.equal(ff1.length, 2);
