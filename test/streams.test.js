@@ -64,12 +64,11 @@ delete process.env.MAX_STREAMS;
 process.env.YOUTUBE_API_KEY = '';
 
 const srv = require('../server/server');
-let server, base, wsBase;
+let server, wsBase;
 
 test.before(async () => {
   server = await srv.start(0, '127.0.0.1', { warm: false });
   const addr = server.address();
-  base = 'http://127.0.0.1:' + addr.port;
   wsBase = 'ws://127.0.0.1:' + addr.port;
 });
 

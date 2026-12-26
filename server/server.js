@@ -2570,7 +2570,7 @@ app.get('/api/iptv/epg/grid', async function (req, res) {
       return iptvXmltvEnsure(country, wantedByCountry[country]);
     }));
     const checked = await mapLimit(page, 6, async function (channel) {
-      let programs = [];
+      let programs;
       try {
         programs = await iptvShortEpg(cfg, channel.id, 12);
       } catch (e) {
@@ -2661,14 +2661,6 @@ function parseStart(v) {
   return Math.min(n, 6 * 60 * 60); // cap at 6 hours
 }
 
-// Check if /dev/dri/renderD128 exists (true on hosts with AMD GPU / VAAPI)
-const hevcVaapiDeviceExists = fs.existsSync('/dev/dri/renderD128');
-
-function hevcVaapiEncoderArgs(rate, scale) {
-  // No VAAPI encoder found or the renderD128 device does not exist -> fall back to libx265 software encoding
-  return h265VideoArgs(rate, scale);
-}
-
 function scaleBitrate(scale) {
   if (scale.endsWith('360')) return { bitrate: '700k', maxrate: '900k', bufsize: '1400k' };
   if (scale.endsWith('480')) return { bitrate: '1000k', maxrate: '1300k', bufsize: '2000k' };
@@ -2694,7 +2686,6 @@ function iptvLiveInputArgs() {
 
 function h265VideoArgs(rate, scale, audioInput) {
   audioInput = audioInput || 0;
-  const height = parseInt(String(scale).split(':')[1], 10) || 720;
   return [
     '-map', '0:v:0',
     '-map', audioInput + ':a:0?',
@@ -2730,7 +2721,6 @@ function videoEncodeArgs(rate, scale, codec, audioInput) {
 
 function h264VideoArgs(rate, scale, audioInput) {
   audioInput = audioInput || 0;
-  const height = parseInt(String(scale).split(':')[1], 10) || 720;
   return [
     '-map', '0:v:0',
     '-map', audioInput + ':a:0?',

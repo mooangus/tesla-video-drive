@@ -147,19 +147,14 @@
       if (frames <= 0) return;
       try {
         var buf = audioCtx.createBuffer(2, frames, 44100);
-        var channelData = buf.getChannelData(0);
-        for (var i = 0; i < frames; i++) {
-          // Read signed 16-bit little-endian, properly sign-extend
-          var raw = data[i * 4] | (data[i * 4 + 1] << 8);
-          if (raw >= 0x8000) raw -= 0x10000;
-          channelData[i] = raw / 32768.0;
-        }
-        channelData = buf.getChannelData(1);
-        for (var i = 0; i < frames; i++) {
-          // Read signed 16-bit little-endian, properly sign-extend
-          var raw = data[i * 4 + 2] | (data[i * 4 + 3] << 8);
-          if (raw >= 0x8000) raw -= 0x10000;
-          channelData[i] = raw / 32768.0;
+        for (var ch = 0; ch < 2; ch++) {
+          var channelData = buf.getChannelData(ch);
+          for (var i = 0; i < frames; i++) {
+            // Read signed 16-bit little-endian, properly sign-extend
+            var sample = data[i * 4 + ch * 2] | (data[i * 4 + ch * 2 + 1] << 8);
+            if (sample >= 0x8000) sample -= 0x10000;
+            channelData[i] = sample / 32768.0;
+          }
         }
         var src = audioCtx.createBufferSource();
         src.buffer = buf;
@@ -242,15 +237,18 @@
       if (!p) return;
       var n = d.length - start;
       if (n <= 0) return;
-      for (var i = 0; i < n; i++) {
-        if (p.used >= p.buf.length) {
-          var nb = new Uint8Array(p.buf.length * 2);
-          nb.set(p.buf.subarray(0, p.used));
-          p.buf = nb;
-        }
-        p.buf[p.used++] = d[start + i];
-        p.total++;
+      // Bulk-copy the packet payload: this runs for every TS packet, so the
+      // per-byte loop was the hottest path in the demux.
+      if (p.used + n > p.buf.length) {
+        var cap = p.buf.length;
+        while (cap < p.used + n) cap *= 2;
+        var nb = new Uint8Array(cap);
+        nb.set(p.buf.subarray(0, p.used));
+        p.buf = nb;
       }
+      p.buf.set(d.subarray(start, d.length), p.used);
+      p.used += n;
+      p.total += n;
       if (p.need > 0 && p.total >= p.need) flushPes(pid);
     }
 
@@ -339,8 +337,10 @@
           var off = 4;
           if (afc & 2) off += 1 + p[4];
           if (afc & 1) {
-            if (pid === 0 && pusi) { parsePat(p, off); i += 188; continue; }
-            if (pid === pmtPid && pusi) { parsePmt(p, off); i += 188; continue; }
+            // PAT/PMT repeat every few hundred ms for the whole session;
+            // stop parsing once the PIDs are known (audio stays optional).
+            if (pid === 0 && pusi) { if (pmtPid < 0) parsePat(p, off); i += 188; continue; }
+            if (pid === pmtPid && pusi) { if (videoPid < 0 || audioPid < 0) parsePmt(p, off); i += 188; continue; }
             if (pid === videoPid || pid === audioPid) {
               if (pusi) startPes(pid, p, off);
               else if (pesByPid[pid]) appendPes(pid, p, off);
@@ -353,7 +353,11 @@
     };
     raw.onopen = function () {};
     raw.onerror = function () { if (opts.onAudioBlocked) opts.onAudioBlocked(); };
-    raw.onclose = function () {};
+    // Surface stream-end to the UI: a clean WebSocket close means the server
+    // finished the stream (VOD ended / live disconnected / error already sent).
+    raw.onclose = function () {
+      if (opts.onClose) { try { opts.onClose(); } catch (e) {} }
+    };
 
     // Expose the player API surface used by the UIs.
     var api = {

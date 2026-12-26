@@ -431,8 +431,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var canvas = $('canvas');
-  var overlay = $('overlay'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
-  var fpsEl = $('fps'), hudState = $('hudState'), ptLabel = $('ptLabel');
+  var overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
+  var fpsEl = $('fps'), hudState = $('hudState');
   var qualitySel = $('quality'), vol = $('vol');
   var formatSel = $('format'), format = lsGet('tc_format', 'h264');
   if (['h264', 'h265'].indexOf(format) < 0) format = 'h264';
@@ -560,6 +560,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     thumb.appendChild(el('span', 'badge ' + (ch.live ? 'live' : 'off'), label));
   }
   function friendlyError(msg) {
+    // eslint-disable-next-line no-control-regex -- strip ANSI color codes from yt-dlp/ffmpeg errors
     msg = String(msg || '').replace(/\u001b\[[0-9;]*m/g, '').split('\n')[0].trim();
     msg = msg.replace(/^ERROR:\s*/i, '').replace(/^\[[^\]]+\]\s*/, '');
     if (msg.length < 4 || /^https?:\/\//i.test(msg)) return '';
@@ -1498,7 +1499,6 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
 
   function playChannel(ch, opts) {
-    opts = opts || {};
     var c = normalizeChannelObj(ch);
     if (!c || !c.login) return;
     if (!$('catalogView').hidden) state.scrollY = window.scrollY || 0;

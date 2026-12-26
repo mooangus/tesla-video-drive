@@ -139,11 +139,11 @@ try {
 
 // ===== WEBGL =====
 try {
-  var c = document.createElement('canvas');
-  var gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+  var glc = document.createElement('canvas');
+  var gl = glc.getContext('webgl') || glc.getContext('experimental-webgl');
   if (gl) {
     var di = gl.getExtension('WEBGL_debug_renderer_info');
-    var w = 'WebGL: OK | WebGL2: ' + !!c.getContext('webgl2');
+    var w = 'WebGL: OK | WebGL2: ' + !!glc.getContext('webgl2');
     if (di) w += ' | GPU: ' + gl.getParameter(di.UNMASKED_RENDERER_WEBGL);
     document.getElementById('webgl').textContent = w;
   } else {

@@ -1641,6 +1641,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
 
   function friendlyError(msg) {
+    // eslint-disable-next-line no-control-regex -- strip ANSI color codes from yt-dlp/ffmpeg errors
     msg = String(msg || '').replace(/\u001b\[[0-9;]*m/g, '').split('\n')[0].trim();
     msg = msg.replace(/^ERROR:\s*/i, '').replace(/^\[[^\]]+\]\s*/, '').replace(/^[A-Za-z0-9_-]{11}:\s*/, '');
     if (msg.length < 4 || /^https?:\/\//i.test(msg)) return '';
@@ -1798,6 +1799,21 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
         volume: (parseInt(vol.value, 10) || 0) / 100,
         codec: format,
         onVideoDecode: function () { onVideoFrame(s); },
+        // The server closes the WebSocket when the stream ends (cleanly for
+        // a finished VOD, or after sending an error message). React once.
+        onClose: function () {
+          if (session !== s || s.ended || s.closedHandled) return;
+          s.closedHandled = true;
+          if (s.errorMessage) {
+            failPlayback(s, (s.started ? 'Stream interrupted: ' : 'Can\u2019t play this video: ') + s.errorMessage);
+          } else if (s.video && s.video.live) {
+            failPlayback(s, 'The live stream ended or disconnected. Retry to reconnect.');
+          } else if (s.started) {
+            finishPlayback(s);
+          } else {
+            failPlayback(s, 'Stream ended before video started. The video may be unavailable or restricted.');
+          }
+        },
         onMessage: function (m) {
           if (session !== s || !m) return;
           if (m.type === 'error') {

@@ -75,7 +75,7 @@
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var state = { type: 'live', view: 'list', category: '', q: '', items: [], offset: 0, total: 0, hasMore: false, req: 0, epgCategory: '', epgOffset: 0, epgHasMore: false, epgChannels: [] };
-  var current = null, mediaToken = '', player = null, watch = null, fpsCount = 0, lastFps = 0, toastTimer = null, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
+  var current = null, mediaToken = '', player = null, watch = null, fpsCount = 0, lastFps = 0, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
   var quality = $('quality'), volume = $('volume'), muted = false, format = $('format');
   var LS_FAV = 'iptv_favorites', LS_RECENT = 'iptv_recent';
 
@@ -91,11 +91,6 @@
     try { var a = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
   }
   function writeList(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {} }
-  function showToast(text) {
-    var t = $('toast'); t.textContent = text; t.hidden = false;
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.hidden = true; }, 2500);
-  }
   function setNotice(text, error) {
     var n = $('notice'); n.textContent = text || ''; n.hidden = !text;
     n.className = 'notice' + (error ? ' error' : '');
@@ -140,12 +135,6 @@
       b.onclick = function () { state.category = cat.id; loadList(false); };
       wrap.appendChild(b);
     });
-  }
-  function fmtCount(n) {
-    n = parseInt(n, 10) || 0;
-    if (n >= 1000000) return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M';
-    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
-    return String(n);
   }
   function makeCard(item) {
     var card = document.createElement('article'); card.className = 'card';
@@ -297,7 +286,6 @@
     }).catch(function (e) { target.innerHTML = '<h2>Program guide</h2><div class="sub">' + escapeText(e.message) + '</div>'; });
   }
   function formatTime(ts) { if (!ts) return ''; var d = new Date(ts * 1000); return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
-  function esc(s) { return escapeText(s); }
   function guideWindow() {
     var now = Math.floor(Date.now() / 1000);
     var start = now - (now % 1800) - 1800;
