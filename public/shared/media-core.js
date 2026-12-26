@@ -1,6 +1,8 @@
 /* Shared canvas stream player for Tesla Video Drive clients.
- * The server sends one MPEG-TS stream carrying both video and audio, so JSMpeg
- * decodes/renders video to the canvas and plays audio from the same clock. */
+ * The server sends one MPEG-TS stream carrying H.264/H.265 video and AAC audio
+ * over a WebSocket; the client demuxes it, decodes video with the WebCodecs
+ * VideoDecoder (rendering to a 2D canvas — Tesla shows no WebGL2) and audio
+ * with the AudioDecoder, scheduling PCM through an AudioContext. */
 (function (root) {
   'use strict';
 
@@ -20,46 +22,13 @@
     }
   }
 
-  function nowSeconds() {
-    return (root.performance && root.performance.now ? root.performance.now() : Date.now()) / 1000;
-  }
-
-  // While an AudioContext is suspended (autoplay blocked), JSMpeg's decoded
-  // audio buffers would still be scheduled into the frozen context and then all
-  // play from the start after unlock, leaving audio far behind video. Skip
-  // scheduling until the context runs, advancing only the wall-clock cursor so
-  // currentTime/enqueuedTime stay accurate and playback resumes at the live edge.
-  function guardSuspendedAudio(player) {
-    var out = player && player.audioOut;
-    if (!out || !out.context || typeof out.play !== 'function') return;
-    var origPlay = out.play;
-    var wasSuspended = false;
-    out.play = function (sampleRate, left, right) {
-      if (this.context && this.context.state !== 'running') {
-        wasSuspended = true;
-        var now = nowSeconds();
-        var duration = (sampleRate && left && left.length) ? left.length / sampleRate : 0;
-        if (this.wallclockStartTime < now) this.wallclockStartTime = now;
-        this.wallclockStartTime += duration;
-        return;
-      }
-      if (wasSuspended) {
-        wasSuspended = false;
-        this.startTime = this.context.currentTime;
-        this.wallclockStartTime = nowSeconds();
-      }
-      return origPlay.apply(this, arguments);
-    };
-  }
-
-  // WebCodecs H.265 player: connects to the same MPEG-TS WebSocket and
-  // decodes H.265 video via native VideoDecoder, rendering to a 2D canvas
-  // (Tesla shows no WebGL2). Falls back to the JSMpeg player when the
-  // browser does not support the HEVC VideoDecoder.
+  // WebCodecs player: connects to the MPEG-TS WebSocket, demuxes the stream,
+  // decodes H.264/H.265 video via native VideoDecoder (rendering to a 2D
+  // canvas — Tesla shows no WebGL2) and AAC audio via AudioDecoder.
   function createWebCodecsPlayer(opts) {
     'use strict';
     var canvas = opts.canvas;
-    if (!canvas || !canvas.getContext) { return createStreamPlayer(opts); }
+    if (!canvas || !canvas.getContext) { throw new Error('canvas element required'); }
     var ctx = canvas.getContext('2d');
     var H264_CODEC = 'avc1.64001f';  // H.264 High profile (libx264 default), level 3.1
     var H265_CODEC = 'hev1.1.6.L93.B0';
@@ -386,7 +355,7 @@
     raw.onerror = function () { if (opts.onAudioBlocked) opts.onAudioBlocked(); };
     raw.onclose = function () {};
 
-    // Expose an API compatible with the JSMpeg player surface used by the UI.
+    // Expose the player API surface used by the UIs.
     var api = {
       destroy: function () {
         gestureEvents.forEach(function (name) {
@@ -407,17 +376,17 @@
         running: function () { return audioCtx.state === 'running'; }
       }
     };
-    // The UIs assign player.volume = x (property style, like JSMpeg); expose
-    // volume as a getter/setter so assignment reaches the AudioContext gain
-    // instead of clobbering the property.
+    // The UIs assign player.volume = x (property style); expose volume as a
+    // getter/setter so assignment reaches the AudioContext gain instead of
+    // clobbering the property.
     Object.defineProperty(api, 'volume', {
       get: function () { return volume; },
       set: function (v) { api.setVolume(v); },
       configurable: true,
       enumerable: true
     });
-    // The UIs also read player.currentTime (as JSMpeg exposes) to advance the
-    // clock/seek bar. Track stream-relative seconds from decoded chunk PTS.
+    // The UIs also read player.currentTime to advance the clock/seek bar.
+    // Track stream-relative seconds from decoded chunk PTS.
     var firstPts = null;
     var lastPts = 0;
     Object.defineProperty(api, 'currentTime', {
@@ -438,7 +407,7 @@
     var VID_CODEC = opts.codec === 'h264' ? H264_CODEC : H265_CODEC;
     try {
       root.VideoDecoder.isConfigSupported({ codec: VID_CODEC }).then(function (r) {
-        if (!r || !r.supported) { fallbackToJsmpeg(); return; }
+        if (!r || !r.supported) { fallbackToH264(); return; }
         videoDecoder = new root.VideoDecoder({
           codec: VID_CODEC,
           output: function (frame) {
@@ -458,9 +427,9 @@
         });
         videoDecoder.configure({ codec: VID_CODEC });
         // AAC audio decode requires AudioDecoder. A browser without it (or
-        // one whose configure rejects the AAC config) cannot play sound on
-        // this path; fall back to the JSMpeg player so the stream still has
-        // audio (MPEG-1 video + MP2) instead of silent HD video.
+        // one whose configure rejects the AAC config) cannot play sound
+        // (the MPEG-1/MP2 fallback was removed along with JSMpeg); keep the
+        // video playing and surface the limitation.
         try {
           if (!root.AudioDecoder) throw new Error('AudioDecoder unavailable');
           audioDecoder = new root.AudioDecoder({
@@ -479,29 +448,35 @@
           // AudioSpecificConfig for AAC-LC 44100 stereo: 0x12 0x10
           var audioCfg = audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
           if (audioCfg && audioCfg.catch) audioCfg.catch(function () {
-            try { opts.onMessage({ type: 'status', message: 'AAC audio decode unsupported here; switching to MPEG-1' }); } catch (e) {}
-            fallbackToJsmpeg();
+            audioDecoder = null;
+            try { opts.onMessage({ type: 'status', message: 'AAC audio decode unsupported in this browser; playing without sound' }); } catch (e) {}
           });
         } catch (e2) {
           audioDecoder = null;
-          try { opts.onMessage({ type: 'status', message: 'AudioDecoder unavailable; switching to MPEG-1' }); } catch (e) {}
-          fallbackToJsmpeg();
+          try { opts.onMessage({ type: 'status', message: 'AudioDecoder unavailable; playing without sound' }); } catch (e) {}
         }
-      }).catch(function () { fallbackToJsmpeg(); });
-    } catch (e) { fallbackToJsmpeg(); }
+      }).catch(function () { fallbackToH264(); });
+    } catch (e) { fallbackToH264(); }
 
     var fellBack = false;
-    function fallbackToJsmpeg() {
+    function fallbackToH264() {
       if (fellBack) return;
       fellBack = true;
       try { raw.close(); } catch (e) {}
-      var u = String(opts.url || '').replace(/([?&])codec=(h265|h264)/g, '$1codec=mpeg1');
-      opts.codec = 'mpeg1';
+      if (opts.codec !== 'h265') {
+        // Already H.264 (or a retry already happened): no decoder for it.
+        try { opts.onMessage({ type: 'error', message: 'This browser cannot decode H.264/H.265 video (WebCodecs unavailable)' }); } catch (e) {}
+        return;
+      }
+      // H.265 decode unsupported (common on desktops without hardware HEVC):
+      // retry once with H.264, the most widely decodable codec.
+      var u = String(opts.url || '').replace(/([?&])codec=h265/g, '$1codec=h264');
+      opts.codec = 'h264';
       opts.url = u;
       try {
-        var fb = createStreamPlayer(opts);
+        var fb = createWebCodecsPlayer(opts);
         // The fallback player lives inside this closure; re-route the exposed
-        // api (unlock button, volume, teardown) to it so the page keeps
+        // api (unlock button, volume, clock, teardown) to it so the page keeps
         // controlling the stream that is actually playing.
         if (fb) {
           if (fb.audioOut) api.audioOut = fb.audioOut;
@@ -511,6 +486,11 @@
               try { fb.setVolume(volume); } catch (e) {}
             };
           }
+          Object.defineProperty(api, 'currentTime', {
+            get: function () { return fb.currentTime; },
+            configurable: true,
+            enumerable: true
+          });
           if (typeof fb.destroy === 'function') {
             api.destroy = function () {
               try { fb.destroy(); } catch (e) {}
@@ -527,7 +507,7 @@
       } catch (e) {}
     }
 
-    // Audio unlock: same gesture wiring as the JSMpeg path.
+    // Audio unlock: any user gesture resumes a suspended AudioContext.
     function tryUnlock() {
       return resumeAudio(api).then(function (ok) {
         if (ok || audioRunning(api)) {
@@ -544,10 +524,10 @@
       root.document.addEventListener(name, onGesture, { passive: true, capture: true });
     });
 
-    // Autoplay-blocked detection (mirrors the JSMpeg path): if the context is
-    // still suspended shortly after startup, tell the UI so it can show the
-    // "Tap to enable sound" button. Without this the WebCodecs path played
-    // silent video with no hint that a tap would unlock it.
+    // Autoplay-blocked detection: if the context is still suspended shortly
+    // after startup, tell the UI so it can show the "Tap to enable sound"
+    // button. Without this the player shows silent video with no hint that a
+    // tap would unlock it.
     setTimeout(function () {
       if (!audioRunning(api)) {
         blocked = true;
@@ -558,92 +538,13 @@
     return api;
   }
 
+  // Entry point used by the UIs. Only H.264/H.265 (+ AAC audio) are supported;
+  // the MPEG-1/JSMpeg player was removed. H.265 automatically retries as
+  // H.264 when the browser has no HEVC VideoDecoder.
   function createStreamPlayer(opts) {
     opts = opts || {};
-    if (opts.codec === 'h265' || opts.codec === 'h264') return createWebCodecsPlayer(opts);
-    var raw = new root.JSMpeg.Player(opts.url, {
-      canvas: opts.canvas,
-      audio: true,
-      volume: typeof opts.volume === 'number' ? opts.volume : 1,
-      streaming: true,
-      autoplay: true,
-      reconnectInterval: 0,
-      maxBufferSize: 1024 * 1024,
-      audioBufferSize: 131072,
-      pauseWhenHidden: false,
-      preserveDrawingBuffer: true,
-      onVideoDecode: function () { if (opts.onVideoDecode) opts.onVideoDecode(raw); },
-    });
-    guardSuspendedAudio(raw);
-
-    // Surface the server's JSON control frames (status/offset/error). JSMpeg
-    // may create its WebSocket asynchronously after the WASM module loads, so
-    // hook both an already-created socket and the future source.start() call.
-    var hooked = false;
-    function hookSocket() {
-      if (hooked || !opts.onMessage || !raw.source) return;
-      var sock = raw.source.socket;
-      if (!sock || typeof sock.onmessage !== 'function') return;
-      hooked = true;
-      var prev = sock.onmessage;
-      // Keep JSMpeg's binary handler for media chunks, but consume text control
-      // frames here so the TS demuxer never sees JSON.
-      sock.onmessage = function (ev) {
-        if (typeof ev.data === 'string') {
-          try { opts.onMessage(JSON.parse(ev.data)); } catch (e) {}
-          return;
-        }
-        return prev.call(this, ev);
-      };
-    }
-    if (opts.onMessage && raw.source && typeof raw.source.start === 'function') {
-      var origStart = raw.source.start;
-      raw.source.start = function () {
-        var result = origStart.apply(this, arguments);
-        hookSocket();
-        return result;
-      };
-    }
-    hookSocket();
-
-    // On browsers with an autoplay-blocked AudioContext, resume() may stay
-    // pending until a gesture. Notify the UI if sound is still suspended, and
-    // let any gesture unlock audio (not just the explicit sound button).
-    var blocked = false;
-    function markUnlocked() {
-      if (!blocked) return;
-      blocked = false;
-      if (opts.onAudioUnlocked) opts.onAudioUnlocked();
-    }
-    function tryUnlock() {
-      return resumeAudio(raw).then(function (ok) {
-        if (ok || audioRunning(raw)) { markUnlocked(); return true; }
-        return false;
-      });
-    }
-    function onGesture() { tryUnlock(); }
-    var gestureEvents = ['pointerdown', 'touchstart', 'keydown'];
-    gestureEvents.forEach(function (name) {
-      root.document.addEventListener(name, onGesture, { passive: true, capture: true });
-    });
-    var origDestroy = raw.destroy;
-    raw.destroy = function () {
-      gestureEvents.forEach(function (name) {
-        root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
-      });
-      return origDestroy.apply(this, arguments);
-    };
-
-    tryUnlock();
-    setTimeout(function () {
-      if (!audioRunning(raw)) {
-        blocked = true;
-        if (opts.onAudioBlocked) opts.onAudioBlocked();
-      } else {
-        markUnlocked();
-      }
-    }, 350);
-    return raw;
+    opts.codec = opts.codec === 'h265' ? 'h265' : 'h264';
+    return createWebCodecsPlayer(opts);
   }
 
   root.TVDMedia = {

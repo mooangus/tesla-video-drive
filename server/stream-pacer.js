@@ -1,6 +1,6 @@
 'use strict';
 
-// JSMpeg's streaming mode renders video as fast as frames arrive and schedules
+// Client streaming players render video as fast as frames arrive and schedule
 // decoded audio immediately, so bursty server output causes skipped/uneven
 // video and audio gaps/resets. Live HLS inputs (Twitch) deliver 2-second
 // segments in bursts and stall between playlist updates, and ffmpeg `-re` only
@@ -206,8 +206,8 @@ function createStreamPacer(opts) {
         enqueue(prev);
         states.set(pid, { hasPes: false });
       }
-      // PAT/PMT and other PSI sections go through immediately so JSMpeg can
-      // set up its demuxer while the first media PES is still prebuffering.
+      // PAT/PMT and other PSI sections go through immediately so the client
+      // can set up its demuxer while the first media PES is still prebuffering.
       emit(Buffer.from(pkt));
       return;
     }

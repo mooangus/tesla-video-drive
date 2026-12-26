@@ -59,7 +59,7 @@
         <button class="btn primary" id="soundBtn" hidden>Tap to enable sound</button>
         <input id="volume" type="range" min="0" max="100" value="90" aria-label="Volume">
         <select class="btn" id="quality" aria-label="Video quality"><option value="360">360p</option><option value="480">480p</option><option value="720" selected>720p</option><option value="1080">1080p</option></select>
-        <select class="btn" id="format" aria-label="Video format"><option value="mpeg1" selected>MPEG-1 (JSMpeg)</option><option value="h264">H.264 (WebCodecs)</option><option value="h265">H.265 (WebCodecs)</option></select>
+        <select class="btn" id="format" aria-label="Video format"><option value="h264" selected>H.264 (WebCodecs)</option><option value="h265">H.265 (WebCodecs)</option></select>
       </div>
       <div class="title" id="playerTitle"></div>
       <div class="playerInfo"><span id="playerChannel"></span><span id="playerMeta"></span><span id="playerStatus"></span></div>
@@ -69,8 +69,7 @@
   </main>
 </div>
 <div class="toast" id="toast" hidden></div>
-<script src="/twitch-client/jsmpeg.min.js"></script>
-<script src="/shared/media-core.js?v=20261226b"></script>
+<script src="/shared/media-core.js?v=20261227"></script>
 <script>
 (function () {
   'use strict';
@@ -430,7 +429,7 @@
     $('hud').textContent = item.type === 'live' ? 'LIVE' : 'VOD';
     renderPlayerFavorite(); setOverlay('Requesting secure stream…', true, null);
     var seq = playSeq;
-    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4'), { method: 'POST' }).then(function (d) {
+    json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4') + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264'), { method: 'POST' }).then(function (d) {
       if (current !== item || seq !== playSeq) return;
       mediaToken = d.token;
       startPipes(d.token, item, seq);
@@ -455,7 +454,7 @@
       reconnectTimer = setTimeout(function () { reconnectTimer = null; if (current === item && seq === playSeq) playItem(item, { keepAttempt: true }); }, delay);
     }
 
-    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (format.value || 'mpeg1');
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/mpeg1?iptv=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (format.value === 'h265' ? 'h265' : 'h264');
     function onVideoFrame() {
       if (mediaToken !== id) return;
       if (Date.now() - openedAt > 5000) reconnectAttempt = 0;

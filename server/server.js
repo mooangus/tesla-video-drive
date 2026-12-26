@@ -2622,8 +2622,8 @@ app.post('/api/iptv/play', function (req, res) {
   if (!cfg) return;
   const type = iptvType(String(req.query.type || ''));
   const id = iptvId(req.query.id);
-  const codec = String(req.query.codec || 'mpeg1');
-  if (codec !== 'mpeg1' && codec !== 'h265' && codec !== 'h264') return res.status(400).json({ error: 'Invalid codec; use mpeg1, h264, or h265' });
+  const codec = String(req.query.codec || 'h264');
+  if (codec !== 'h264' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
   if (!type || !id) return res.status(400).json({ error: 'type and numeric id are required' });
   const url = iptvStreamUrl(cfg, type, id, String(req.query.extension || 'mp4'));
   if (!iptvStreamUrlIsValid(url)) return res.status(400).json({ error: 'The configured stream host does not match the IPTV provider' });
@@ -2661,8 +2661,6 @@ function parseStart(v) {
   return Math.min(n, 6 * 60 * 60); // cap at 6 hours
 }
 
-const AUDIO_FILTER = 'alimiter=limit=0.65:level=false:latency=true';
-
 // Check if /dev/dri/renderD128 exists (true on hosts with AMD GPU / VAAPI)
 const hevcVaapiDeviceExists = fs.existsSync('/dev/dri/renderD128');
 
@@ -2693,19 +2691,6 @@ function iptvLiveInputArgs() {
 // syncs them from a single clock (no separate audio request or A/V drift).
 // audioInput selects which ffmpeg input supplies audio (0 for single-source
 // streams, 1 for YouTube where video and audio are separate direct URLs).
-function mpeg1StreamArgs(rate, scale, audioInput) {
-  audioInput = audioInput || 0;
-  return [
-    '-map', '0:v:0',
-    '-map', audioInput + ':a:0?',
-    '-c:v', 'mpeg1video',
-    '-b:v', rate.bitrate, '-maxrate', rate.maxrate, '-bufsize', rate.bufsize,
-    '-q:v', '5', '-bf', '0', '-pix_fmt', 'yuv420p', '-threads', '2',
-    '-c:a', 'mp2', '-b:a', '128k', '-ar', '44100', '-ac', '2', '-af', AUDIO_FILTER,
-    '-vf', 'fps=23,scale=' + scale + ':flags=fast_bilinear',
-    '-f', 'mpegts', '-muxdelay', '0.1', '-muxpreload', '0', '-',
-  ];
-}
 
 function h265VideoArgs(rate, scale, audioInput) {
   audioInput = audioInput || 0;
@@ -2737,10 +2722,10 @@ function h265VideoArgs(rate, scale, audioInput) {
 }
 
 // Video encode args selector: choose the right codec args based on source.codec
+// (only H.264/H.265 + AAC; the MPEG-1/MP2 path was removed)
 function videoEncodeArgs(rate, scale, codec, audioInput) {
   if (codec === 'h265') return h265VideoArgs(rate, scale, audioInput);
-  if (codec === 'h264') return h264VideoArgs(rate, scale, audioInput);
-  return mpeg1StreamArgs(rate, scale, audioInput);
+  return h264VideoArgs(rate, scale, audioInput);
 }
 
 function h264VideoArgs(rate, scale, audioInput) {
@@ -2776,7 +2761,7 @@ const mpeg1Hub = new Map();
 
 function createMpeg1Job(key, source, scale) {
   const rate = scaleBitrate(scale);
-  const codec = source.codec || 'mpeg1';
+  const codec = source.codec === 'h265' ? 'h265' : 'h264';
   const procs = [];
   const timers = [];
   let pacer = null;
@@ -2854,7 +2839,7 @@ function createMpeg1Job(key, source, scale) {
       if (stopped) return;
       if (source.type === 'iptv' && source.live && job.subs.size) {
         // Close cleanly so the client can reconnect to a fresh MPEG-TS stream.
-        // Restarting ffmpeg into the same WebSocket corrupts JSMpeg playback.
+        // Restarting ffmpeg into the same WebSocket corrupts TS demuxing.
         stop();
         broadcastObj({ type: 'status', message: 'Live stream reconnecting…' });
         for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
@@ -2913,7 +2898,7 @@ function createMpeg1Job(key, source, scale) {
 }
 
 function subscribeMpeg1(ws, source, scale) {
-  const codec = (source.codec === 'h265' || source.codec === 'h264') ? source.codec : 'mpeg1';
+  const codec = source.codec === 'h265' ? 'h265' : 'h264';
   source.codec = codec;
   const key = source.type === 'url' || source.type === 'iptv'
     ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec)
@@ -3058,16 +3043,16 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
 }
 
 // ============================================================
-// YOUTUBE: MPEG1 stream over WebSocket
+// YOUTUBE: WebCodecs stream over WebSocket
 // ffmpeg reads the cached direct video and audio URLs as two inputs and muxes
-// them into one MPEG1-TS (MPEG1 video + MP2 audio). The browser gets a single
-// canvas/audio stream and JSMpeg keeps A/V in sync from one clock.
+// them into one MPEG-TS (H.264/H.265 video + AAC audio). The browser gets a
+// single canvas/audio stream and the client keeps A/V in sync from one clock.
 // ============================================================
 async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
   const rate = scaleBitrate(scale);
-  codec = (codec === 'h265' || codec === 'h264') ? codec : 'mpeg1';
+  codec = codec === 'h265' ? 'h265' : 'h264';
   live = !!live;
   const requestedStart = live ? 0 : parseStart(startAt);
 
@@ -3224,8 +3209,8 @@ wss.on('connection', function (ws, req) {
   const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
-  const codec = String(url.searchParams.get('codec') || 'mpeg1');
-  if (codec !== 'mpeg1' && codec !== 'h265' && codec !== 'h264') return; // ignored invalid codec
+  const codec = String(url.searchParams.get('codec') || 'h264');
+  if (codec !== 'h264' && codec !== 'h265') return; // ignored invalid codec
 
   if (iptvToken) {
     streamIptvMpeg1(ws, iptvToken, scale, codec);

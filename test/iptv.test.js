@@ -218,8 +218,8 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   assert.match(args, /-rw_timeout 15000000/);
   assert.ok(!/(^| )-reconnect( |$)/.test(args), 'live IPTV must not auto-reconnect (it loops provider content)');
   assert.match(args, /(^| )-re( |$)/, 'live IPTV input is paced and the output pacer smooths delivery');
-  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
-  assert.match(args, /-c:a mp2 -b:a 128k -ar 44100 -ac 2/);
+  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v libx264/);
+  assert.match(args, /-c:a aac -b:a 128k -ar 44100 -ac 2/);
   assert.match(args, /-f mpegts/);
   const liveCount = ff.length;
 
@@ -234,8 +234,8 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   args = ff[ff.length - 1];
   assert.match(args, /streams\.provider\.test:8090\/movie\/test-user\/test-password\/456\.m3u8/);
   assert.ok(!/(^| )-re( |$)/.test(args), 'IPTV VOD reads ahead into the output pacer instead of stalling on input -re');
-  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
-  assert.match(args, /-c:a mp2/);
+  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v libx264/);
+  assert.match(args, /-c:a aac/);
 });
 
 test('IPTV routes validate identifiers and deny malformed playback grants', async () => {
@@ -257,11 +257,11 @@ test('IPTV /api/iptv/play accepts a codec parameter', async () => {
   assert.ok(!JSON.stringify(live).includes('test-password'));
 });
 
-test('IPTV /api/iptv/play defaults to mpeg1 when no codec specified', async () => {
+test('IPTV /api/iptv/play defaults to h264 when no codec specified', async () => {
   let r = await fetch(base + '/api/iptv/play?type=live&id=123', { method: 'POST' });
   assert.equal(r.status, 200);
   const live = await r.json();
-  assert.equal(live.codec, 'mpeg1');
+  assert.equal(live.codec, 'h264');
   assert.ok(!JSON.stringify(live).includes('test-password'));
 });
 

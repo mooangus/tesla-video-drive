@@ -221,7 +221,7 @@ test('twitch client page is served and references the expanded UI', async () => 
   assert.match(html, /TVDMedia\.createStreamPlayer/);
   assert.ok(!html.includes('/api/live-audio'));
   assert.doesNotMatch(html, /alignAudio/);
-  assert.match(html, /jsmpeg/i);
+  assert.doesNotMatch(html, /jsmpeg/i, 'the JSMpeg player was removed along with MPEG-1/MP2 support');
   assert.match(html, /\/api\/twitch\/following/);
   assert.match(html, /\/mobile-auth\.js/);
   assert.match(html, /localStorage/);
@@ -230,7 +230,8 @@ test('twitch client page is served and references the expanded UI', async () => 
   assert.equal(shared.status, 200);
   const player = await shared.text();
   assert.match(player, /function createStreamPlayer/);
-  assert.match(player, /audio: true/);
+  assert.match(player, /function createWebCodecsPlayer/);
+  assert.match(player, /AudioDecoder/);
   assert.match(player, /audioOut\.context/);
   assert.match(player, /resumeAudio/);
 });

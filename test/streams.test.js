@@ -117,8 +117,8 @@ test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with 
   const ff1 = logLines(ffLog);
   assert.equal(ff1.length, 2);
   assert.match(ff1[0], /-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=1 .*-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=2/);
-  assert.match(ff1[0], /-map 0:v:0 -map 1:a:0\? -c:v mpeg1video/);
-  assert.match(ff1[0], /-c:a mp2 -b:a 128k -ar 44100 -ac 2 -af alimiter=limit=0\.65:level=false:latency=true/);
+  assert.match(ff1[0], /-map 0:v:0 -map 1:a:0\? -c:v libx264/);
+  assert.match(ff1[0], /-c:a aac -b:a 128k -ar 44100 -ac 2/);
   assert.match(ff1[0], /fps=23,scale=1280:720.*-f mpegts/);
   assert.match(ff1[1], /videoplayback\?token=3 .*-ss 42 .*-re .*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=4/);
 
@@ -143,7 +143,7 @@ test('video: muxes video + audio in one MPEG-TS, resolves URLs once, seeks with 
   assert.match(ff3[3], /fps=23,scale=854:480/);
 });
 
-test('Twitch live stream muxes MPEG-1 video + MP2 audio without input reconnect loops or forced realtime', async () => {
+test('Twitch live stream muxes H.264 video + AAC audio without input reconnect loops or forced realtime', async () => {
   const video = await runVideoWs(wsBase + '/ws/mpeg1?channel=cliptest&quality=480');
   assert.equal(video.closed, true, JSON.stringify(video));
   assert.equal(Buffer.concat(video.binaries).toString(), 'FAKE-MEDIA');
@@ -153,10 +153,9 @@ test('Twitch live stream muxes MPEG-1 video + MP2 audio without input reconnect 
   assert.ok(!args.includes('-reconnect') && !args.includes('-reconnect_at_eof'), 'Twitch HLS is not a file/EOF reconnect source');
   assert.match(args, /-rw_timeout 15000000/);
   assert.ok(!args.includes('nobuffer') && !args.includes('low_delay'), 'use normal Twitch input probing/buffering');
-  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v mpeg1video/);
+  assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v libx264/);
   assert.match(args, /-b:v 1000k/);
-  assert.match(args, /-c:a mp2 -b:a 128k -ar 44100 -ac 2/);
-  assert.match(args, /alimiter=limit=0\.65:level=false:latency=true/);
+  assert.match(args, /-c:a aac -b:a 128k -ar 44100 -ac 2/);
   assert.match(args, /fps=23,scale=854:480/);
   assert.match(args, /-f mpegts/);
   const yt = logLines(ytLog);
@@ -173,8 +172,8 @@ test('YouTube live mode uses live reconnect inputs without VOD seeking or realti
   assert.match(args, /-reconnect 1 -reconnect_at_eof 1.*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+ -reconnect 1 -reconnect_at_eof 1.*-i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+/);
   assert.ok(!/(^| )-re( |$)/.test(args));
   assert.ok(!args.includes('-ss'), 'live video must not receive VOD offsets');
-  assert.match(args, /-map 0:v:0 -map 1:a:0\? -c:v mpeg1video/);
-  assert.match(args, /-c:a mp2 -b:a 128k/);
+  assert.match(args, /-map 0:v:0 -map 1:a:0\? -c:v libx264/);
+  assert.match(args, /-c:a aac -b:a 128k/);
 });
 
 test('resolution failures and non-allowlisted URLs are rejected', async () => {

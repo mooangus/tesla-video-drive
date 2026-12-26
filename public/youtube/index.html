@@ -366,8 +366,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
                   <option value="1080">1080p</option>
                 </select></label>
                 <label class="qwrap" title="Video format"><span class="ic" data-icon="settings"></span><select id="format" aria-label="Video format">
-                  <option value="mpeg1" selected>MPEG-1 (JSMpeg)</option>
-                  <option value="h264">H.264 (WebCodecs)</option>
+                  <option value="h264" selected>H.264 (WebCodecs)</option>
                   <option value="h265">H.265 (WebCodecs)</option>
                 </select></label>
                 <button class="pbtn" id="fsBtn" type="button" title="Fullscreen" aria-label="Fullscreen"><span class="ic i-on" data-icon="fullscreen"></span><span class="ic i-off" data-icon="fullscreenExit"></span></button>
@@ -410,8 +409,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 </div>
 
 <div class="toast" id="toast" role="status" hidden></div>
-<script src="/twitch-client/jsmpeg.min.js"></script>
-<script src="/shared/media-core.js?v=20261226b"></script>
+<script src="/shared/media-core.js?v=20261227"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -421,8 +419,8 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   var overlay = $('overlay'), overlayText = $('overlayText'), overlayBtn = $('overlayBtn'), overlayBtn2 = $('overlayBtn2'), spinner = $('spinner');
   var fpsEl = $('fps'), hudState = $('hudState');
   var qualitySel = $('quality'), vol = $('vol');
-  var formatSel = $('format'), format = lsGet('yt_format', 'mpeg1');
-  if (['mpeg1', 'h264', 'h265'].indexOf(format) < 0) format = 'mpeg1';
+  var formatSel = $('format'), format = lsGet('yt_format', 'h264');
+  if (['h264', 'h265'].indexOf(format) < 0) format = 'h264';
   formatSel.value = format;
   var gridEl = $('grid'), chipsEl = $('chips'), qInput = $('q');
   var playerBox = $('playerBox');
@@ -2088,7 +2086,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     }
   };
   formatSel.onchange = function () {
-    format = this.value === 'h265' || this.value === 'h264' ? this.value : 'mpeg1';
+    format = this.value === 'h265' ? 'h265' : 'h264';
     lsSet('yt_format', String(format));
     if (current) {
       renderNowPlaying(current);
