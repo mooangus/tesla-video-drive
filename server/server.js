@@ -402,8 +402,21 @@ app.post('/auth', rateLimitMiddleware(authRateLimit), express.urlencoded({ exten
 app.use('/api/probe-report', rateLimitMiddleware(probeRateLimit));
 app.use('/api', rateLimitMiddleware(apiRateLimit));
 app.use(authMiddleware);
+
+// Version endpoint — visible from /api/status. TVD_GIT_COMMIT is baked in at
+// Docker build time (see Dockerfile ARG + docker-publish.yml build-args), so
+// the live deployment always reports the exact commit it was built from.
+app.get('/api/status', (req, res) => {
+  res.json({
+    name: 'tesla-video-drive',
+    version: require('../package.json').version,
+    commit: process.env.TVD_GIT_COMMIT || 'dev',
+    node: process.version,
+    startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
+  });
+});
+
 // Serve static assets with no-cache so browsers and any CDN in front
-// (Cloudflare) revalidate on every request — ETag/304 keeps it cheap.
 // Without this, edge caches serve stale player JS after a redeploy and
 // clients keep running old code with old bugs.
 app.use(express.static(PUBLIC_DIR, {

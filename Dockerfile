@@ -30,6 +30,9 @@ RUN python3 -m venv /opt/yt-dlp \
 
 WORKDIR /app
 
+ARG GIT_COMMIT=unknown
+ENV TVD_GIT_COMMIT=${GIT_COMMIT}
+
 # Install dependencies from the lockfile for reproducible builds
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund \

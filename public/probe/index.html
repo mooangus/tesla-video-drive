@@ -30,6 +30,24 @@ h1{color:#00d4ff;text-align:center;font-size:1.2rem}
   <span id="st">...</span>
 </div>
 
+<div class="block" style="text-align:center;">
+  <b>Server version:</b> <span id="verinfo" class="mono">loading…</span>
+</div>
+
+<script>
+(function () {
+  try { fetch('/api/status').then(r => r.json()).then(d => {
+    document.getElementById('verinfo').textContent =
+      'version: ' + d.version + ' | commit: ' + d.commit + ' | node: ' + d.node;
+  }).catch(() => {
+    document.getElementById('verinfo').textContent = 'version: unavailable';
+  });
+} catch (e) {
+  document.getElementById('verinfo').textContent = 'version: unavailable';
+}
+})();
+</script>
+
 <div id="section-ua" class="block">
   <b>User-Agent</b><br>
   <span id="ua" class="mono">...</span>
