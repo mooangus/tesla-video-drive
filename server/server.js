@@ -2815,7 +2815,9 @@ function liveInputArgs(maxDelay) {
 // Restrict ffmpeg's input protocols to network HTTP(S) (+ the TCP/TLS/crypto
 // layers it needs). This blocks file://, subfile://, concat:, pipe:, etc. if a
 // redirecting/compromised upstream playlist tries to reference local data.
-const FFMPEG_INPUT_SAFETY = ['-protocol_whitelist', 'http,https,tcp,tls,crypto', '-max_redirects', '5'];
+// (No -max_redirects: that option only exists in ffmpeg >= 9; the image pins
+// the static-ffmpeg 7.1 release, which rejects it as an unknown option.)
+const FFMPEG_INPUT_SAFETY = ['-protocol_whitelist', 'http,https,tcp,tls,crypto'];
 
 // Xtream live endpoints restart the stream from the beginning on HTTP
 // reconnects, which loops content (echo/repeat). Let ffmpeg exit on

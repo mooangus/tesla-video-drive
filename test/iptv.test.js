@@ -234,6 +234,7 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v libx264/);
   assert.match(args, /-c:a aac -b:a 128k -ar 44100 -ac 2/);
   assert.match(args, /-protocol_whitelist http,https,tcp,tls,crypto/);
+  assert.ok(!args.includes('-max_redirects'), 'static-ffmpeg 7.1 rejects -max_redirects as an unknown option');
   assert.match(args, /-f mpegts/);
   const liveCount = ff.length;
 
