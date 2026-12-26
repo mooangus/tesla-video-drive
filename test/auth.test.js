@@ -109,14 +109,16 @@ test('login form rejects wrong token and accepts the right one', async () => {
 });
 
 test('login rejects protocol-relative redirect targets', async () => {
-  const r = await fetch(base + '/auth', {
-    method: 'POST',
-    redirect: 'manual',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ token: 's3cret-token', next: '//evil.example/phish' }).toString(),
-  });
-  assert.equal(r.status, 302);
-  assert.equal(r.headers.get('location'), '/');
+  for (const next of ['//evil.example/phish', '/\\evil.example/phish']) {
+    const r = await fetch(base + '/auth', {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: 's3cret-token', next: next }).toString(),
+    });
+    assert.equal(r.status, 302);
+    assert.equal(r.headers.get('location'), '/', 'should reject next=' + next);
+  }
 });
 
 test('mobile OAuth handoff is narrowly available without the app access cookie', async () => {

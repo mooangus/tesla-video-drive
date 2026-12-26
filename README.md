@@ -115,7 +115,7 @@ Copy `.env.example` to `.env` and add any Twitch/Google OAuth, YouTube API, or X
 docker compose up -d
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest` and also has a `build:` section for building the local `Dockerfile` on demand. It maps host port `8742` (override with `TVD_PORT=8080`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
+The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest` and also has a `build:` section for building the local `Dockerfile` on demand. It maps host port `8742` (override with `TVD_PORT=8080`, bind address with `TVD_BIND=127.0.0.1`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
 
 ```bash
 docker compose pull && docker compose up -d   # use the latest published image
@@ -152,12 +152,15 @@ Use named volumes (not bind mounts) for `/app/probe-reports` and `/app/data` —
 If you want HTTPS (required for WebSocket on Tesla):
 
 ```
+ProxyPreserveHost On
 ProxyPass / http://127.0.0.1:8742/
 RewriteCond %{HTTP:Upgrade} =websocket [NC]
 RewriteCond %{HTTP:Connection} =upgrade [NC]
 RewriteRule /(.*) ws://127.0.0.1:8742/$1 [P,L]
 ProxyTimeout 300
 ```
+
+If your proxy cannot preserve the original `Host` header, forward it with `X-Forwarded-Host`/`Forwarded` or list your public origin in `ALLOWED_ORIGINS` (e.g. `ALLOWED_ORIGINS=https://tesla.moo.pics`) so WebSocket upgrades pass the same-origin check.
 
 ## Configuration
 
@@ -181,8 +184,20 @@ ProxyTimeout 300
 | `IPTV_USERNAME` / `IPTV_PASSWORD` | Xtream account credentials; kept server-side and never returned to the browser |
 | `IPTV_EPG_URL_TEMPLATE` | Optional public XMLTV fallback used when a provider's EPG API returns no data for a channel that carries an `epg_channel_id`. `"{cc}"` is replaced with the channel's country code (uk, us, ca, …). Defaults to `https://iptv-epg.org/files/epg-{cc}.xml.gz`; guides are streamed, parsed in memory and cached for 6 hours |
 | `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
+| `ALLOWED_ORIGINS` | Optional comma-separated extra browser origins allowed to open WebSocket streams (e.g. `https://tesla.moo.pics`). Only needed when a reverse proxy rewrites the `Host` header and does not forward `X-Forwarded-Host`/`Forwarded` and the browser does not send `Sec-Fetch-Site: same-origin` |
+| `TRUST_PROXY` | Set to `1`/`true` only when behind a trusted reverse proxy that sets `X-Forwarded-For`; makes per-IP rate limits key on the client address instead of the proxy's |
 | `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch/IP-TV jobs and YouTube streams). Default `8` |
 | `PROBE_REPORTS_DIR` | Directory for probe reports (default: `./probe-reports`, i.e. `/app/probe-reports` in Docker) |
+| `PROBE_REPORT_MAX_FILES` | Max saved probe reports retained (oldest pruned first). Default `200` |
+
+### Hardening notes
+
+- Responses carry `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a restrictive Content-Security-Policy and (over HTTPS) HSTS; `X-Powered-By` is disabled.
+- Built-in per-IP limits: API requests 600/min, probe reports 30/min, `/auth` POSTs 20 per 15 min, WebSocket upgrades 120/min. Without `TRUST_PROXY=1` (only for a trusted reverse proxy that sets `X-Forwarded-For`) clients behind a proxy share its address; the limits are intentionally generous for normal use.
+- WebSocket upgrades with an `Origin` header must be same-origin with `Host` (or `X-Forwarded-Host`/`Forwarded`, an entry in `ALLOWED_ORIGINS`, or carry `Sec-Fetch-Site: same-origin` when a proxy rewrites `Host`); non-browser clients that omit `Origin` are allowed. This prevents cross-site WebSocket hijacking.
+- FFmpeg inputs are restricted to `http,https,tcp,tls,crypto` with a redirect cap so upstream playlists cannot reference local files. ffmpeg/yt-dlp error messages shown to the browser have URLs (which may include signed tokens or IPTV credentials) redacted.
+- Probe reports are accepted only from authenticated clients when `AUTH_TOKEN` is set, rate-limited, capped at 256 KB and pruned to `PROBE_REPORT_MAX_FILES` (default 200). Still keep `AUTH_TOKEN` set whenever the port is reachable beyond localhost and prefer binding `127.0.0.1` (`TVD_BIND=127.0.0.1` in Compose) when a reverse proxy/tunnel is in front.
+- Docker builds pin the Node base image, static ffmpeg image and yt-dlp version; bump the `yt-dlp==...` pin in the `Dockerfile` when YouTube extraction changes.
 
 ### Access control (`AUTH_TOKEN`)
 
@@ -200,7 +215,8 @@ By default the server trusts everyone who can reach it. Set `AUTH_TOKEN` in `.en
 - Twitch and Google sign-in can be completed on a phone: the TV/browser shows a locally generated QR code, the phone completes the provider's normal OAuth flow, and the original screen polls with a separate random secret to receive its `HttpOnly` session cookie. The QR contains only a short-lived pairing ID; it never contains provider tokens or the screen's polling secret. Mobile pairing expires after 10 minutes. With `AUTH_TOKEN` enabled, only the high-entropy pairing page/authorization and a matching server-issued OAuth callback are reachable without the app cookie; creating a pairing and polling for the resulting session remain protected by separate credentials.
 - The Twitch OAuth access token is kept in an `HttpOnly` cookie set by the callback; it is not placed in redirect URLs, `localStorage`, or any page-readable location. `/api/twitch/follows`, `/api/twitch/following`, and `/api/twitch/account` read it from the cookie (or an `Authorization: Bearer` header). `/api/twitch/logout` clears it. Standard OAuth CSRF `state` and the post-login local redirect target are bound to short-lived `HttpOnly` cookies and validated on callback. App-only Helix calls (top streams, games, search, live status) use a server-side client-credentials token that is cached in memory and never sent to the browser.
 - YouTube account tokens (access + refresh) are stored **server-side** in `youtube-oauth.json` with mode `0600`, keyed by the SHA-256 of an opaque `HttpOnly`, `SameSite=Lax` session cookie (`tvd_yt_session`, 30 days, `Secure` over HTTPS). Tokens are never sent to the browser or placed in `localStorage`; the same-device OAuth path binds CSRF state to a short-lived `HttpOnly` cookie, while the QR path validates against a short-lived server-side state record. Redirect targets are restricted to local paths. Access tokens are refreshed automatically; a revoked/expired refresh token deletes the session. `/api/youtube/logout` removes the stored session and clears the cookie. Set `YOUTUBE_OAUTH_STORE` to a private path/volume and restrict filesystem access on the host.
-- Probe reports accept only JSON objects up to 256 KB, are written with random suffixes, and the response no longer leaks the server-side file path.
+- Probe reports accept only JSON objects up to 256 KB, are written with random suffixes, are rate-limited, pruned to 200 files by default, and the response no longer leaks the server-side file path.
+- IPTV provider credentials are embedded in ffmpeg's input URL argument, so they are visible in the container/host process list (`ps`) to local users. Run the service on a trusted host or restrict process visibility if that matters; credentials are never sent to the browser or included in API responses/errors.
 
 ### Setting up Twitch OAuth
 

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
+const { ReadableStream } = require('node:stream/web');
 const WebSocket = require('ws');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-iptv-'));
@@ -70,11 +71,22 @@ global.fetch = async function (input, init) {
     };
     const xml = '<?xml version="1.0" encoding="UTF-8"?><tv>'
       + '<channel id="live.noepg.uk"><display-name>Live No EPG</display-name></channel>'
-      + '<programme start="' + fmt(nowSec - 1800) + '" stop="' + fmt(nowSec + 900) + '" channel="live.noepg.uk"><title lang="en">Fallback Show</title><desc lang="en">Filled from the XMLTV guide & cached.</desc></programme>'
+      + '<programme start="' + fmt(nowSec - 1800) + '" stop="' + fmt(nowSec + 900) + '" channel="live.noepg.uk"><title lang="en">Fallback Show</title><desc lang="en">Filled from the XMLTV guide &amp; cached.</desc></programme>'
       + '<programme start="' + fmt(nowSec + 900) + '" stop="' + fmt(nowSec + 3600) + '" channel="live.noepg.uk"><title lang="en">Fallback Next</title></programme>'
       + '<programme start="' + fmt(nowSec + 3600) + '" stop="' + fmt(nowSec + 7200) + '" channel="other.uk"><title>Unrelated</title></programme>'
       + '</tv>';
-    return new Response(zlib.gzipSync(xml), { status: 200, headers: { 'content-type': 'application/gzip' } });
+    const gz = zlib.gzipSync(xml);
+    // Stream the gzip feed in tiny pieces so the server's gunzip hands the
+    // XMLTV parser chunks that split programme bodies/tags mid-element.
+    const stream = new ReadableStream({
+      start: function (controller) {
+        for (let i = 0; i < gz.length; i += 7) {
+          controller.enqueue(new Uint8Array(gz.subarray(i, i + 7)));
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200, headers: { 'content-type': 'application/gzip' } });
   }
   if (url.hostname === 'epg.test') return new Response('not found', { status: 404 });
   return realFetch(input, init);
@@ -184,6 +196,7 @@ test('IPTV VOD, series episodes and EPG endpoints return normalized items', asyn
   assert.equal(d.source, 'xmltv');
   assert.equal(d.items[0].title, 'Fallback Show');
   assert.equal(d.items[0].now, true);
+  assert.equal(d.items[0].description, 'Filled from the XMLTV guide & cached.');
   assert.equal(d.items[1].title, 'Fallback Next');
   assert.ok(!JSON.stringify(d).includes('test-password'));
 
@@ -220,6 +233,7 @@ test('IPTV playback uses opaque client tokens and one paced muxed MPEG-TS/WebSoc
   assert.match(args, /(^| )-re( |$)/, 'live IPTV input is paced and the output pacer smooths delivery');
   assert.match(args, /-map 0:v:0 -map 0:a:0\? -c:v libx264/);
   assert.match(args, /-c:a aac -b:a 128k -ar 44100 -ac 2/);
+  assert.match(args, /-protocol_whitelist http,https,tcp,tls,crypto/);
   assert.match(args, /-f mpegts/);
   const liveCount = ff.length;
 

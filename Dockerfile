@@ -1,13 +1,14 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-bookworm-slim
+# Pin base images by manifest-list digest for reproducible multi-arch builds.
+FROM node:22-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e
 
 # OCI metadata (links the GHCR package to its source repository)
 LABEL org.opencontainers.image.source="https://github.com/mooangus/tesla-video-drive" \
       org.opencontainers.image.title="tesla-video-drive" \
       org.opencontainers.image.description="Probe, Twitch live-stream client and YouTube browser/player for the Tesla browser."
 
-# ffmpeg  -> MPEG1-TS video + MP3 audio transcoding (static build for current codecs/fixes)
+# ffmpeg  -> H.264/H.265 video + AAC audio transcoding to MPEG-TS (static build)
 # tini    -> PID 1 init so `docker stop` reaches Node
 # python3 -> isolated venv for yt-dlp
 RUN apt-get update \
@@ -18,19 +19,20 @@ RUN apt-get update \
         tini \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=mwader/static-ffmpeg:7.1 /ffmpeg /usr/local/bin/
-COPY --from=mwader/static-ffmpeg:7.1 /ffprobe /usr/local/bin/
+COPY --from=mwader/static-ffmpeg:7.1@sha256:a8090df5f5608daef387e1b2e93b98aaacb4d92153ad904e7d715c725724fca4 /ffmpeg /usr/local/bin/
+COPY --from=mwader/static-ffmpeg:7.1@sha256:a8090df5f5608daef387e1b2e93b98aaacb4d92153ad904e7d715c725724fca4 /ffprobe /usr/local/bin/
 
-# yt-dlp in its own venv, exposed on PATH
+# yt-dlp pinned in its own venv, exposed on PATH. Bump the version explicitly
+# when updating (the YouTube extractor changes frequently).
 RUN python3 -m venv /opt/yt-dlp \
-    && /opt/yt-dlp/bin/pip install --no-cache-dir --upgrade pip yt-dlp \
+    && /opt/yt-dlp/bin/pip install --no-cache-dir 'yt-dlp==2026.12.12' \
     && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
 
 WORKDIR /app
 
-# Install dependencies first for better layer caching
-COPY package.json ./
-RUN npm install --omit=dev --no-audit --no-fund \
+# Install dependencies from the lockfile for reproducible builds
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --no-audit --no-fund \
     && npm cache clean --force
 
 COPY --chown=node:node server ./server

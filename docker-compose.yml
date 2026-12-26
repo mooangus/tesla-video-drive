@@ -7,8 +7,9 @@ services:
     container_name: tesla-video-drive
     restart: unless-stopped
     ports:
-      # Host port (default 8742) -> container port 8742
-      - "${TVD_PORT:-8742}:8742"
+      # Host port (default 8742) -> container port 8742. Set TVD_BIND=127.0.0.1
+      # when a reverse proxy / tunnel on the host terminates HTTPS.
+      - "${TVD_BIND:-0.0.0.0}:${TVD_PORT:-8742}:8742"
     env_file:
       # Copy .env.example to a private, git-ignored .env for OAuth/API/IPTV credentials.
       - path: .env

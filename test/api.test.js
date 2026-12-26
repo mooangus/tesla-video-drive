@@ -8,6 +8,7 @@ const WebSocket = require('ws');
 
 const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
+process.env.PROBE_REPORT_MAX_FILES = '2';
 delete process.env.AUTH_TOKEN;
 delete process.env.MAX_STREAMS;
 
@@ -39,6 +40,10 @@ function wsMessages(url, opts) {
     };
     const ws = new WebSocket(url, opts);
     timer = setTimeout(() => { try { ws.terminate(); } catch (e) {} done({ timedOut: true }); }, 4000);
+    ws.on('unexpected-response', (req, res) => {
+      res.resume();
+      done({ status: res.statusCode });
+    });
     ws.on('message', (data, isBinary) => {
       if (isBinary) return;
       try { msgs.push(JSON.parse(data.toString())); } catch (e) {}
@@ -48,10 +53,16 @@ function wsMessages(url, opts) {
   });
 }
 
-test('serves the home page', async () => {
+test('serves the home page with baseline security headers', async () => {
   const r = await fetch(base + '/');
   assert.equal(r.status, 200);
   assert.match(await r.text(), /Tesla Video Drive/);
+  assert.equal(r.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(r.headers.get('x-frame-options'), 'DENY');
+  assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+  assert.match(r.headers.get('content-security-policy') || '', /default-src 'self'/);
+  assert.match(r.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+  assert.equal(r.headers.get('x-powered-by'), null);
 });
 
 test('probe report saves a JSON object and never reveals the file path', async () => {
@@ -79,6 +90,19 @@ test('probe report accepts text/plain sendBeacon bodies', async () => {
   const files = fs.readdirSync(probes).filter((f) => f.endsWith('.json'));
   const all = files.map((f) => fs.readFileSync(path.join(probes, f), 'utf8')).join('\n');
   assert.match(all, /"beacon": true/);
+});
+
+test('probe report retention prunes the oldest files beyond the cap', async () => {
+  for (let i = 0; i < 3; i++) {
+    const r = await fetch(base + '/api/probe-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ seq: i }),
+    });
+    assert.equal(r.status, 200);
+  }
+  const files = fs.readdirSync(probes).filter((f) => f.endsWith('.json'));
+  assert.equal(files.length, 2, 'PROBE_REPORT_MAX_FILES=2 should cap retained reports');
 });
 
 test('probe report rejects arrays and malformed JSON', async () => {
@@ -117,6 +141,15 @@ test('input validation on API endpoints', async () => {
 
   r = await fetch(base + '/api/twitch/status');
   assert.deepEqual(await r.json(), { error: 'Missing channel' });
+});
+
+test('websocket rejects cross-origin upgrades and allows same-origin', async () => {
+  let res = await wsMessages(wsBase + '/ws/stream', { headers: { Origin: 'https://evil.example' } });
+  assert.equal(res.status, 403, 'mismatched Origin must be rejected before upgrade');
+  assert.ok(!res.msgs.length, 'rejected upgrade must not deliver messages');
+
+  res = await wsMessages(wsBase + '/ws/stream', { headers: { Origin: base } });
+  assert.ok(res.msgs.some((m) => m.type === 'error' && /Missing \?channel/.test(m.message)), JSON.stringify(res));
 });
 
 test('websocket rejects missing/invalid stream parameters', async () => {

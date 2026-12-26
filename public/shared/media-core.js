@@ -33,16 +33,31 @@
     var H264_CODEC = 'avc1.64001f';  // H.264 High profile (libx264 default), level 3.1
     var H265_CODEC = 'hev1.1.6.L93.B0';
     var volume = typeof opts.volume === 'number' ? opts.volume : 1;
+    var retired = false;
 
-    // AudioContext for optional audio playback (unlock on gesture).
-    var audioCtx = new (root.AudioContext || root.webkitAudioContext)();
+    // AudioContext for audio playback (unlock on gesture). Some stripped-down
+    // browsers expose no AudioContext at all; keep video playing in that case.
+    var audioCtx;
+    try {
+      audioCtx = new (root.AudioContext || root.webkitAudioContext)();
+    } catch (e) {
+      audioCtx = {
+        state: 'running', currentTime: 0, destination: null,
+        createGain: function () { return { gain: { value: volume }, connect: function () {} }; },
+        createBuffer: function () { throw new Error('AudioContext unavailable'); },
+        createBufferSource: function () { throw new Error('AudioContext unavailable'); },
+        resume: function () { return Promise.resolve(); },
+        close: function () { return Promise.resolve(); }
+      };
+      try { opts.onMessage({ type: 'status', message: 'AudioContext unavailable; playing video without sound' }); } catch (e2) {}
+    }
     var audioGain = audioCtx.createGain();
     audioGain.gain.value = volume;
     audioGain.connect(audioCtx.destination);
 
     // Render decoded frames to the canvas using 2D context.
     function renderFrame(frame) {
-      if (!frame || !ctx) return;
+      if (retired || !frame || !ctx) return;
       var w = frame.displayWidth || frame.codedWidth || canvas.width || 1280;
       var h = frame.displayHeight || frame.codedHeight || canvas.height || 720;
       if (canvas.width !== w) canvas.width = w;
@@ -220,7 +235,6 @@
             data: view
           });
           videoDecoder.decode(chunk).catch(function () {});
-          if (opts.onVideoDecode) { try { opts.onVideoDecode(api); } catch (e) {} }
         } catch (e) {}
       } else if (pid === audioPid) {
         if (audioType === 0x0f || audioType === 0x15) { // AAC-LC ADTS frames in MPEG-TS
@@ -313,6 +327,7 @@
     // wedges the VideoDecoder (video plays a couple of seconds, then freezes).
     var tsCarry = null;
     raw.onmessage = function (ev) {
+      if (retired) return;
       if (typeof ev.data === 'string') {
         if (opts.onMessage) { try { opts.onMessage(JSON.parse(ev.data)); } catch (e) {} }
         return;
@@ -352,24 +367,21 @@
       if (i < bytes.length) tsCarry = bytes.slice(i);
     };
     raw.onopen = function () {};
-    raw.onerror = function () { if (opts.onAudioBlocked) opts.onAudioBlocked(); };
+    // A WebSocket error is always followed by close; onClose / socket-state
+    // watchers report the failure. It is not an autoplay/audio-blocked hint
+    // (the previous mapping showed "tap to enable sound" on stream errors).
+    raw.onerror = function () {};
     // Surface stream-end to the UI: a clean WebSocket close means the server
     // finished the stream (VOD ended / live disconnected / error already sent).
     raw.onclose = function () {
+      if (retired) return;
       if (opts.onClose) { try { opts.onClose(); } catch (e) {} }
     };
 
     // Expose the player API surface used by the UIs.
     var api = {
-      destroy: function () {
-        gestureEvents.forEach(function (name) {
-          root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
-        });
-        try { if (videoDecoder) videoDecoder.close(); } catch (e) {}
-        try { if (audioDecoder) audioDecoder.close(); } catch (e) {}
-        try { raw.close(); } catch (e) {}
-        try { audioCtx.close(); } catch (e) {}
-      },
+      source: { socket: raw },
+      destroy: function () { cleanupRetiredPlayer(); },
       setVolume: function (v) {
         volume = Math.max(0, Math.min(1, Number(v) || 0));
         if (audioGain) audioGain.gain.value = volume;
@@ -411,6 +423,7 @@
     var VID_CODEC = opts.codec === 'h264' ? H264_CODEC : H265_CODEC;
     try {
       root.VideoDecoder.isConfigSupported({ codec: VID_CODEC }).then(function (r) {
+        if (retired) return;
         if (!r || !r.supported) { fallbackToH264(); return; }
         videoDecoder = new root.VideoDecoder({
           codec: VID_CODEC,
@@ -419,6 +432,7 @@
             try { frame.close(); } catch (e) {}
           },
           error: function (e) {
+            if (retired) return;
             try { opts.onMessage({ type: 'error', message: 'VideoDecoder: ' + e.message }); } catch (err) {}
             // A decode error closes the decoder and would freeze video
             // forever. Reconfigure it and wait for the next keyframe
@@ -441,7 +455,7 @@
             numberOfChannels: 2,
             output: function (ad) { playAudioData(ad); try { ad.close(); } catch (e) {} },
             error: function () {
-              if (audioResets >= 3) return;
+              if (retired || audioResets >= 3) return;
               audioResets++;
               try {
                 audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
@@ -451,21 +465,47 @@
           // AudioSpecificConfig for AAC-LC 44100 stereo: 0x12 0x10
           var audioCfg = audioDecoder.configure({ codec: 'mp4a.40.2', sampleRate: 44100, numberOfChannels: 2, description: new Uint8Array([0x12, 0x10]) });
           if (audioCfg && audioCfg.catch) audioCfg.catch(function () {
+            if (retired) return;
             audioDecoder = null;
             try { opts.onMessage({ type: 'status', message: 'AAC audio decode unsupported in this browser; playing without sound' }); } catch (e) {}
           });
         } catch (e2) {
+          if (retired) return;
           audioDecoder = null;
           try { opts.onMessage({ type: 'status', message: 'AudioDecoder unavailable; playing without sound' }); } catch (e) {}
         }
-      }).catch(function () { fallbackToH264(); });
-    } catch (e) { fallbackToH264(); }
+      }).catch(function () { if (!retired) fallbackToH264(); });
+    } catch (e) { if (!retired) fallbackToH264(); }
 
     var fellBack = false;
+    function stopListening() {
+      if (!gestureEvents) return;
+      gestureEvents.forEach(function (name) {
+        root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
+      });
+    }
+    function cleanupRetiredPlayer() {
+      retired = true;
+      stopListening();
+      try { if (videoDecoder) videoDecoder.close(); } catch (e) {}
+      try { if (audioDecoder) audioDecoder.close(); } catch (e) {}
+      try { raw.close(); } catch (e) {}
+      try { audioCtx.close(); } catch (e) {}
+    }
     function fallbackToH264() {
       if (fellBack) return;
       fellBack = true;
-      try { raw.close(); } catch (e) {}
+      // Defer one tick so the constructor has finished initializing `api`
+      // and the gesture listeners even when the decoder probe threw
+      // synchronously (e.g. VideoDecoder undefined).
+      setTimeout(runFallbackToH264, 0);
+    }
+    function runFallbackToH264() {
+      if (retired) return;
+      // Retire the old player first: closing its WebSocket must not fire
+      // opts.onClose, which would look like the stream ended and could
+      // auto-advance the queue while the fallback stream is starting.
+      cleanupRetiredPlayer();
       if (opts.codec !== 'h265') {
         // Already H.264 (or a retry already happened): no decoder for it.
         try { opts.onMessage({ type: 'error', message: 'This browser cannot decode H.264/H.265 video (WebCodecs unavailable)' }); } catch (e) {}
@@ -477,12 +517,14 @@
       opts.codec = 'h264';
       opts.url = u;
       try {
-        var fb = createWebCodecsPlayer(opts);
+        var fbOpts = Object.assign({}, opts, { volume: volume });
+        var fb = createWebCodecsPlayer(fbOpts);
         // The fallback player lives inside this closure; re-route the exposed
         // api (unlock button, volume, clock, teardown) to it so the page keeps
         // controlling the stream that is actually playing.
         if (fb) {
           if (fb.audioOut) api.audioOut = fb.audioOut;
+          if (fb.source) api.source = fb.source;
           if (typeof fb.setVolume === 'function') {
             api.setVolume = function (v) {
               volume = Math.max(0, Math.min(1, Number(v) || 0));
@@ -497,21 +539,19 @@
           if (typeof fb.destroy === 'function') {
             api.destroy = function () {
               try { fb.destroy(); } catch (e) {}
-              try { if (videoDecoder) videoDecoder.close(); } catch (e) {}
-              try { if (audioDecoder) audioDecoder.close(); } catch (e) {}
-              try { raw.close(); } catch (e) {}
-              try { audioCtx.close(); } catch (e) {}
-              gestureEvents.forEach(function (name) {
-                root.document.removeEventListener(name, onGesture, { passive: true, capture: true });
-              });
+              retired = true;
+              stopListening();
             };
           }
         }
-      } catch (e) {}
+      } catch (e) {
+        try { opts.onMessage({ type: 'error', message: 'Could not start H.264 fallback player: ' + (e && e.message ? e.message : e) }); } catch (e2) {}
+      }
     }
 
     // Audio unlock: any user gesture resumes a suspended AudioContext.
     function tryUnlock() {
+      if (retired) return Promise.resolve(false);
       return resumeAudio(api).then(function (ok) {
         if (ok || audioRunning(api)) {
           if (blocked) { blocked = false; if (opts.onAudioUnlocked) opts.onAudioUnlocked(); }
@@ -520,7 +560,7 @@
         return false;
       });
     }
-    function onGesture() { tryUnlock(); }
+    function onGesture() { if (!retired) tryUnlock(); }
     var blocked = false;
     var gestureEvents = ['pointerdown', 'touchstart', 'keydown'];
     gestureEvents.forEach(function (name) {
@@ -532,6 +572,7 @@
     // button. Without this the player shows silent video with no hint that a
     // tap would unlock it.
     setTimeout(function () {
+      if (retired) return;
       if (!audioRunning(api)) {
         blocked = true;
         if (opts.onAudioBlocked) opts.onAudioBlocked();

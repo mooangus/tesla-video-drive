@@ -41,9 +41,11 @@ const { createStreamPacer } = require('./stream-pacer');
 })();
 
 const app = express();
+app.disable('x-powered-by');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const PROBE_DIR = process.env.PROBE_REPORTS_DIR || path.join(__dirname, '..', 'probe-reports');
+const PROBE_REPORT_MAX_FILES = (function () { var n = parseInt(process.env.PROBE_REPORT_MAX_FILES, 10); return n > 0 ? n : 200; })();
 const YT_DLP = process.env.YT_DLP || 'yt-dlp';
 const PORT = process.env.PORT != null && process.env.PORT !== '' ? parseInt(process.env.PORT, 10) || 0 : 8742;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -55,6 +57,15 @@ const MAX_STREAMS = (function () { var n = parseInt(process.env.MAX_STREAMS, 10)
 // requires a session cookie obtained from /auth (or ?auth=TOKEN once).
 const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
 const AUTH_COOKIE = 'tvd_auth';
+// Extra browser origins allowed to open WebSocket streams (comma-separated,
+// full origins like https://tesla.example or bare host[:port]). Useful when a
+// reverse proxy rewrites Host and does not forward X-Forwarded-Host.
+const ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '')
+  .split(',').map(function (s) { return s.trim().toLowerCase().replace(/\/+$/, ''); }).filter(Boolean);
+// Set when running behind a trusted reverse proxy that appends the client
+// address to X-Forwarded-For; otherwise rate limits key on the socket peer.
+const TRUST_PROXY = /^(1|true|yes)$/i.test(String(process.env.TRUST_PROXY || ''));
+if (TRUST_PROXY) app.set('trust proxy', true);
 
 // Twitch OAuth
 const TWITCH_CLIENT_ID = process.env.TWITCH_CLIENT_ID || '';
@@ -136,10 +147,11 @@ function parseCookies(req) {
 }
 
 function safeEqual(a, b) {
-  const ba = Buffer.from(String(a));
-  const bb = Buffer.from(String(b));
-  if (ba.length !== bb.length) return false;
-  return crypto.timingSafeEqual(ba, bb);
+  // Hash both inputs first so timingSafeEqual always compares equal-length
+  // buffers, even when the candidate token/state has a different length.
+  const ha = crypto.createHash('sha256').update(String(a)).digest();
+  const hb = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 function isSecureReq(req) {
@@ -166,6 +178,71 @@ function isAllowedStreamUrl(raw) {
 function sanitizeChannel(v) {
   return String(v || '').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 80);
 }
+
+// ============================================================
+// RATE LIMITING / SECURITY HEADERS
+// ============================================================
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const xff = req && req.headers && req.headers['x-forwarded-for'];
+    if (xff) return String(xff).split(',')[0].trim().replace(/^::ffff:/, '') || 'unknown';
+    if (req && req.ip) return String(req.ip).replace(/^::ffff:/, '');
+  }
+  const raw = (req && req.socket && req.socket.remoteAddress) || (req && req.ip) || 'unknown';
+  return String(raw).replace(/^::ffff:/, '');
+}
+
+function createRateLimiter(max, windowMs) {
+  const hits = new Map();
+  return {
+    allow: function (key) {
+      const now = Date.now();
+      let entry = hits.get(key);
+      if (!entry || now >= entry.reset) {
+        entry = { count: 0, reset: now + windowMs };
+        hits.set(key, entry);
+      }
+      entry.count++;
+      if (hits.size > 10000) {
+        for (const [k, v] of hits) { if (now >= v.reset) hits.delete(k); }
+        while (hits.size > 10000) hits.delete(hits.keys().next().value);
+      }
+      return { ok: entry.count <= max, retryAfter: Math.max(1, Math.ceil((entry.reset - now) / 1000)) };
+    },
+  };
+}
+
+const apiRateLimit = createRateLimiter(600, 60 * 1000);
+const probeRateLimit = createRateLimiter(30, 60 * 1000);
+const authRateLimit = createRateLimiter(20, 15 * 60 * 1000);
+const wsRateLimit = createRateLimiter(120, 60 * 1000);
+
+function rateLimitMiddleware(limiter) {
+  return function (req, res, next) {
+    const result = limiter.allow(clientIp(req));
+    if (result.ok) return next();
+    res.set('Retry-After', String(result.retryAfter));
+    return res.status(429).json({ error: 'Too many requests; try again later' });
+  };
+}
+
+// Baseline hardening headers for every response (pages, APIs and errors).
+// Inline scripts/styles are used by the single-file pages; images may come
+// from YouTube/Twitch/IPTV https CDNs. WebSockets are same-origin (ws:/wss:
+// listed explicitly for older Chromium builds where 'self' does not match
+// WebSocket schemes).
+app.use(function (req, res, next) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Content-Security-Policy',
+    "default-src 'self'; img-src 'self' data: https: http:; media-src 'self' blob:; "
+    + "connect-src 'self' ws: wss:; style-src 'self' 'unsafe-inline'; "
+    + "script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; "
+    + "form-action 'self'; frame-ancestors 'none'");
+  if (isSecureReq(req)) res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  next();
+});
 
 // ============================================================
 // ACCESS CONTROL (optional AUTH_TOKEN)
@@ -202,7 +279,14 @@ function setAuthCookie(res, req) {
 
 function safeNext(next) {
   const s = typeof next === 'string' ? next : '';
-  // Only allow local, absolute-path redirects (no protocol-relative //host).
+  // Only allow local, absolute-path redirects. Reject protocol-relative
+  // (`//host`) and backslash-prefixed (`/\host`, normalized to `//host` by
+  // browsers) targets, plus control characters.
+  if (!s || s.length > 2048 || s.indexOf('\\') >= 0) return '/';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return '/';
+  }
   return /^\/(?!\/)/.test(s) ? s : '/';
 }
 
@@ -298,7 +382,7 @@ app.get('/auth', (req, res) => {
   res.type('html').send(loginPage(req.query.next, ''));
 });
 
-app.post('/auth', express.urlencoded({ extended: false, limit: '16kb' }), (req, res) => {
+app.post('/auth', rateLimitMiddleware(authRateLimit), express.urlencoded({ extended: false, limit: '16kb' }), (req, res) => {
   if (!AUTH_TOKEN) return res.redirect(302, safeNext(req.body && req.body.next));
   const token = req.body && typeof req.body.token === 'string' ? req.body.token : '';
   const target = safeNext(req.body && req.body.next);
@@ -309,6 +393,10 @@ app.post('/auth', express.urlencoded({ extended: false, limit: '16kb' }), (req, 
   res.redirect(302, target);
 });
 
+// Rate limit API traffic before auth so token guesses and probe reports are
+// bounded, and apply a tighter dedicated bucket to probe reports.
+app.use('/api/probe-report', rateLimitMiddleware(probeRateLimit));
+app.use('/api', rateLimitMiddleware(apiRateLimit));
 app.use(authMiddleware);
 // Serve static assets with no-cache so browsers and any CDN in front
 // (Cloudflare) revalidate on every request — ETag/304 keeps it cheap.
@@ -321,6 +409,18 @@ app.use(express.static(PUBLIC_DIR, {
 // ============================================================
 // PROBE: diagnostic report receiver
 // ============================================================
+function pruneProbeReports(keep) {
+  let files;
+  try {
+    files = fs.readdirSync(PROBE_DIR).filter(function (f) { return /^probe-.*\.json$/.test(f); }).sort();
+  } catch (e) { return; }
+  // Keep the newest `keep` reports (names start with an ISO timestamp).
+  const remove = files.length - keep + 1;
+  for (let i = 0; i < remove; i++) {
+    try { fs.unlinkSync(path.join(PROBE_DIR, files[i])); } catch (e) {}
+  }
+}
+
 app.post('/api/probe-report', express.json({ limit: '256kb', type: ['application/json', 'text/plain'] }), (req, res) => {
   const data = req.body;
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
@@ -331,6 +431,7 @@ app.post('/api/probe-report', express.json({ limit: '256kb', type: ['application
   const filename = path.join(PROBE_DIR, 'probe-' + timestamp + '-' + suffix + '.json');
   try {
     fs.mkdirSync(PROBE_DIR, { recursive: true });
+    pruneProbeReports(PROBE_REPORT_MAX_FILES);
     fs.writeFileSync(filename, JSON.stringify(data, null, 2));
   } catch (e) {
     console.error('Failed to save probe report:', e.message);
@@ -364,7 +465,7 @@ function execFileP(cmd, args, opts) {
       child = execFile(cmd, args, options, function (err, stdout, stderr) {
         helperProcs.delete(child);
         if (err) {
-          const msg = lastLine(stderr) || err.message;
+          const msg = lastLine(stderr) || redactSensitiveText(err.message).slice(0, 180);
           const e = new Error(msg);
           e.code = err.code;
           e.stderr = String(stderr || '');
@@ -413,9 +514,18 @@ function ytdlp(args, opts) {
   return execFileP(YT_DLP, args, Object.assign({ timeout: 45000, maxBuffer: 32 * 1024 * 1024 }, opts || {}));
 }
 
+function redactSensitiveText(text) {
+  return String(text || '')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, '[url]')
+    .replace(/\b[^\s/:@]+:[^\s/@]+@[^\s/]+/g, '[url]');
+}
+
 function lastLine(text) {
   const lines = String(text || '').trim().split('\n').map(function (l) { return l.trim(); }).filter(Boolean);
-  return lines.length ? lines[lines.length - 1].replace(/^ERROR:\s*/i, '').slice(0, 180) : '';
+  if (!lines.length) return '';
+  // Errors from ffmpeg/yt-dlp can echo input URLs (which may contain IPTV
+  // credentials or signed query tokens); never forward those to the client.
+  return redactSensitiveText(lines[lines.length - 1]).replace(/^ERROR:\s*/i, '').slice(0, 180);
 }
 
 function parseYtdlpJsonLines(out) {
@@ -1663,7 +1773,11 @@ app.get('/api/twitch/status', async function (req, res) {
     res.json({ live: true, channel: channel, title: parts[0] || 'Live', viewers: parseInt(parts[1], 10) || 0 });
   } catch (e) {
     if (/not currently live|offline/i.test(e.stderr || '')) return res.json({ live: false, channel: channel });
-    res.json({ live: false, channel: channel, error: String(e.stderr || e.message || '').slice(0, 80) });
+    res.json({
+      live: false,
+      channel: channel,
+      error: redactSensitiveText(String(e.stderr || e.message || '').trim().split('\n').pop() || '').slice(0, 80),
+    });
   }
 });
 
@@ -2365,8 +2479,9 @@ function xmltvDecode(value) {
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
     .replace(/&#x([0-9a-f]+);/gi, function (_, hex) { try { return String.fromCodePoint(parseInt(hex, 16)); } catch (e) { return ''; } })
     .replace(/&#(\d+);/g, function (_, dec) { try { return String.fromCodePoint(parseInt(dec, 10)); } catch (e) { return ''; } })
-    .replace(/</g, '<').replace(/>/g, '>').replace(/"/g, '"').replace(/'/g, "'")
-    .replace(/&/g, '&')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -2396,31 +2511,56 @@ async function iptvXmltvFetchOnce(url, wanted) {
   const windowStart = now - 6 * 3600;
   const windowEnd = now + 48 * 3600;
   let buf = '';
+  // Parse complete <programme> blocks only, retaining the trailing partial
+  // block (if any) for the next chunk. Keeping from the last '<' instead
+  // dropped a programme's opening tag when a chunk ended inside its body,
+  // losing that programme and the rest of its fields.
+  function consumeXmltvBuffer() {
+    const re = /<programme\b([^>]*)>([\s\S]*?)<\/programme>/g;
+    let m, consumed = 0;
+    while ((m = re.exec(buf))) {
+      consumed = re.lastIndex;
+      const attrs = m[1];
+      const bodyText = m[2];
+      const channel = (attrs.match(/\bchannel="([^"]*)"/) || [])[1];
+      const start = xmltvTime((attrs.match(/\bstart="([^"]*)"/) || [])[1]);
+      const end = xmltvTime((attrs.match(/\bstop="([^"]*)"/) || [])[1]);
+      if (!channel || !start || !end || end <= start || end < windowStart || start > windowEnd) continue;
+      const id = channel.toLowerCase();
+      if (!wanted.has(id)) continue;
+      const title = xmltvDecode((bodyText.match(/<title\b[^>]*>([\s\S]*?)<\/title>/) || [])[1]).slice(0, 240);
+      if (!title) continue;
+      const description = xmltvDecode((bodyText.match(/<desc\b[^>]*>([\s\S]*?)<\/desc>/) || [])[1]).slice(0, 2000);
+      let rows = byId.get(id);
+      if (!rows) byId.set(id, (rows = []));
+      if (rows.length < 240) rows.push({ title: title, description: description, start: start, end: end });
+    }
+    if (consumed) {
+      buf = buf.slice(consumed);
+      return;
+    }
+    // No complete programme yet: discard channel metadata before a partial
+    // opening <programme...>, or everything before the last tag start.
+    const progStart = buf.indexOf('<programme');
+    if (progStart >= 0) {
+      buf = buf.slice(progStart);
+    } else {
+      const lt = buf.lastIndexOf('<');
+      buf = lt >= 0 ? buf.slice(lt) : '';
+    }
+    // Never let a malformed/unterminated programme buffer grow without bound.
+    if (buf.length > 4 * 1024 * 1024) buf = '';
+  }
   await new Promise(function (resolve, reject) {
     stream.on('data', function (chunk) {
       buf += decoder.write(chunk);
-      const re = /<programme\b([^>]*)>([\s\S]*?)<\/programme>/g;
-      let m;
-      while ((m = re.exec(buf))) {
-        const attrs = m[1];
-        const bodyText = m[2];
-        const channel = (attrs.match(/\bchannel="([^"]*)"/) || [])[1];
-        const start = xmltvTime((attrs.match(/\bstart="([^"]*)"/) || [])[1]);
-        const end = xmltvTime((attrs.match(/\bstop="([^"]*)"/) || [])[1]);
-        if (!channel || !start || !end || end <= start || end < windowStart || start > windowEnd) continue;
-        const id = channel.toLowerCase();
-        if (!wanted.has(id)) continue;
-        const title = xmltvDecode((bodyText.match(/<title\b[^>]*>([\s\S]*?)<\/title>/) || [])[1]).slice(0, 240);
-        if (!title) continue;
-        const description = xmltvDecode((bodyText.match(/<desc\b[^>]*>([\s\S]*?)<\/desc>/) || [])[1]).slice(0, 2000);
-        let rows = byId.get(id);
-        if (!rows) byId.set(id, (rows = []));
-        if (rows.length < 240) rows.push({ title: title, description: description, start: start, end: end });
-      }
-      const keep = buf.lastIndexOf('<');
-      buf = keep >= 0 ? buf.slice(keep) : '';
+      consumeXmltvBuffer();
     });
-    stream.on('end', function () { buf += decoder.end(); resolve(); });
+    stream.on('end', function () {
+      buf += decoder.end();
+      consumeXmltvBuffer();
+      resolve();
+    });
     stream.on('error', reject);
   });
   for (const rows of byId.values()) rows.sort(function (a, b) { return a.start - b.start; });
@@ -2672,6 +2812,11 @@ function liveInputArgs(maxDelay) {
   return ['-reconnect', '1', '-reconnect_at_eof', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', String(maxDelay || 5), '-rw_timeout', '15000000'];
 }
 
+// Restrict ffmpeg's input protocols to network HTTP(S) (+ the TCP/TLS/crypto
+// layers it needs). This blocks file://, subfile://, concat:, pipe:, etc. if a
+// redirecting/compromised upstream playlist tries to reference local data.
+const FFMPEG_INPUT_SAFETY = ['-protocol_whitelist', 'http,https,tcp,tls,crypto', '-max_redirects', '5'];
+
 // Xtream live endpoints restart the stream from the beginning on HTTP
 // reconnects, which loops content (echo/repeat). Let ffmpeg exit on
 // disconnection instead; the client-side reconnect opens a fresh live edge.
@@ -2796,6 +2941,7 @@ function createStreamJob(key, source, scale) {
     if (source.live) args.push('-re');
     if (source.live) args.push.apply(args, source.type === 'iptv' ? iptvLiveInputArgs() : liveInputArgs(5));
     else if (source.type === 'twitch') args.push('-rw_timeout', '15000000');
+    args.push.apply(args, FFMPEG_INPUT_SAFETY);
     args.push('-i', streamUrl);
     args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -3121,6 +3267,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         if (from > 0) args.push('-ss', String(from));
         args.push('-re');
       }
+      args.push.apply(args, FFMPEG_INPUT_SAFETY);
       args.push('-i', url);
     }
     addInput(info.video.url);
@@ -3222,10 +3369,48 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: true });
 let server = null;
 
+// Browsers cannot set the Origin header from page script; cross-site
+// WebSocket pages send their own site origin. Require it to match the Host
+// (allowing non-browser clients that omit Origin). This blocks cross-site
+// WebSocket hijacking when the cookie is sent or AUTH_TOKEN is unset.
+function originAllowed(req) {
+  const origin = req.headers && req.headers.origin;
+  if (!origin) return true;
+  let u;
+  try { u = new URL(origin); } catch (e) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const originLower = u.origin.toLowerCase();
+  const originHost = u.host.toLowerCase();
+  if (ALLOWED_ORIGINS.some(function (o) { return o === originLower || o === originHost; })) return true;
+  const hosts = [];
+  if (req.headers.host) hosts.push(String(req.headers.host));
+  if (req.headers['x-forwarded-host']) hosts.push(String(req.headers['x-forwarded-host']).split(',')[0].trim());
+  if (req.headers['x-original-host']) hosts.push(String(req.headers['x-original-host']).split(',')[0].trim());
+  if (req.headers.forwarded) {
+    const m = /(?:^|[;,])\s*host=("?)([^";,]+)\1/i.exec(String(req.headers.forwarded));
+    if (m) hosts.push(m[2].trim());
+  }
+  if (hosts.some(function (h) { return h.toLowerCase() === originHost; })) return true;
+  // Reverse proxies that rewrite Host without forwarding the original host:
+  // Chromium's Fetch Metadata tells us the request came from our own page.
+  // Browsers control this header, so a cross-site page cannot forge it.
+  const site = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  return site === 'same-origin';
+}
+
 function handleUpgrade(req, socket, head) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch (e) { socket.destroy(); return; }
   if (url.pathname !== '/ws/stream') { socket.destroy(); return; }
+  const limited = wsRateLimit.allow(clientIp(req));
+  if (!limited.ok) {
+    try { socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: ' + limited.retryAfter + '\r\n\r\n'); } catch (e) {}
+    return;
+  }
+  if (!originAllowed(req)) {
+    try { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); } catch (e) {}
+    return;
+  }
   if (!isAuthedUpgrade(req, url.searchParams.get('auth'))) {
     try { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); } catch (e) {}
     return;
@@ -3247,7 +3432,7 @@ wss.on('connection', function (ws, req) {
     // Stale cached pages may still request a codec that no longer exists.
     // Send an explicit error instead of silently hanging the socket, so the
     // client shows a message instead of "Starting stream…" forever.
-    sendJson(ws, { type: 'error', message: 'Unsupported codec "' + codec + '"; only H.264/H.265 are supported — reload the page' });
+    sendJson(ws, { type: 'error', message: 'Unsupported codec; only H.264/H.265 are supported — reload the page' });
     try { ws.close(); } catch (e) {}
     return;
   }
@@ -3367,4 +3552,7 @@ module.exports = {
   scaleBitrate: scaleBitrate,
   authCookieValue: authCookieValue,
   parseCookies: parseCookies,
+  safeNext: safeNext,
+  originAllowed: originAllowed,
+  redactSensitiveText: redactSensitiveText,
 };

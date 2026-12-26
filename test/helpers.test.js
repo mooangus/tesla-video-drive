@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+process.env.ALLOWED_ORIGINS = 'https://tesla.example,trusted.example:8443';
 const srv = require('../server/server');
 
 test('isYouTubeId accepts 11-char ids and rejects everything else', () => {
@@ -63,6 +64,58 @@ test('sanitizeChannel strips unsafe characters', () => {
   assert.equal(srv.sanitizeChannel('../../etc/passwd'), 'etcpasswd');
   assert.equal(srv.sanitizeChannel(''), '');
   assert.equal(srv.sanitizeChannel(null), '');
+});
+
+test('safeNext only permits local absolute-path redirects', () => {
+  assert.equal(srv.safeNext('/'), '/');
+  assert.equal(srv.safeNext('/youtube/?x=1#v=abc'), '/youtube/?x=1#v=abc');
+  assert.equal(srv.safeNext('/auth'), '/auth');
+  for (const bad of [
+    '//evil.example/phish',
+    '/\\evil.example/phish',
+    '\\\\evil.example',
+    'https://evil.example',
+    'http:evil.example',
+    'javascript:alert(1)',
+    'youtube/',
+    '/\tevil.example',
+    '/x\r\nSet-Cookie: a=b',
+    '',
+    null,
+    undefined,
+    '/x'.padEnd(3000, 'a'),
+  ]) {
+    assert.equal(srv.safeNext(bad), '/', 'should reject ' + String(bad).slice(0, 40));
+  }
+});
+
+test('originAllowed requires a same-host Origin when one is sent', () => {
+  const host = 'tesla.example:8742';
+  assert.equal(srv.originAllowed({ headers: { host: host } }), true, 'non-browser clients may omit Origin');
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'http://tesla.example:8742' } }), true);
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'https://tesla.example:8742' } }), true);
+  assert.equal(srv.originAllowed({ headers: { host: host, 'x-forwarded-host': 'tesla.example', origin: 'https://tesla.example' } }), true);
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'https://evil.example' } }), false);
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'http://tesla.example:8743' } }), false);
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'null' } }), false);
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'file:///etc/passwd' } }), false);
+  assert.equal(srv.originAllowed({ headers: { host: host, origin: 'not a url' } }), false);
+  // Explicit allowlist for proxied deployments.
+  assert.equal(srv.originAllowed({ headers: { host: '127.0.0.1:8742', origin: 'https://tesla.example' } }), true);
+  assert.equal(srv.originAllowed({ headers: { host: '127.0.0.1:8742', origin: 'http://trusted.example:8443' } }), true);
+  // Forwarded host and Fetch Metadata cover proxies that rewrite Host.
+  assert.equal(srv.originAllowed({ headers: { host: '127.0.0.1:8742', forwarded: 'for=1.2.3.4;host=public.example;proto=https', origin: 'https://public.example' } }), true);
+  assert.equal(srv.originAllowed({ headers: { host: '127.0.0.1:8742', 'sec-fetch-site': 'same-origin', origin: 'https://public.example' } }), true);
+  assert.equal(srv.originAllowed({ headers: { host: '127.0.0.1:8742', 'sec-fetch-site': 'cross-site', origin: 'https://evil.example' } }), false);
+  assert.equal(srv.originAllowed({ headers: { host: '127.0.0.1:8742', 'sec-fetch-site': 'same-site', origin: 'https://evil.example' } }), false);
+});
+
+test('redactSensitiveText removes URLs and embedded credentials', () => {
+  const redacted = srv.redactSensitiveText('Error opening http://u:p@stream.example/live/u/p/1.ts?token=secret and u:p@stream.example');
+  assert.ok(!/stream\.example/.test(redacted), redacted);
+  assert.ok(!/secret/.test(redacted), redacted);
+  assert.match(redacted, /\[url\]/);
+  assert.equal(srv.redactSensitiveText('Connection refused'), 'Connection refused');
 });
 
 test('scaleBitrate maps scales to bitrates', () => {
