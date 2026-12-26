@@ -84,6 +84,18 @@
 
     // Audio playback helper.
     var audioCursor = 0;
+    // The AudioData.copyTo signature changed across Chromium versions:
+    //   older: copyTo(dest, { format, planeIndex })  (options is the 2nd arg)
+    //   newer: copyTo(dest, planeIndex, { format? })
+    // A mismatched call throws and leaves the destination zero-filled, which
+    // scheduled as perfect silence — so try each form until one works.
+    function copyAudioChannel(ad, dest, ch) {
+      var fmt = ad.format || 'f32-planar';
+      try { ad.copyTo(dest, { format: fmt, planeIndex: ch }); return true; } catch (e1) {}
+      try { ad.copyTo(dest, ch, { format: fmt }); return true; } catch (e2) {}
+      try { ad.copyTo(dest, ch); return true; } catch (e3) {}
+      return false;
+    }
     function playAudioData(ad) {
       if (!ad || audioCtx.state !== 'running') return;
       var frames = ad.numberOfFrames;
@@ -92,10 +104,21 @@
       var rate = ad.sampleRate || 44100;
       var buf;
       try { buf = audioCtx.createBuffer(channels, frames, rate); } catch (e) { return; }
-      var tmp = new Float32Array(frames);
-      for (var ch = 0; ch < channels; ch++) {
-        try { ad.copyTo(tmp, ch); } catch (e) { continue; }
-        buf.getChannelData(ch).set(tmp);
+      if (String(ad.format || 'f32-planar').indexOf('planar') >= 0) {
+        var tmp = new Float32Array(frames);
+        for (var ch = 0; ch < channels; ch++) {
+          if (!copyAudioChannel(ad, tmp, ch)) continue;
+          buf.getChannelData(ch).set(tmp);
+        }
+      } else {
+        // Packed formats deliver all channels interleaved in plane 0.
+        var packed = new Float32Array(frames * channels);
+        if (copyAudioChannel(ad, packed, 0)) {
+          for (var ch2 = 0; ch2 < channels; ch2++) {
+            var cd = buf.getChannelData(ch2);
+            for (var i = 0; i < frames; i++) cd[i] = packed[i * channels + ch2];
+          }
+        }
       }
       var src = audioCtx.createBufferSource();
       src.buffer = buf;
@@ -222,6 +245,10 @@
           return;
         }
         if (isKey) { gotKey = true; videoResets = 0; }
+        if (p.pts > 0) {
+          if (firstPts == null) firstPts = p.pts;
+          lastPts = p.pts;
+        }
         try {
           var chunk = new root.EncodedVideoChunk({
             type: isKey ? 'key' : 'delta',
@@ -386,6 +413,19 @@
     Object.defineProperty(api, 'volume', {
       get: function () { return volume; },
       set: function (v) { api.setVolume(v); },
+      configurable: true,
+      enumerable: true
+    });
+    // The UIs also read player.currentTime (as JSMpeg exposes) to advance the
+    // clock/seek bar. Track stream-relative seconds from decoded chunk PTS.
+    var firstPts = null;
+    var lastPts = 0;
+    Object.defineProperty(api, 'currentTime', {
+      get: function () {
+        if (firstPts == null) return 0;
+        var d = lastPts - firstPts;
+        return d > 0 ? d / 90000 : 0;
+      },
       configurable: true,
       enumerable: true
     });
