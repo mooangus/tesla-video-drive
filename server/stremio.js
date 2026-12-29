@@ -17,6 +17,11 @@ const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_ADDON_IMPORT_BYTES = 256 * 1024;
 const MAX_ADDON_IMPORT_ENTRIES = 200;
+const MAX_BACKUP_SETTINGS_BYTES = 384 * 1024;
+const MAX_BACKUP_PAYLOAD_BYTES = 512 * 1024;
+const MAX_BACKUP_REMOTE_BYTES = 900 * 1024;
+const BACKUP_EXPIRY_DAYS = 365;
+const BACKUP_PASTE_HOST = 'dpaste.com';
 const MANIFEST_TTL_MS = 10 * 60 * 1000;
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const SEARCH_TTL_MS = 2 * 60 * 1000;
@@ -48,6 +53,117 @@ function parseAddonImportText(value) {
     }
   }
   return entries;
+}
+
+function sanitizeBackupSettings(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  function addList(key, maxItems) {
+    if (typeof raw[key] !== 'string' || !raw[key] || raw[key].length > 512 * 1024) return;
+    let list;
+    try { list = JSON.parse(raw[key]); } catch (e) { return; }
+    if (!Array.isArray(list)) return;
+    const kept = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      kept.push(item);
+      if (kept.length >= maxItems) break;
+    }
+    out[key] = JSON.stringify(kept);
+  }
+  addList('stremio_favorites', 300);
+  addList('stremio_recent', 80);
+  if (raw.stremio_format === 'h264' || raw.stremio_format === 'h265') {
+    out.stremio_format = raw.stremio_format;
+  }
+  let volume = null;
+  if (typeof raw.stremio_vol === 'string' && /^\d{1,3}$/.test(raw.stremio_vol)) volume = parseInt(raw.stremio_vol, 10);
+  else if (typeof raw.stremio_vol === 'number' && Number.isInteger(raw.stremio_vol)) volume = raw.stremio_vol;
+  if (volume != null && volume >= 0 && volume <= 100) out.stremio_vol = String(volume);
+  let total = 0;
+  for (const key of Object.keys(out)) total += Buffer.byteLength(key) + Buffer.byteLength(out[key]);
+  if (total > MAX_BACKUP_SETTINGS_BYTES) {
+    const err = new Error('Browser settings are too large to back up');
+    err.httpStatus = 400;
+    throw err;
+  }
+  return out;
+}
+
+function parseDpasteBackupUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (!text || text.length > 1024) return null;
+  let url;
+  try { url = new URL(text); } catch (e) { return null; }
+  if (url.protocol !== 'https:' || url.hostname !== BACKUP_PASTE_HOST || (url.port && url.port !== '443')) return null;
+  if (url.username || url.password || url.search) return null;
+  const match = /^\/([A-Za-z0-9]{4,32})(?:\.txt)?\/?$/.exec(url.pathname);
+  if (!match) return null;
+  let keyText = '';
+  if (url.hash) {
+    const fragment = url.hash.slice(1);
+    if (fragment.indexOf('k=') === 0) keyText = fragment.slice(2);
+    else keyText = fragment;
+    try { keyText = decodeURIComponent(keyText); } catch (e) { return null; }
+  }
+  if (!/^[A-Za-z0-9_-]{43}$/.test(keyText)) return null;
+  const key = Buffer.from(keyText, 'base64url');
+  if (key.length !== 32) return null;
+  return { id: match[1], key: key };
+}
+
+function encryptBackupPayload(payload) {
+  const key = crypto.randomBytes(32);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(JSON.stringify(payload), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return {
+    key: key,
+    envelope: {
+      format: 'tvd-stremio-backup',
+      version: 1,
+      alg: 'A256GCM',
+      iv: iv.toString('base64url'),
+      tag: tag.toString('base64url'),
+      data: data.toString('base64url'),
+    },
+  };
+}
+
+function decryptBackupEnvelope(envelope, key) {
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)
+      || envelope.format !== 'tvd-stremio-backup' || envelope.version !== 1 || envelope.alg !== 'A256GCM'
+      || typeof envelope.iv !== 'string' || typeof envelope.tag !== 'string' || typeof envelope.data !== 'string') {
+    const err = new Error('Backup file has an unsupported format');
+    err.httpStatus = 400;
+    throw err;
+  }
+  let payload;
+  try {
+    const iv = Buffer.from(envelope.iv, 'base64url');
+    const tag = Buffer.from(envelope.tag, 'base64url');
+    if (iv.length !== 12 || tag.length !== 16) throw new Error('invalid envelope');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([
+      decipher.update(Buffer.from(envelope.data, 'base64url')),
+      decipher.final(),
+    ]).toString('utf8');
+    payload = JSON.parse(plain);
+  } catch (e) {
+    const err = new Error('Backup could not be decrypted (wrong or missing key, or damaged backup)');
+    err.httpStatus = 400;
+    throw err;
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+      || payload.format !== 'tvd-stremio-backup' || payload.version !== 1 || !Array.isArray(payload.addons)) {
+    const err = new Error('Backup data is not a supported Stremio settings backup');
+    err.httpStatus = 400;
+    throw err;
+  }
+  return payload;
 }
 
 function cleanOneLine(value, max) {
@@ -424,6 +540,103 @@ function createStremio() {
     fs.writeFileSync(tmp, JSON.stringify({ addons: urls }, null, 2), { mode: 0o600 });
     try { fs.chmodSync(tmp, 0o600); } catch (e) {}
     fs.renameSync(tmp, storeFile);
+  }
+
+  async function dpasteRequest(url, opts, timeoutMs) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res;
+      try {
+        res = await fetch(url, Object.assign({}, opts, {
+          redirect: 'error',
+          headers: Object.assign({ 'User-Agent': 'TeslaVideoDrive/1.0' }, (opts && opts.headers) || {}),
+          signal: AbortSignal.timeout(timeoutMs || 15000),
+        }));
+      } catch (e) {
+        const err = new Error('Could not reach the backup service (dpaste.com)');
+        err.httpStatus = 502;
+        throw err;
+      }
+      if (res && res.status === 429 && attempt === 0) {
+        await new Promise(function (resolve) { setTimeout(resolve, 1200); });
+        continue;
+      }
+      return res;
+    }
+    return null;
+  }
+
+  async function uploadBackupToDpaste(envelopeText) {
+    const form = new URLSearchParams();
+    form.set('content', envelopeText);
+    form.set('syntax', 'json');
+    form.set('title', 'TVD Stremio backup');
+    form.set('expiry_days', String(BACKUP_EXPIRY_DAYS));
+    const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/api/v2/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'text/plain' },
+      body: form.toString(),
+    }, 20000);
+    if (!res || !res.ok) {
+      const err = new Error(res && res.status === 429
+        ? 'Backup service is rate limiting requests; try again in a moment'
+        : 'Backup service returned HTTP ' + ((res && res.status) || 'error'));
+      err.httpStatus = 502;
+      throw err;
+    }
+    const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '';
+    let pasteUrl = String(location || '').trim();
+    if (!pasteUrl && typeof res.text === 'function') {
+      try { pasteUrl = String(await res.text()).trim().split(/\s+/)[0]; } catch (e) {}
+    }
+    const match = /^https:\/\/dpaste\.com\/([A-Za-z0-9]{4,32})$/.exec(pasteUrl);
+    if (!match) {
+      const err = new Error('Backup service returned an invalid link');
+      err.httpStatus = 502;
+      throw err;
+    }
+    return 'https://' + BACKUP_PASTE_HOST + '/' + match[1];
+  }
+
+  async function downloadBackupFromDpaste(id) {
+    const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/' + id + '.txt', {
+      method: 'GET',
+      headers: { Accept: 'text/plain' },
+    }, 15000);
+    if (res && res.status === 429) {
+      const err = new Error('Backup service is rate limiting requests; try again in a moment');
+      err.httpStatus = 502;
+      throw err;
+    }
+    if (res && res.status === 404) {
+      const err = new Error('Backup not found or expired');
+      err.httpStatus = 404;
+      throw err;
+    }
+    if (!res || !res.ok) {
+      const err = new Error('Backup service returned HTTP ' + ((res && res.status) || 'error'));
+      err.httpStatus = 502;
+      throw err;
+    }
+    const contentLength = res.headers && typeof res.headers.get === 'function'
+      ? Number(res.headers.get('content-length')) : 0;
+    if (contentLength && contentLength > MAX_BACKUP_REMOTE_BYTES) {
+      const err = new Error('Backup file is too large');
+      err.httpStatus = 502;
+      throw err;
+    }
+    let text;
+    try { text = await res.text(); } catch (e) {
+      const err = new Error('Could not read the backup file');
+      err.httpStatus = 502;
+      throw err;
+    }
+    text = String(text || '');
+    if (text.length > MAX_BACKUP_REMOTE_BYTES) {
+      const err = new Error('Backup file is too large');
+      err.httpStatus = 502;
+      throw err;
+    }
+    return text;
   }
 
   function configuredEntries() {
@@ -1007,6 +1220,85 @@ function createStremio() {
         });
       } catch (e) {
         res.status(500).json({ error: 'Could not import add-ons' });
+      }
+    });
+
+    app.post('/api/stremio/backup', express.json({ limit: '1mb' }), async function (req, res) {
+      try {
+        const settings = sanitizeBackupSettings(req.body && req.body.settings);
+        const addons = readUserAddonUrls();
+        const payload = {
+          format: 'tvd-stremio-backup',
+          version: 1,
+          createdAt: new Date().toISOString(),
+          addons: addons,
+          settings: settings,
+        };
+        if (Buffer.byteLength(JSON.stringify(payload), 'utf8') > MAX_BACKUP_PAYLOAD_BYTES) {
+          return res.status(400).json({ error: 'Backup is too large to upload' });
+        }
+        const encrypted = encryptBackupPayload(payload);
+        const pasteUrl = await uploadBackupToDpaste(JSON.stringify(encrypted.envelope));
+        const expiresAt = new Date(Date.now() + BACKUP_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString();
+        res.status(201).set('Cache-Control', 'no-store').json({
+          url: pasteUrl + '#k=' + encrypted.key.toString('base64url'),
+          addons: addons.length,
+          settings: Object.keys(settings).length,
+          expiresInDays: BACKUP_EXPIRY_DAYS,
+          expiresAt: expiresAt,
+        });
+      } catch (e) {
+        res.status(e.httpStatus || 500).json({ error: e.message || 'Could not create backup' });
+      }
+    });
+
+    app.post('/api/stremio/restore', express.json({ limit: '16kb' }), async function (req, res) {
+      try {
+        const rawUrl = req.body && typeof req.body.url === 'string' ? req.body.url : '';
+        const parsed = parseDpasteBackupUrl(rawUrl);
+        if (!parsed) {
+          return res.status(400).json({ error: 'Enter a valid dpaste.com backup link including the # key' });
+        }
+        const text = await downloadBackupFromDpaste(parsed.id);
+        let envelope;
+        try {
+          envelope = JSON.parse(text.replace(/^\uFEFF/, ''));
+        } catch (e) {
+          const err = new Error('Backup file is not valid encrypted data');
+          err.httpStatus = 400;
+          throw err;
+        }
+        const payload = decryptBackupEnvelope(envelope, parsed.key);
+        const settings = sanitizeBackupSettings(payload.settings);
+        const userAddons = [];
+        const seen = new Set();
+        let invalidAddons = 0;
+        let limitSkipped = 0;
+        for (const raw of payload.addons.slice(0, 1000)) {
+          const manifestUrl = normalizeAddon(typeof raw === 'string' ? raw : '');
+          if (!manifestUrl) {
+            invalidAddons++;
+            continue;
+          }
+          if (seen.has(manifestUrl)) continue;
+          seen.add(manifestUrl);
+          if (userAddons.length >= maxUserAddons) {
+            limitSkipped++;
+            continue;
+          }
+          userAddons.push(manifestUrl);
+        }
+        writeUserAddonUrls(userAddons);
+        res.set('Cache-Control', 'no-store').json({
+          ok: true,
+          addonsRestored: userAddons.length,
+          invalidAddons: invalidAddons,
+          limitSkipped: limitSkipped,
+          settings: settings,
+          settingsRestored: Object.keys(settings).length,
+        });
+      } catch (e) {
+        res.status(e.httpStatus || 500).json({ error: e.message || 'Could not restore backup' });
       }
     });
 

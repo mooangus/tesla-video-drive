@@ -346,6 +346,25 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
           <button class="btn accent" id="addonImportBtn" type="submit">Import add-ons</button>
         </form>
       </div>
+      <div class="panel">
+        <h2>Backup &amp; restore</h2>
+        <div class="sub">Create an encrypted dpaste.com link containing your user-added add-ons and browser settings (favorites, recently watched, video codec and volume). The link is valid for 365 days and anyone with it can restore the backup, so keep it private. Restoring replaces your current user-added add-ons and browser settings; server-configured add-ons are unchanged.</div>
+        <form class="addonform" id="backupForm">
+          <button class="btn accent" id="backupBtn" type="submit">Create backup link</button>
+        </form>
+        <div id="backupResult" hidden style="margin-top:12px">
+          <div class="sub" id="backupSummary"></div>
+          <div class="addonform">
+            <input id="backupUrl" type="text" readonly aria-label="Backup link">
+            <button class="btn" id="backupCopyBtn" type="button">Copy link</button>
+          </div>
+          <div class="sub" style="margin-top:6px"><a id="backupLink" href="#" target="_blank" rel="noopener noreferrer">Open encrypted backup</a></div>
+        </div>
+        <form class="addonform" id="restoreForm">
+          <input id="restoreUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://dpaste.com/XXXX#k=…" aria-label="Backup link to restore">
+          <button class="btn accent" id="restoreBtn" type="submit">Restore backup</button>
+        </form>
+      </div>
       <div class="panel" id="addonListPanel">
         <h2>Configured add-ons</h2>
         <div id="addonList"></div>
@@ -1879,6 +1898,105 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       if (summaryText) setNotice('addonsNotice', summaryText, false);
     }).catch(function (err) {
       btn.disabled = false; btn.textContent = 'Import add-ons';
+      setNotice('addonsNotice', err.message, true);
+    });
+  };
+  function backupSettings() {
+    var settings = {};
+    ['stremio_favorites', 'stremio_recent', 'stremio_format', 'stremio_vol'].forEach(function (key) {
+      var value = lsGet(key, null);
+      if (typeof value === 'string' && value) settings[key] = value;
+    });
+    return settings;
+  }
+  function applyBackupSettings(settings) {
+    if (!settings || typeof settings !== 'object') return 0;
+    var restored = 0;
+    ['stremio_favorites', 'stremio_recent', 'stremio_format', 'stremio_vol'].forEach(function (key) {
+      if (typeof settings[key] === 'string') { lsSet(key, settings[key]); restored++; }
+    });
+    if (settings.stremio_format === 'h264' || settings.stremio_format === 'h265') {
+      formatCodec = settings.stremio_format;
+      setCodecLabel();
+    }
+    if (settings.stremio_vol != null) {
+      var v = parseInt(settings.stremio_vol, 10);
+      if (v >= 0 && v <= 100) { vol.value = String(v); applyVolume(); }
+    }
+    return restored;
+  }
+  function copyBackupLink() {
+    var input = $('backupUrl');
+    if (!input.value) return;
+    input.focus(); input.select();
+    try { input.setSelectionRange(0, input.value.length); } catch (e) {}
+    var copied = false;
+    try { copied = document.execCommand('copy'); } catch (e) {}
+    if (copied) { toast('Backup link copied'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(input.value).then(function () { toast('Backup link copied'); }, function () { toast('Copy the selected link'); });
+    } else toast('Copy the selected link');
+  }
+  $('backupCopyBtn').onclick = copyBackupLink;
+  $('backupForm').onsubmit = function (e) {
+    e.preventDefault();
+    var btn = $('backupBtn');
+    setNotice('addonsNotice', '', false);
+    btn.disabled = true; btn.textContent = 'Creating backup\u2026';
+    json('/api/stremio/backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ settings: backupSettings() })
+    }).then(function (d) {
+      var link = d.url || '';
+      $('backupUrl').value = link;
+      $('backupLink').href = link || '#';
+      var date = '';
+      if (d.expiresAt) {
+        var parsed = new Date(d.expiresAt);
+        if (!isNaN(parsed.getTime())) date = parsed.toLocaleDateString();
+      }
+      $('backupSummary').textContent = 'Backed up ' + (d.addons || 0) + ' user add-on' + (d.addons === 1 ? '' : 's')
+        + ' and ' + (d.settings || 0) + ' setting' + (d.settings === 1 ? '' : 's')
+        + (date ? '. Link expires ' + date + '.' : '. Link expires in ' + (d.expiresInDays || 365) + ' days.')
+        + ' Keep this link private.';
+      $('backupResult').hidden = false;
+      $('backupUrl').focus(); $('backupUrl').select();
+      btn.disabled = false; btn.textContent = 'Create backup link';
+      toast('Backup link created');
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Create backup link';
+      setNotice('addonsNotice', err.message, true);
+    });
+  };
+  $('restoreForm').onsubmit = function (e) {
+    e.preventDefault();
+    var input = $('restoreUrl'), btn = $('restoreBtn');
+    var url = input.value.trim();
+    if (!url) { setNotice('addonsNotice', 'Enter a dpaste.com backup link including the # key.', true); input.focus(); return; }
+    setNotice('addonsNotice', '', false);
+    btn.disabled = true; btn.textContent = 'Restoring\u2026';
+    var summaryText = '';
+    json('/api/stremio/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: url })
+    }).then(function (d) {
+      input.value = '';
+      applyBackupSettings(d.settings);
+      var parts = ['Restored ' + (d.addonsRestored || 0) + ' user add-on' + (d.addonsRestored === 1 ? '' : 's')
+        + ' and ' + (d.settingsRestored || 0) + ' setting' + (d.settingsRestored === 1 ? '' : 's')];
+      if (d.invalidAddons) parts.push(d.invalidAddons + ' invalid add-on' + (d.invalidAddons === 1 ? '' : 's') + ' skipped');
+      if (d.limitSkipped) parts.push(d.limitSkipped + ' over the add-on limit skipped');
+      summaryText = parts.join(', ');
+      toast('Backup restored');
+      return loadAddons();
+    }).then(function () {
+      btn.disabled = false; btn.textContent = 'Restore backup';
+      renderAddons();
+      if (summaryText) setNotice('addonsNotice', summaryText, false);
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Restore backup';
       setNotice('addonsNotice', err.message, true);
     });
   };

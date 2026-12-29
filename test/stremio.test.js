@@ -47,6 +47,8 @@ delete process.env.AUTH_TOKEN;
 const stremioLib = require('../server/stremio');
 const realFetch = global.fetch;
 const upstreamCalls = [];
+const dpastePastes = new Map();
+let dpasteSeq = 0;
 const secretStreamUrl = 'https://cdn.stream.test/movie.mp4?token=stream-secret';
 const secretHeadersAgent = 'StreamAgent/1.0';
 
@@ -170,6 +172,25 @@ global.fetch = async function (input, init) {
     return jsonResponse({ id: 'org.test.limit2', version: '1.0.0', name: 'Limit New Two', resources: ['meta'], types: ['movie'] });
   }
   if (host === 'missing.test' && url.pathname === '/manifest.json') return jsonResponse({ error: 'nope' }, 500);
+  if (host === 'dpaste.com' && url.pathname === '/api/v2/' && init && init.method === 'POST') {
+    const params = new URLSearchParams(String(init.body || ''));
+    const id = 'TestPaste' + (++dpasteSeq) + 'Abc';
+    dpastePastes.set(id, params.get('content') || '');
+    return {
+      ok: true,
+      status: 201,
+      headers: { get: function (name) { return String(name).toLowerCase() === 'location' ? 'https://dpaste.com/' + id : null; } },
+      text: async function () { return 'https://dpaste.com/' + id; },
+    };
+  }
+  if (host === 'dpaste.com') {
+    const match = /^\/([A-Za-z0-9]+)\.txt$/.exec(url.pathname);
+    if (match && (!init || !init.method || init.method === 'GET')) {
+      if (!dpastePastes.has(match[1])) return textResponse('Not found', 404);
+      return textResponse(dpastePastes.get(match[1]));
+    }
+    return jsonResponse({ error: 'unexpected dpaste request' }, 400);
+  }
   if (host === 'lists.test' && url.pathname === '/addons.txt') return redirectResponse('https://lists-cdn.test/addons.txt');
   if (host === 'lists-cdn.test' && url.pathname === '/addons.txt') {
     return textResponse([
@@ -327,6 +348,9 @@ test('Stremio client page is served and contains the canvas player and add-on co
   assert.match(html, /Manage add-ons/);
   assert.match(html, /Import add-ons from a list/);
   assert.match(html, /id="addonImportForm"/);
+  assert.match(html, /Backup &amp; restore/);
+  assert.match(html, /id="backupForm"/);
+  assert.match(html, /id="restoreForm"/);
   assert.match(html, /stremio=/);
   assert.match(html, /Torrent streams need a debrid\/proxy add-on/);
   assert.ok(!html.includes(secretStreamUrl));
@@ -484,6 +508,110 @@ test('Stremio imports add-ons from a remote plain-text URL list safely', async (
   assert.equal(limited.limit, 5);
   assert.equal(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons.length, 5);
   fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+});
+
+test('Stremio backs up user add-ons and settings to an encrypted short link and restores them', async () => {
+  const originalAddons = [
+    'https://backup-addon1.test/manifest.json',
+    'https://backup-addon2.test/manifest.json',
+  ];
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: originalAddons }, null, 2));
+  const favorites = JSON.stringify([{ id: 'tt1', type: 'movie', name: 'Test Movie', poster: 'https://img.test/movie.jpg' }]);
+  const recent = JSON.stringify([{ id: 'tt3', type: 'movie', name: 'Second Movie' }]);
+  const settingsPayload = {
+    stremio_favorites: favorites,
+    stremio_recent: recent,
+    stremio_format: 'h265',
+    stremio_vol: '42',
+    stremio_unknown: 'should be ignored',
+  };
+
+  let r = await fetch(base + '/api/stremio/backup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ settings: settingsPayload }),
+  });
+  assert.equal(r.status, 201);
+  const backup = await r.json();
+  assert.match(backup.url, /^https:\/\/dpaste\.com\/[A-Za-z0-9]+#k=[A-Za-z0-9_-]{43}$/);
+  assert.equal(backup.addons, 2);
+  assert.equal(backup.settings, 4);
+  assert.equal(backup.expiresInDays, 365);
+  assert.ok(!isNaN(Date.parse(backup.expiresAt)));
+  assert.equal(dpastePastes.size, 1);
+  const stored = dpastePastes.values().next().value;
+  const envelope = JSON.parse(stored);
+  assert.equal(envelope.format, 'tvd-stremio-backup');
+  assert.equal(envelope.version, 1);
+  assert.equal(envelope.alg, 'A256GCM');
+  assert.ok(!stored.includes('backup-addon1.test'), 'plaintext add-on URLs must not be posted to the paste service');
+  assert.ok(!stored.includes('Test Movie'), 'plaintext settings must not be posted to the paste service');
+  assert.ok(!JSON.stringify(backup).includes('backup-addon1.test'));
+
+  // Restoring rejects malformed links and missing keys without changing state.
+  for (const bad of ['', 'http://dpaste.com/TestPaste1Abc#k=' + 'A'.repeat(43), 'https://example.com/TestPaste1Abc#k=' + 'A'.repeat(43), 'https://dpaste.com/TestPaste1Abc']) {
+    r = await fetch(base + '/api/stremio/restore', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: bad }),
+    });
+    assert.equal(r.status, 400);
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, originalAddons);
+
+  // A missing paste returns 404.
+  const validKey = Buffer.alloc(32, 7).toString('base64url');
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://dpaste.com/MissingPaste1#k=' + validKey }),
+  });
+  assert.equal(r.status, 404);
+
+  // Replace local add-ons/settings, then restore from the backup link.
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: ['https://current-only.test/manifest.json'] }, null, 2));
+  const wrongKeyUrl = backup.url.slice(0, -1) + (backup.url.endsWith('A') ? 'B' : 'A');
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: wrongKeyUrl }),
+  });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /could not be decrypted/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, ['https://current-only.test/manifest.json']);
+
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: backup.url }),
+  });
+  assert.equal(r.status, 200);
+  const restored = await r.json();
+  assert.equal(restored.ok, true);
+  assert.equal(restored.addonsRestored, 2);
+  assert.equal(restored.invalidAddons, 0);
+  assert.equal(restored.settingsRestored, 4);
+  assert.deepEqual(restored.settings, {
+    stremio_favorites: favorites,
+    stremio_recent: recent,
+    stremio_format: 'h265',
+    stremio_vol: '42',
+  });
+  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, originalAddons);
+
+  // The .txt form of the link works too.
+  const textLink = backup.url.replace('#', '.txt#');
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: textLink }),
+  });
+  assert.equal(r.status, 200);
+
+  // A paste that is not an encrypted backup envelope is rejected.
+  dpastePastes.set('DamagedPaste1', 'not json');
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://dpaste.com/DamagedPaste1#k=' + validKey }),
+  });
+  assert.equal(r.status, 400);
+
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  dpastePastes.clear();
 });
 
 test('Stremio catalogs follow safe redirects, normalize metadata and support search/paging/genres', async () => {
