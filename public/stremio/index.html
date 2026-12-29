@@ -923,6 +923,19 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var list = $('localList'); list.innerHTML = '';
     $('localTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
     $('localMeta').textContent = items.length + ' items';
+    var head = $('localMeta').parentNode;
+    var oldClear = head.querySelector('.clear-local');
+    if (oldClear) oldClear.remove();
+    if (view === 'recent' && items.length) {
+      var clearBtn = el('button', 'clear-local btn'); clearBtn.type = 'button';
+      clearBtn.textContent = 'Clear recently viewed';
+      clearBtn.onclick = function () {
+        writeList(LS_RECENT, []);
+        renderLocal('recent');
+        toast('Recently viewed cleared');
+      };
+      head.appendChild(clearBtn);
+    }
     if (!items.length) {
       list.appendChild(el('div', 'empty', view === 'favorites' ? 'No favorites yet. Tap the bookmark on any title.' : 'Nothing watched yet. Titles you play will appear here.'));
       return;
