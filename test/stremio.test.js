@@ -549,6 +549,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
 
   // Restoring rejects malformed links and missing keys without changing state.
   for (const bad of ['', 'http://dpaste.com/TestPaste1Abc#k=' + 'A'.repeat(43), 'https://example.com/TestPaste1Abc#k=' + 'A'.repeat(43), 'https://dpaste.com/TestPaste1Abc']) {
+    console.error('bad url:', bad);
     r = await fetch(base + '/api/stremio/restore', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: bad }),
