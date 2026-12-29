@@ -348,7 +348,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       </div>
       <div class="panel">
         <h2>Backup &amp; restore</h2>
-        <div class="sub">Create an encrypted dpaste.com link containing your user-added add-ons and browser settings (favorites, recently watched, video codec and volume). The link is valid for 365 days and anyone with it can restore the backup, so keep it private. Restoring replaces your current user-added add-ons and browser settings; server-configured add-ons are unchanged.</div>
+        <div class="sub">Create an encrypted backup link containing your user-added add-ons and browser settings (favorites, recently watched, video codec and volume). The encrypted backup is stored at dpaste.com when reachable, otherwise on this server &mdash; the result says where. Links are valid for 365 days and anyone with one can restore the backup, so keep it private. Restoring replaces your current user-added add-ons and browser settings; server-configured add-ons are unchanged.</div>
         <form class="addonform" id="backupForm">
           <button class="btn accent" id="backupBtn" type="submit">Create backup link</button>
         </form>
@@ -1969,8 +1969,10 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
         var parsed = new Date(d.expiresAt);
         if (!isNaN(parsed.getTime())) date = parsed.toLocaleDateString();
       }
+      var where = d.storage === 'server' ? 'stored encrypted on this server' : 'stored encrypted at dpaste.com';
       $('backupSummary').textContent = 'Backed up ' + (d.addons || 0) + ' user add-on' + (d.addons === 1 ? '' : 's')
         + ' and ' + (d.settings || 0) + ' setting' + (d.settings === 1 ? '' : 's')
+        + ' \u2014 ' + where
         + (date ? '. Link expires ' + date + '.' : '. Link expires in ' + (d.expiresInDays || 365) + ' days.')
         + ' Keep this link private.';
       $('backupResult').hidden = false;

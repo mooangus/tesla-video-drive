@@ -20,8 +20,10 @@ const MAX_ADDON_IMPORT_ENTRIES = 200;
 const MAX_BACKUP_SETTINGS_BYTES = 384 * 1024;
 const MAX_BACKUP_PAYLOAD_BYTES = 512 * 1024;
 const MAX_BACKUP_REMOTE_BYTES = 900 * 1024;
+const MAX_SERVER_BACKUPS = 100;
 const BACKUP_EXPIRY_DAYS = 365;
 const BACKUP_PASTE_HOST = 'dpaste.com';
+const SERVER_BACKUP_ID_RE = /^[a-f0-9]{32}$/;
 const MANIFEST_TTL_MS = 10 * 60 * 1000;
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const SEARCH_TTL_MS = 2 * 60 * 1000;
@@ -90,27 +92,48 @@ function sanitizeBackupSettings(raw) {
   return out;
 }
 
-function parseDpasteBackupUrl(raw) {
+function parseBackupLink(raw) {
   if (typeof raw !== 'string') return null;
   const text = raw.trim();
-  if (!text || text.length > 1024) return null;
+  if (!text || text.length > 2048) return null;
+
+  function keyFromHash(hash) {
+    if (!hash) return null;
+    let keyText = hash.indexOf('k=') === 0 ? hash.slice(2) : hash;
+    try { keyText = decodeURIComponent(keyText); } catch (e) { return null; }
+    if (!/^[A-Za-z0-9_-]{43}$/.test(keyText)) return null;
+    const key = Buffer.from(keyText, 'base64url');
+    return key.length === 32 ? key : null;
+  }
+
+  // Relative server link: /api/stremio/backup/<id>#k=...
+  if (text.charAt(0) === '/') {
+    const hashIdx = text.indexOf('#');
+    const pathPart = hashIdx >= 0 ? text.slice(0, hashIdx) : text;
+    const hash = hashIdx >= 0 ? text.slice(hashIdx + 1) : '';
+    const m = /^\/api\/stremio\/backup\/([a-f0-9]{32})\/?$/.exec(pathPart);
+    if (!m) return null;
+    const key = keyFromHash(hash);
+    return key ? { kind: 'server', id: m[1], key: key, href: '' } : null;
+  }
+
   let url;
   try { url = new URL(text); } catch (e) { return null; }
-  if (url.protocol !== 'https:' || url.hostname !== BACKUP_PASTE_HOST || (url.port && url.port !== '443')) return null;
   if (url.username || url.password || url.search) return null;
-  const match = /^\/([A-Za-z0-9]{4,32})(?:\.txt)?\/?$/.exec(url.pathname);
-  if (!match) return null;
-  let keyText = '';
-  if (url.hash) {
-    const fragment = url.hash.slice(1);
-    if (fragment.indexOf('k=') === 0) keyText = fragment.slice(2);
-    else keyText = fragment;
-    try { keyText = decodeURIComponent(keyText); } catch (e) { return null; }
+  const key = keyFromHash(url.hash ? url.hash.slice(1) : '');
+  if (!key) return null;
+
+  if (url.protocol === 'https:' && url.hostname === BACKUP_PASTE_HOST && (!url.port || url.port === '443')) {
+    const m = /^\/([A-Za-z0-9]{4,32})(?:\.txt)?\/?$/.exec(url.pathname);
+    if (!m) return null;
+    return { kind: 'dpaste', id: m[1], key: key };
   }
-  if (!/^[A-Za-z0-9_-]{43}$/.test(keyText)) return null;
-  const key = Buffer.from(keyText, 'base64url');
-  if (key.length !== 32) return null;
-  return { id: match[1], key: key };
+  if (url.protocol === 'https:' || url.protocol === 'http:') {
+    const m = /^\/api\/stremio\/backup\/([a-f0-9]{32})\/?$/.exec(url.pathname);
+    if (!m) return null;
+    return { kind: 'server', id: m[1], key: key, href: url.protocol + '//' + url.host + url.pathname };
+  }
+  return null;
 }
 
 function encryptBackupPayload(payload) {
@@ -477,6 +500,7 @@ function createStremio() {
   const envAddons = parseAddonList(process.env.STREMIO_ADDONS);
   const allowPrivateHosts = envFlag(process.env.STREMIO_ALLOW_PRIVATE_HOSTS);
   const storeFile = process.env.STREMIO_ADDONS_STORE || path.join(__dirname, '..', 'stremio-addons.json');
+  const backupsDir = process.env.STREMIO_BACKUP_DIR || path.join(path.dirname(storeFile), 'stremio-backups');
   const maxUserAddons = Math.max(1, Math.min(100, parseInt(process.env.STREMIO_MAX_ADDONS, 10) || 20));
 
   const manifestCache = new Map(); // manifestUrl -> { manifest, expiresAt }
@@ -542,7 +566,56 @@ function createStremio() {
     fs.renameSync(tmp, storeFile);
   }
 
-async function dpasteRequest(url, opts, timeoutMs) {
+  function pruneServerBackups() {
+    let entries;
+    try { entries = fs.readdirSync(backupsDir, { withFileTypes: true }); } catch (e) { return; }
+    const files = [];
+    const cutoff = Date.now() - BACKUP_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
+    for (const ent of entries) {
+      if (!ent.isFile()) continue;
+      const m = /^([a-f0-9]{32})\.json$/.exec(ent.name);
+      if (!m) continue;
+      const full = path.join(backupsDir, ent.name);
+      let st;
+      try { st = fs.statSync(full); } catch (e) { continue; }
+      if (st.mtimeMs < cutoff) { try { fs.unlinkSync(full); } catch (e) {} continue; }
+      files.push({ path: full, mtime: st.mtimeMs });
+    }
+    files.sort(function (a, b) { return b.mtime - a.mtime; });
+    for (let i = MAX_SERVER_BACKUPS; i < files.length; i++) {
+      try { fs.unlinkSync(files[i].path); } catch (e) {}
+    }
+  }
+
+  function writeServerBackup(text) {
+    fs.mkdirSync(backupsDir, { recursive: true });
+    try { fs.chmodSync(backupsDir, 0o700); } catch (e) {}
+    pruneServerBackups();
+    const id = crypto.randomBytes(16).toString('hex');
+    const file = path.join(backupsDir, id + '.json');
+    fs.writeFileSync(file, text, { mode: 0o600 });
+    try { fs.chmodSync(file, 0o600); } catch (e) {}
+    return id;
+  }
+
+  function readServerBackup(id) {
+    if (!SERVER_BACKUP_ID_RE.test(String(id || ''))) return null;
+    let text;
+    try { text = fs.readFileSync(path.join(backupsDir, id + '.json'), 'utf8'); } catch (e) { return null; }
+    return text.length > MAX_BACKUP_REMOTE_BYTES ? null : text;
+  }
+
+  function requestOrigin(req) {
+    const origin = cleanOneLine(req.headers && req.headers.origin, 300);
+    if (/^https?:\/\/[^\s/]+$/.test(origin)) return origin.replace(/\/+$/, '');
+    const host = cleanOneLine(req.headers && req.headers.host, 300);
+    const proto = cleanOneLine(req.headers && req.headers['x-forwarded-proto'], 20).split(',')[0].trim()
+      || String(req.protocol || 'http');
+    if (host && /^[\w.-]+(:\d+)?$/.test(host)) return proto + '://' + host;
+    return '';
+  }
+
+  async function dpasteRequest(url, opts, timeoutMs) {
     for (let attempt = 0; attempt < 3; attempt++) {
       let res;
       try {
@@ -550,7 +623,7 @@ async function dpasteRequest(url, opts, timeoutMs) {
           redirect: 'error',
           headers: Object.assign({ 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
                             (opts && opts.headers) || {}),
-          signal: AbortSignal.timeout(timeoutMs || 30000),
+          signal: AbortSignal.timeout(timeoutMs || 10000),
         }));
       } catch (e) {
         const err = new Error('Could not reach the backup service (dpaste.com)');
@@ -576,7 +649,7 @@ async function dpasteRequest(url, opts, timeoutMs) {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'text/plain' },
       body: form.toString(),
-    }, 20000);
+    }, 10000);
     if (!res || !res.ok) {
       const err = new Error(res && res.status === 429
         ? 'Backup service is rate limiting requests; try again in a moment'
@@ -602,7 +675,7 @@ async function dpasteRequest(url, opts, timeoutMs) {
     const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/' + id + '.txt', {
       method: 'GET',
       headers: { Accept: 'text/plain' },
-    }, 15000);
+    }, 10000);
     if (res && res.status === 429) {
       const err = new Error('Backup service is rate limiting requests; try again in a moment');
       err.httpStatus = 502;
@@ -1224,6 +1297,18 @@ async function dpasteRequest(url, opts, timeoutMs) {
       }
     });
 
+    app.get('/api/stremio/backup/:id', function (req, res) {
+      try {
+        const id = cleanOneLine(req.params && req.params.id, 64);
+        if (!SERVER_BACKUP_ID_RE.test(id)) return res.status(400).json({ error: 'Invalid backup id' });
+        const text = readServerBackup(id);
+        if (text == null) return res.status(404).json({ error: 'Backup not found or expired' });
+        res.set('Cache-Control', 'no-store').type('application/json').send(text);
+      } catch (e) {
+        res.status(500).json({ error: 'Could not read the backup' });
+      }
+    });
+
     app.post('/api/stremio/backup', express.json({ limit: '1mb' }), async function (req, res) {
       try {
         const settings = sanitizeBackupSettings(req.body && req.body.settings);
@@ -1239,10 +1324,22 @@ async function dpasteRequest(url, opts, timeoutMs) {
           return res.status(400).json({ error: 'Backup is too large to upload' });
         }
         const encrypted = encryptBackupPayload(payload);
-        const pasteUrl = await uploadBackupToDpaste(JSON.stringify(encrypted.envelope));
+        const envelopeText = JSON.stringify(encrypted.envelope);
+        let linkUrl = '';
+        let storage = 'dpaste';
+        try {
+          linkUrl = await uploadBackupToDpaste(envelopeText);
+        } catch (e) {
+          // dpaste.com unreachable or erroring: keep the backup working by storing
+          // the encrypted envelope on this server and linking to it instead.
+          const id = writeServerBackup(envelopeText);
+          linkUrl = requestOrigin(req) + '/api/stremio/backup/' + id;
+          storage = 'server';
+        }
         const expiresAt = new Date(Date.now() + BACKUP_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString();
         res.status(201).set('Cache-Control', 'no-store').json({
-          url: pasteUrl + '#k=' + encrypted.key.toString('base64url'),
+          url: linkUrl + '#k=' + encrypted.key.toString('base64url'),
+          storage: storage,
           addons: addons.length,
           settings: Object.keys(settings).length,
           expiresInDays: BACKUP_EXPIRY_DAYS,
@@ -1256,11 +1353,35 @@ async function dpasteRequest(url, opts, timeoutMs) {
     app.post('/api/stremio/restore', express.json({ limit: '16kb' }), async function (req, res) {
       try {
         const rawUrl = req.body && typeof req.body.url === 'string' ? req.body.url : '';
-        const parsed = parseDpasteBackupUrl(rawUrl);
+        const parsed = parseBackupLink(rawUrl);
         if (!parsed) {
-          return res.status(400).json({ error: 'Enter a valid dpaste.com backup link including the # key' });
+          return res.status(400).json({ error: 'Enter a valid backup link (dpaste.com or this server) including the # key' });
         }
-        const text = await downloadBackupFromDpaste(parsed.id);
+        let text;
+        if (parsed.kind === 'dpaste') {
+          text = await downloadBackupFromDpaste(parsed.id);
+        } else {
+          text = readServerBackup(parsed.id);
+          if (text == null && parsed.href) {
+            // The backup was created on another instance; fetch it over the network
+            // with the same SSRF/size checks used for add-on manifests.
+            try {
+              text = await fetchRemoteText(parsed.href, {
+                label: 'Backup file',
+                accept: 'application/json',
+                maxBytes: MAX_BACKUP_REMOTE_BYTES,
+                timeout: 10000,
+              });
+            } catch (e) {
+              text = null;
+            }
+          }
+          if (text == null) {
+            const err = new Error('Backup not found on this server (it may have been created elsewhere or expired)');
+            err.httpStatus = 404;
+            throw err;
+          }
+        }
         let envelope;
         try {
           envelope = JSON.parse(text.replace(/^\uFEFF/, ''));

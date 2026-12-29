@@ -49,6 +49,7 @@ const realFetch = global.fetch;
 const upstreamCalls = [];
 const dpastePastes = new Map();
 let dpasteSeq = 0;
+let dpasteDown = false;
 const secretStreamUrl = 'https://cdn.stream.test/movie.mp4?token=stream-secret';
 const secretHeadersAgent = 'StreamAgent/1.0';
 
@@ -172,7 +173,11 @@ global.fetch = async function (input, init) {
     return jsonResponse({ id: 'org.test.limit2', version: '1.0.0', name: 'Limit New Two', resources: ['meta'], types: ['movie'] });
   }
   if (host === 'missing.test' && url.pathname === '/manifest.json') return jsonResponse({ error: 'nope' }, 500);
+  if (host === 'missing-backup-host.test' && url.pathname.indexOf('/api/stremio/backup/') === 0) {
+    return textResponse('not found', 404);
+  }
   if (host === 'dpaste.com' && url.pathname === '/api/v2/' && init && init.method === 'POST') {
+    if (dpasteDown) return textResponse('service unavailable', 502);
     const params = new URLSearchParams(String(init.body || ''));
     const id = 'TestPaste' + (++dpasteSeq) + 'Abc';
     dpastePastes.set(id, params.get('content') || '');
@@ -533,6 +538,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
   assert.equal(r.status, 201);
   const backup = await r.json();
   assert.match(backup.url, /^https:\/\/dpaste\.com\/[A-Za-z0-9]+#k=[A-Za-z0-9_-]{43}$/);
+  assert.equal(backup.storage, 'dpaste');
   assert.equal(backup.addons, 2);
   assert.equal(backup.settings, 4);
   assert.equal(backup.expiresInDays, 365);
@@ -549,7 +555,6 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
 
   // Restoring rejects malformed links and missing keys without changing state.
   for (const bad of ['', 'http://dpaste.com/TestPaste1Abc#k=' + 'A'.repeat(43), 'https://example.com/TestPaste1Abc#k=' + 'A'.repeat(43), 'https://dpaste.com/TestPaste1Abc']) {
-    console.error('bad url:', bad);
     r = await fetch(base + '/api/stremio/restore', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: bad }),
@@ -613,6 +618,71 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
 
   fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
   dpastePastes.clear();
+});
+
+test('Stremio falls back to server-hosted backups when dpaste.com fails and restores them', async () => {
+  dpasteDown = true;
+  const backupAddons = ['https://local-backup1.test/manifest.json', 'https://local-backup2.test/manifest.json'];
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: backupAddons }, null, 2));
+
+  let r = await fetch(base + '/api/stremio/backup', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ settings: { stremio_format: 'h264', stremio_vol: '55' } }),
+  });
+  assert.equal(r.status, 201);
+  const d = await r.json();
+  assert.equal(d.storage, 'server');
+  assert.match(d.url, /^http:\/\/127\.0\.0\.1:\d+\/api\/stremio\/backup\/[a-f0-9]{32}#k=[A-Za-z0-9_-]{43}$/);
+
+  const linkPath = '/api/stremio/backup/' + d.url.split('/api/stremio/backup/')[1].split('#')[0];
+
+  // The envelope is served encrypted and never leaks plaintext.
+  const served = await fetch(base + linkPath);
+  assert.equal(served.status, 200);
+  const servedText = await served.text();
+  assert.equal(JSON.parse(servedText).format, 'tvd-stremio-backup');
+  assert.ok(!servedText.includes('local-backup1.test'));
+
+  // Unknown or malformed ids are rejected.
+  assert.equal((await fetch(base + '/api/stremio/backup/' + '0'.repeat(32))).status, 404);
+  assert.equal((await fetch(base + '/api/stremio/backup/not-hex')).status, 400);
+
+  // Restore via the absolute URL.
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: d.url }),
+  });
+  assert.equal(r.status, 200);
+  let restored = await r.json();
+  assert.equal(restored.addonsRestored, 2);
+  assert.equal(restored.settingsRestored, 2);
+  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, backupAddons);
+
+  // Restore via the relative path form of the same link.
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: linkPath + d.url.slice(d.url.indexOf('#')) }),
+  });
+  assert.equal(r.status, 200);
+  restored = await r.json();
+  assert.equal(restored.addonsRestored, 2);
+
+  // A server link that exists nowhere is a 404, and junk links are rejected.
+  const junkKey = Buffer.alloc(32, 3).toString('base64url');
+  r = await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://missing-backup-host.test/api/stremio/backup/' + 'a'.repeat(32) + '#k=' + junkKey }),
+  });
+  assert.equal(r.status, 404);
+  assert.equal((await fetch(base + '/api/stremio/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://dpaste.com/XYZ#k=' + junkKey }),
+  })).status, 400);
+
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  dpasteDown = false;
 });
 
 test('Stremio catalogs follow safe redirects, normalize metadata and support search/paging/genres', async () => {
