@@ -542,14 +542,15 @@ function createStremio() {
     fs.renameSync(tmp, storeFile);
   }
 
-  async function dpasteRequest(url, opts, timeoutMs) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+async function dpasteRequest(url, opts, timeoutMs) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       let res;
       try {
         res = await fetch(url, Object.assign({}, opts, {
           redirect: 'error',
-          headers: Object.assign({ 'User-Agent': 'TeslaVideoDrive/1.0' }, (opts && opts.headers) || {}),
-          signal: AbortSignal.timeout(timeoutMs || 15000),
+          headers: Object.assign({ 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                            (opts && opts.headers) || {}),
+          signal: AbortSignal.timeout(timeoutMs || 30000),
         }));
       } catch (e) {
         const err = new Error('Could not reach the backup service (dpaste.com)');
@@ -557,7 +558,7 @@ function createStremio() {
         throw err;
       }
       if (res && res.status === 429 && attempt === 0) {
-        await new Promise(function (resolve) { setTimeout(resolve, 1200); });
+        await new Promise(function (resolve) { setTimeout(resolve, 1500); });
         continue;
       }
       return res;
