@@ -10,6 +10,7 @@ const { StringDecoder } = require('string_decoder');
 const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { createStreamPacer } = require('./stream-pacer');
+const createStremio = require('./stremio');
 
 // Load `.env` from the repo root when present, without overriding variables
 // already set in the process environment (works on Node 18+ with `npm start`).
@@ -114,6 +115,9 @@ const iptvXmltvCache = new Map();
 const iptvSearchCatalogCache = new Map();
 const iptvEpgCache = new Map();
 const iptvSearchCatalogPending = new Map();
+
+// Stremio add-on client. Environment is read after .env has been loaded above.
+const stremio = createStremio();
 
 // Fast path: no JS runtime, resolves in ~1-2s and covers H.264 up to 1080p.
 const YTDLP_YT_ARGS = ['--no-warnings', '--no-playlist'];
@@ -3299,7 +3303,7 @@ function createStreamJob(key, source, scale) {
     });
   }
 
-  if (source.type === 'url' || source.type === 'iptv') {
+  if (source.type === 'url' || source.type === 'iptv' || source.type === 'stremio') {
     startFfmpeg(source.url);
   } else {
     job.status = 'Resolving ' + source.channel + '...';
@@ -3337,7 +3341,7 @@ function createStreamJob(key, source, scale) {
 function subscribeStream(ws, source, scale) {
   const codec = source.codec === 'h265' ? 'h265' : 'h264';
   source.codec = codec;
-  const key = source.type === 'url' || source.type === 'iptv'
+  const key = source.type === 'url' || source.type === 'iptv' || source.type === 'stremio'
     ? (source.type + ':' + source.url + '|' + (source.realtime ? 'realtime' : 'live') + '|' + scale + '|' + codec + '|' + (source.start || 0))
     : ('twitch:' + source.channel + '|' + scale + '|' + codec);
   let job = streamHub.get(key);
@@ -3423,6 +3427,14 @@ function streamIptv(ws, token, scale, codec, start) {
     start: seekStart,
   }, scale || '1280:720');
 }
+
+// Stremio routes and opaque playback grants; playback rides the same shared
+// FFmpeg -> MPEG-TS -> WebSocket hub as IPTV and YouTube.
+stremio.attach(app, {
+  subscribeStream: subscribeStream,
+  parseStart: parseStart,
+  sendJson: sendJson,
+});
 
 // ============================================================
 // YOUTUBE: direct stream URL resolution (cached) + seeking
@@ -3767,6 +3779,7 @@ wss.on('connection', function (ws, req) {
   const channelOrUrl = String(url.searchParams.get('channel') || url.searchParams.get('url') || '');
   const videoId = String(url.searchParams.get('video') || '');
   const iptvToken = String(url.searchParams.get('iptv') || '');
+  const stremioToken = String(url.searchParams.get('stremio') || '');
   const quality = parseInt(url.searchParams.get('quality'), 10) || 720;
   const qualMap = { 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' };
   const scale = qualMap[quality] || '1280:720';
@@ -3777,6 +3790,11 @@ wss.on('connection', function (ws, req) {
     // client shows a message instead of "Starting stream…" forever.
     sendJson(ws, { type: 'error', message: 'Unsupported codec; only H.264/H.265 are supported — reload the page' });
     try { ws.close(); } catch (e) {}
+    return;
+  }
+
+  if (stremioToken) {
+    stremio.streamOverWebSocket(ws, stremioToken, scale, codec, parseStart(url.searchParams.get('start')));
     return;
   }
 
@@ -3796,7 +3814,7 @@ wss.on('connection', function (ws, req) {
   }
 
   if (!channelOrUrl) {
-    sendJson(ws, { type: 'error', message: 'Missing ?channel=, ?url= or ?video=' });
+    sendJson(ws, { type: 'error', message: 'Missing ?channel=, ?url=, ?video=, ?iptv= or ?stremio=' });
     try { ws.close(); } catch (e) {}
     return;
   }

@@ -53,7 +53,8 @@ RUN yt-dlp --js-runtimes node --remote-components ejs:github --skip-download --n
 ENV NODE_ENV=production \
     PORT=8742 \
     HOST=0.0.0.0 \
-    YOUTUBE_OAUTH_STORE=/app/data/youtube-oauth.json
+    YOUTUBE_OAUTH_STORE=/app/data/youtube-oauth.json \
+    STREMIO_ADDONS_STORE=/app/data/stremio-addons.json
 
 EXPOSE 8742
 

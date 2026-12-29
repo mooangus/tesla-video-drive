@@ -1,0 +1,1877 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0f0f0f">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>Stremio — Tesla Video Drive</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{font-family:Roboto,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:#0f0f0f;color:#f1f1f1;font-size:14px;min-height:100vh;-webkit-font-smoothing:antialiased}
+button,input,select{font-family:inherit}
+[hidden]{display:none!important}
+a{color:inherit}
+.ic{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;flex:none}
+.ic svg{display:block;width:100%;height:100%;fill:currentColor}
+.masthead{position:sticky;top:0;z-index:50;display:flex;align-items:center;gap:8px 16px;height:56px;padding:0 16px;background:#0f0f0f}
+.mh-left{display:flex;align-items:center;gap:4px;flex:none;min-width:0}
+.mh-right{margin-left:auto;display:flex;align-items:center;gap:4px;justify-content:flex-end;min-width:0}
+.mhstatus{font-size:12px;font-weight:600;color:#b7aeff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.iconbtn{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:50%;border:none;background:transparent;color:#f1f1f1;cursor:pointer;flex:none;text-decoration:none;padding:0}
+.iconbtn:active{background:#272727}
+.brand{display:flex;align-items:center;gap:6px;text-decoration:none;color:#fff;font-weight:700;white-space:nowrap;padding:4px 6px;border-radius:8px}
+.tvmark{display:inline-flex;align-items:center;justify-content:center;width:30px;height:21px;border-radius:6px;background:#8b7cff;color:#101114}
+.tvmark .ic{width:16px;height:16px}
+.brandword{font-size:20px;font-weight:700;letter-spacing:-.6px;line-height:1}
+.brand small{font-size:10px;font-weight:400;color:#aaa;align-self:flex-start;margin-top:2px;letter-spacing:.2px}
+.searchwrap{display:flex;flex:1;justify-content:center;align-items:center;min-width:0}
+.searchform{position:relative;display:flex;width:100%;max-width:640px}
+.sbox{flex:1;min-width:0;display:flex;position:relative}
+.sbox input{width:100%;height:40px;padding:0 42px 0 16px;background:#121212;border:1px solid #303030;border-radius:40px 0 0 40px;color:#f1f1f1;font-size:16px;outline:none;-webkit-appearance:none;appearance:none}
+.sbox input::-webkit-search-cancel-button,.sbox input::-webkit-search-decoration{-webkit-appearance:none;display:none}
+.sbox input::placeholder{color:#888}
+.sbox input:focus{border-color:#8b7cff}
+.clearbtn{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:32px;height:32px;border:none;border-radius:50%;background:transparent;color:#ccc;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.clearbtn .ic{width:20px;height:20px}
+.clearbtn:active{background:#303030}
+.searchbtn{width:64px;height:40px;flex:none;border:1px solid #303030;border-left:none;border-radius:0 40px 40px 0;background:#222;color:#f1f1f1;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.searchbtn .ic{width:22px;height:22px}
+.searchbtn:active{background:#303030}
+.shell{display:flex;align-items:flex-start;min-height:calc(100vh - 56px)}
+.sidebar{width:240px;flex:none;position:sticky;top:56px;height:calc(100vh - 56px);overflow-y:auto;padding:12px;scrollbar-width:thin;scrollbar-color:#333 transparent;transition:width .15s ease}
+.sidenav{display:flex;flex-direction:column}
+.navitem{display:flex;align-items:center;gap:20px;width:100%;height:40px;padding:0 12px;border-radius:10px;border:none;background:none;color:#f1f1f1;font-size:14px;font-weight:500;cursor:pointer;text-align:left;text-decoration:none;white-space:nowrap;overflow:hidden}
+.navitem .ic{width:24px;height:24px}
+.navitem:active,.navitem.active{background:#272727}
+.navitem.active .ic{color:#b7aeff}
+.navitem .lbl{overflow:hidden;text-overflow:ellipsis}
+.navsec{padding:14px 12px 6px;font-size:14px;font-weight:600;color:#f1f1f1}
+.navhr{height:1px;border:none;background:#272727;margin:10px 0}
+.sidefoot{padding:6px 12px 16px;font-size:11px;line-height:1.5;color:#717171}
+.scrim{display:none}
+body.nav-collapsed .sidebar{width:72px;padding:4px}
+body.nav-collapsed .navitem{flex-direction:column;justify-content:center;gap:6px;height:74px;padding:0 4px;font-size:10px;line-height:1.2;text-align:center;white-space:normal}
+body.nav-collapsed .navitem .lbl{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:64px}
+body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoot{display:none}
+@media (max-width:1311px){
+  .sidebar{position:fixed;top:56px;left:0;bottom:0;height:auto;width:240px;z-index:46;background:#0f0f0f;transform:translateX(-105%);transition:transform .18s ease;box-shadow:8px 0 24px rgba(0,0,0,.55)}
+  body.nav-open .sidebar{transform:translateX(0)}
+  body.nav-open .scrim{display:block;position:fixed;top:56px;left:0;right:0;bottom:0;z-index:45;background:rgba(0,0,0,.5)}
+}
+.main{flex:1;min-width:0;padding:16px 24px 56px}
+.chips{display:flex;gap:8px;overflow-x:auto;padding:2px 0 16px;scrollbar-width:none}
+.chips::-webkit-scrollbar{display:none}
+.chip{flex:none;height:32px;padding:0 12px;border-radius:8px;border:none;background:#272727;color:#f1f1f1;font-size:14px;font-weight:500;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center}
+.chip:active{opacity:.8}
+.chip.active{background:#f1f1f1;color:#0f0f0f}
+.listhead{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin:0 0 16px}
+.listhead h2{font-size:20px;font-weight:700;line-height:1.3;color:#f1f1f1}
+.listhead .meta{font-size:12px;color:#aaa;white-space:nowrap}
+.listhead select{height:32px;padding:0 10px;border-radius:16px;border:1px solid #303030;background:#272727;color:#f1f1f1;font-size:13px;font-weight:500;outline:none;max-width:200px}
+.msg{padding:12px 14px;border-radius:12px;background:#17142a;border:1px solid #3b3568;color:#d4ceff;font-size:14px;margin-bottom:16px;line-height:1.45}
+.msg.error{background:#1c1016;border-color:#47202b;color:#f0b4bf}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(154px,1fr));gap:20px 14px}
+.empty{grid-column:1/-1;padding:40px 10px;text-align:center;color:#aaa;line-height:1.6}
+.cardwrap{position:relative;min-width:0}
+.card{display:flex;flex-direction:column;text-align:left;background:none;border:none;padding:0;color:inherit;cursor:pointer;min-width:0;width:100%;font:inherit}
+.thumb{position:relative;aspect-ratio:2/3;border-radius:10px;overflow:hidden;background:#181818}
+.card .thumb img{display:block;width:100%;height:100%;object-fit:cover}
+.card:active .thumb img{transform:scale(.985)}
+.thumb.noimg{background:linear-gradient(135deg,#1d1a33,#121318);display:flex;align-items:center;justify-content:center;color:#5b5580;font-weight:700;font-size:22px;letter-spacing:1px}
+.badge{position:absolute;left:6px;bottom:6px;background:rgba(0,0,0,.8);color:#fff;font-size:11px;font-weight:600;padding:2px 6px;border-radius:4px;line-height:1.3}
+.cardq{position:absolute;top:6px;right:6px;width:34px;height:34px;border-radius:50%;border:none;background:rgba(0,0,0,.7);color:#fff;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;z-index:2}
+.cardq .ic{width:19px;height:19px}
+.cardq.on{background:#8b7cff;color:#101114}
+.cbody{padding:8px 2px 0}
+.ctitle{font-size:13px;font-weight:500;line-height:1.35;color:#f1f1f1;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.csub{margin-top:3px;font-size:11px;color:#aaa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.more{display:flex;justify-content:center;padding:24px 0 0}
+.footer{margin-top:36px;text-align:center;color:#666;font-size:12px;line-height:1.6}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:36px;padding:0 16px;border-radius:18px;border:none;background:#272727;color:#f1f1f1;font-size:14px;font-weight:500;cursor:pointer;white-space:nowrap;text-decoration:none}
+.btn:active{background:#3f3f3f}
+.btn:disabled{opacity:.5;cursor:default}
+.btn.accent{background:#6b5ce7;color:#fff}
+.btn.accent:active{background:#5849cf}
+.btn .ic{width:20px;height:20px}
+.panel{margin:0 0 16px;padding:16px;background:#181818;border:1px solid #303030;border-radius:12px}
+.panel h2{margin:0 0 8px;font-size:18px;color:#f1f1f1}
+.panel .sub{color:#aaa;font-size:13px;line-height:1.5}
+
+/* details */
+.details{display:grid;grid-template-columns:200px minmax(0,1fr);gap:24px;align-items:start}
+@media (max-width:720px){.details{grid-template-columns:130px minmax(0,1fr);gap:14px}}
+.dback{background:#000;border-radius:12px;overflow:hidden}
+.dback img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:#181818}
+.dback .noimg{aspect-ratio:2/3;display:flex;align-items:center;justify-content:center;color:#5b5580;font-size:34px;font-weight:700;background:linear-gradient(135deg,#1d1a33,#121318)}
+.dtitle{font-size:26px;font-weight:700;line-height:1.25;margin-bottom:8px;word-break:break-word}
+@media (max-width:720px){.dtitle{font-size:20px}}
+.dmeta{display:flex;flex-wrap:wrap;gap:6px 12px;color:#bbb;font-size:13px;margin-bottom:12px;align-items:center}
+.dmeta .rating{color:#ffd166;font-weight:700}
+.genres{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.genre{font-size:11px;font-weight:600;padding:3px 9px;border-radius:12px;background:#272727;color:#ccc}
+.ddesc{color:#ccc;font-size:14px;line-height:1.55;margin-bottom:14px;white-space:pre-line}
+.dcredits{color:#999;font-size:12px;line-height:1.55;margin-bottom:14px}
+.dactions{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:6px}
+.ephead{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:22px 0 10px}
+.ephead h3{font-size:18px;font-weight:700}
+.ephead select{height:34px;padding:0 10px;border-radius:17px;border:1px solid #303030;background:#272727;color:#f1f1f1;font-size:13px;outline:none}
+.eprow{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid #303030}
+.eprow:first-of-type{border-top:none}
+.epthumb{width:132px;flex:none;aspect-ratio:16/9;border-radius:8px;overflow:hidden;background:#111}
+.epthumb img{display:block;width:100%;height:100%;object-fit:cover}
+.eprow .txt{flex:1;min-width:0}
+.eprow .txt b{display:block;font-weight:600;color:#f1f1f1;line-height:1.35}
+.eprow .txt small{display:block;color:#aaa;line-height:1.45;margin-top:3px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.eprow .btn{height:32px;padding:0 13px;font-size:13px;flex:none}
+@media (max-width:560px){.epthumb{display:none}}
+.streamhead{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin:20px 0 10px}
+.streamhead h3{font-size:18px;font-weight:700}
+.streamlist{display:flex;flex-direction:column;gap:8px}
+.streamrow{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;border:1px solid #303030;border-radius:12px;background:#181818;min-width:0}
+.streamrow.ext{border-color:#3b3568}
+.streaminfo{flex:1;min-width:0}
+.streamtitle{font-size:14px;font-weight:600;color:#f1f1f1;line-height:1.4;white-space:pre-line;word-break:break-word}
+.streamsub{font-size:12px;color:#aaa;margin-top:4px;line-height:1.45;white-space:pre-line;word-break:break-word}
+.streamaddon{font-size:11px;font-weight:700;color:#b7aeff;text-transform:uppercase;letter-spacing:.4px;margin-bottom:4px}
+.streamnote{font-size:12px;color:#f0b4bf;margin-top:5px;line-height:1.4}
+.streamnote.ok{color:#9fd8c5}
+.streamrow .btn{height:34px;padding:0 14px;font-size:13px;flex:none}
+
+/* add-ons */
+.addonrow{display:flex;align-items:flex-start;gap:12px;padding:14px 0;border-top:1px solid #303030}
+.addonrow:first-of-type{border-top:none}
+.addonlogo{width:44px;height:44px;border-radius:10px;background:#272727;flex:none;display:flex;align-items:center;justify-content:center;overflow:hidden;font-weight:700;color:#b7aeff}
+.addonlogo img{width:100%;height:100%;object-fit:contain;background:#111}
+.addoninfo{flex:1;min-width:0}
+.addoninfo b{font-size:15px;color:#f1f1f1}
+.addoninfo .ver{font-size:11px;color:#888;margin-left:6px;font-weight:400}
+.addoninfo p{font-size:12px;color:#aaa;line-height:1.5;margin-top:4px}
+.tagrow{display:flex;flex-wrap:wrap;gap:5px;margin-top:7px}
+.tag{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.4px;padding:3px 7px;border-radius:5px;background:#272727;color:#bbb}
+.tag.builtin{background:#173b32;color:#9fd8c5}
+.tag.user{background:#221d45;color:#b7aeff}
+.tag.err{background:#3a1c24;color:#f0b4bf}
+.addonform{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.addonform input{flex:1;min-width:220px;height:40px;padding:0 14px;border-radius:20px;border:1px solid #303030;background:#121212;color:#f1f1f1;font-size:14px;outline:none}
+.addonform input:focus{border-color:#8b7cff}
+.addonform .btn{height:40px;border-radius:20px}
+.localgrid{display:flex;flex-direction:column;gap:8px}
+.localrow{display:flex;align-items:center;gap:12px;padding:8px;border-radius:10px;border:none;background:#181818;color:inherit;cursor:pointer;text-align:left;font:inherit;width:100%}
+.localrow:active{background:#252525}
+.localthumb{width:54px;height:80px;border-radius:6px;overflow:hidden;background:#111;flex:none}
+.localthumb img{display:block;width:100%;height:100%;object-fit:cover}
+.localinfo{flex:1;min-width:0}
+.localinfo b{display:block;font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.localinfo small{display:block;color:#aaa;font-size:12px;margin-top:3px}
+.localrow .btn{height:30px;padding:0 12px;font-size:12px;flex:none}
+
+/* watch */
+.watch{display:grid;grid-template-columns:minmax(0,1fr);gap:24px}
+@media (min-width:1120px){.watch:not(.noside){grid-template-columns:minmax(0,1fr) 340px}}
+.player{position:relative;width:100%;aspect-ratio:16/9;max-height:74vh;background:#000;border-radius:12px;overflow:hidden;display:flex;align-items:center;justify-content:center}
+.player canvas{display:block;width:100%;height:100%;object-fit:contain;background:#000}
+.player:fullscreen,.player:-webkit-full-screen{aspect-ratio:auto;max-height:none;width:100vw;height:100vh;border-radius:0}
+.overlay{position:absolute;inset:0;z-index:3;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:20px 20px 88px;text-align:center;background:rgba(0,0,0,.72);color:#f1f1f1;font-size:15px;line-height:1.45}
+.spinner{width:44px;height:44px;border-radius:50%;border:4px solid rgba(255,255,255,.2);border-top-color:#8b7cff;animation:spin .85s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.hud{position:absolute;top:10px;right:12px;z-index:2;display:flex;gap:10px;align-items:center;font-size:12px;font-weight:600;color:rgba(255,255,255,.9);text-shadow:0 1px 3px rgba(0,0,0,.9);pointer-events:none;background:rgba(0,0,0,.4);padding:3px 8px;border-radius:6px}
+#overlayText{white-space:pre-line}
+.overlay .btn{min-width:132px}
+.pcontrols{position:absolute;left:0;right:0;bottom:0;z-index:4;background:linear-gradient(to top,rgba(0,0,0,.88) 0,rgba(0,0,0,.5) 55%,transparent 100%);padding-top:26px}
+.pbar{position:relative;height:4px;background:rgba(255,255,255,.28);margin:0 12px 2px;border-radius:3px;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none}
+.pbar::before{content:'';position:absolute;left:-12px;right:-12px;top:-16px;bottom:-16px}
+.pfill{height:100%;width:0;background:#8b7cff;border-radius:3px;transition:width .25s linear;pointer-events:none}
+.pbar.drag .pfill{transition:none}
+.pthumb{position:absolute;top:50%;left:0;width:12px;height:12px;margin:-6px 0 0 -6px;border-radius:50%;background:#8b7cff;box-shadow:0 0 0 2px rgba(0,0,0,.35);pointer-events:none;opacity:.9;transition:transform .12s ease}
+.pbar.drag .pthumb{transform:scale(1.45);opacity:1}
+.prow{display:flex;align-items:center;gap:2px;height:48px;padding:0 8px 4px}
+.pbtn{min-width:40px;height:40px;padding:0 8px;border:none;border-radius:20px;background:transparent;color:#fff;display:inline-flex;align-items:center;justify-content:center;gap:4px;cursor:pointer;font:inherit;font-size:12px;font-weight:600;white-space:nowrap}
+.pbtn .ic{width:24px;height:24px}
+.pbtn:active{background:rgba(255,255,255,.16)}
+.pbtn .i-off{display:none}
+.pbtn.on .i-on{display:none}
+.pbtn.on .i-off{display:inline-flex}
+.ptime{font-size:13px;font-weight:500;color:#fff;margin-left:6px;font-variant-numeric:tabular-nums;white-space:nowrap;text-shadow:0 1px 2px #000}
+.ptime.live{color:#ff6b6b;font-weight:700}
+.spacer{flex:1}
+.volwrap{display:flex;align-items:center;gap:2px}
+#vol{width:84px;height:24px;accent-color:#fff;cursor:pointer}
+.pselect{display:inline-flex;align-items:center;gap:4px;height:40px;padding:0 10px;border-radius:20px;cursor:pointer}
+.pselect:active{background:rgba(255,255,255,.16)}
+.pselect select{background:transparent;border:none;color:#fff;font-size:12px;font-weight:600;padding:0;cursor:pointer;outline:none;-webkit-appearance:none;appearance:none}
+.pselect select option{background:#212121;color:#f1f1f1}
+.pselect .caret{width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid rgba(255,255,255,.9);flex:none}
+.wtitle{font-size:20px;font-weight:700;line-height:1.35;margin:14px 0 10px;color:#f1f1f1;word-break:break-word}
+.wmeta{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+.wchan{display:flex;align-items:center;gap:12px;min-width:0}
+.avatar{width:40px;height:40px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:600;font-size:17px;background:#2c2848;flex:none;overflow:hidden}
+.avatar img{display:block;width:100%;height:100%;object-fit:cover}
+.wchinfo{min-width:0}
+.wchname{font-size:14px;font-weight:600;color:#f1f1f1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:360px}
+.wchsub{font-size:12px;color:#aaa;line-height:1.4}
+.wactions{display:flex;flex-wrap:wrap;gap:8px}
+.pill{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 14px;border-radius:18px;border:none;background:#272727;color:#f1f1f1;font-size:14px;font-weight:500;cursor:pointer;white-space:nowrap;text-decoration:none;font-family:inherit}
+.pill .ic{width:20px;height:20px}
+.pill:active{background:#3f3f3f}
+.pill.on{background:#221d45;color:#c9c3ff}
+.soundbtn{margin-top:12px}
+.pstatus{display:inline-block;font-size:12px;color:#aaa;min-height:1.1em;line-height:1.4}
+.watch-side{min-width:0}
+.uphead{font-size:16px;font-weight:700;margin:2px 0 12px;color:#f1f1f1}
+.uplist{display:flex;flex-direction:column;gap:8px}
+.upitem{display:flex;gap:10px;align-items:center;width:100%;padding:8px;border:none;border-radius:10px;background:#181818;color:inherit;cursor:pointer;text-align:left;font:inherit;min-width:0}
+.upitem:active{background:#252525}
+.upitem.cur{outline:1px solid #6b5ce7}
+.upthumb{flex:none;width:52px;height:76px;border-radius:6px;overflow:hidden;background:#111}
+.upthumb img{display:block;width:100%;height:100%;object-fit:cover}
+.uptext{min-width:0;flex:1}
+.uptitle{font-size:13px;font-weight:600;line-height:1.3;color:#f1f1f1;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.upmeta{margin-top:4px;font-size:11px;color:#aaa;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:120;background:#f1f1f1;color:#0f0f0f;font-size:14px;font-weight:500;padding:10px 18px;border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.5);max-width:90vw;text-align:center;word-break:break-word}
+@media (max-width:720px){
+  .masthead{height:auto;flex-wrap:wrap;padding:8px 10px;row-gap:8px}
+  .searchwrap{order:3;flex:1 0 100%}
+  .searchform{max-width:none}
+  .brand small{display:none}
+  .mhstatus{max-width:120px}
+  .sidebar{top:104px}
+  body.nav-open .scrim{top:104px}
+  .main{padding:12px 12px 40px}
+  .grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:16px 10px}
+  .wtitle{font-size:18px}
+  .listhead h2{font-size:18px}
+}
+@media (max-width:560px){
+  .prow{flex-wrap:wrap;height:auto;padding:2px 6px 4px;row-gap:0}
+  .prow .spacer{display:none}
+  .pbtn{min-width:36px;height:36px;padding:0 6px}
+  .pbtn .ic{width:22px;height:22px}
+  .ptime{font-size:12px;margin-left:2px}
+  #vol{width:52px}
+  .pselect{margin-left:auto;padding:0 4px 0 8px;height:36px}
+  .pselect select{font-size:11px}
+  .pcontrols{padding-top:22px}
+  .overlay{padding-bottom:104px}
+  .pill{padding:0 11px;font-size:13px}
+  .gamepad-note{display:none}
+}
+</style>
+</head>
+<body>
+<header class="masthead" id="masthead">
+  <div class="mh-left">
+    <button class="iconbtn" id="menuBtn" type="button" title="Menu" aria-label="Menu"><span class="ic" data-icon="menu"></span></button>
+    <a class="brand" id="brandLink" href="/stremio/"><span class="tvmark"><span class="ic" data-icon="movies"></span></span><span class="brandword">STREMIO</span><small>Tesla Video Drive</small></a>
+  </div>
+  <div class="searchwrap">
+    <form class="searchform" id="searchForm" role="search">
+      <div class="sbox">
+        <input id="search" type="search" placeholder="Search movies and series" autocomplete="off" enterkeyhint="search" aria-label="Search movies and series">
+        <button type="button" class="clearbtn" id="clearBtn" title="Clear" aria-label="Clear search" hidden><span class="ic" data-icon="close"></span></button>
+      </div>
+      <button type="submit" class="searchbtn" title="Search" aria-label="Search"><span class="ic" data-icon="search"></span></button>
+    </form>
+  </div>
+  <div class="mh-right">
+    <span class="mhstatus" id="addonStatus">Loading add-ons…</span>
+    <a class="iconbtn" href="/" title="Tesla Video Drive home" aria-label="Tesla Video Drive home"><span class="ic" data-icon="home"></span></a>
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="sidebar" id="sidebar">
+    <nav class="sidenav">
+      <button class="navitem active" id="navMovies" type="button"><span class="ic" data-icon="movies"></span><span class="lbl">Movies</span></button>
+      <button class="navitem" id="navSeries" type="button"><span class="ic" data-icon="subscriptions"></span><span class="lbl">Series</span></button>
+      <hr class="navhr">
+      <div class="navsec">Library</div>
+      <button class="navitem" id="navFav" type="button"><span class="ic" data-icon="bookmark"></span><span class="lbl">Favorites</span></button>
+      <button class="navitem" id="navRecent" type="button"><span class="ic" data-icon="clock"></span><span class="lbl">Recently watched</span></button>
+      <hr class="navhr">
+      <div class="navsec">Add-ons</div>
+      <button class="navitem" id="navAddons" type="button"><span class="ic" data-icon="settings"></span><span class="lbl">Manage add-ons</span></button>
+      <hr class="navhr">
+      <div class="sidefoot">Research project — watching video while driving is dangerous and illegal in most jurisdictions. Park before watching. Use only add-ons and streams you are authorized to access.</div>
+    </nav>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <main class="main">
+    <section id="catalogView">
+      <div class="chips" id="catalogChips"></div>
+      <div class="listhead">
+        <h2 id="listTitle">Movies</h2>
+        <span class="meta" id="listMeta"></span>
+        <select id="genreSelect" aria-label="Filter by genre" hidden><option value="">All genres</option></select>
+      </div>
+      <div class="msg" id="notice" hidden></div>
+      <div class="grid" id="grid"></div>
+      <div class="more"><button class="btn" id="moreBtn" type="button" hidden>Show more</button></div>
+      <div class="footer">Add-ons are queried server-side by this hub. Only connect add-ons and streams you are authorized to use. DRM-protected services are not supported by the canvas player.</div>
+    </section>
+
+    <section id="detailsView" hidden>
+      <div class="listhead">
+        <button class="btn" id="detailsBackBtn" type="button"><span class="ic" data-icon="arrowBack"></span>Back</button>
+      </div>
+      <div class="msg" id="detailsNotice" hidden></div>
+      <div id="detailsBody"></div>
+      <div id="streamSection" hidden></div>
+      <div class="footer">Streams are supplied by your configured add-ons. Direct HTTP(S)/HLS links play through the canvas pipeline; torrent hashes require a debrid or proxy add-on that returns a direct URL.</div>
+    </section>
+
+    <section id="addonsView" hidden>
+      <div class="chips"></div>
+      <div class="listhead">
+        <h2>Add-ons</h2>
+        <span class="meta" id="addonsMeta"></span>
+      </div>
+      <div class="msg" id="addonsNotice" hidden></div>
+      <div class="panel">
+        <h2>Add an add-on</h2>
+        <div class="sub">Paste a public add-on manifest URL or a <code>stremio://</code> install link. The URL is saved on the server and never sent back to this page. Localhost and private network hosts are blocked unless the server operator explicitly enables them.</div>
+        <form class="addonform" id="addonForm">
+          <input id="addonUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/manifest.json or stremio://…" aria-label="Add-on URL">
+          <button class="btn accent" id="addonAddBtn" type="submit">Add add-on</button>
+        </form>
+        <div class="sub" style="margin-top:10px">Cinemeta is built in for catalogs and metadata. To play debrid or other sources, configure an add-on that returns direct HTTP(S) stream URLs. Torrent-only add-ons will list streams as unavailable because this hub does not implement peer-to-peer streaming.</div>
+      </div>
+      <div class="panel" id="addonListPanel">
+        <h2>Configured add-ons</h2>
+        <div id="addonList"></div>
+      </div>
+      <div class="footer">Add-on manifests are fetched by the server. Stream URLs are validated and only exposed to the player through short-lived opaque tokens.</div>
+    </section>
+
+    <section id="localView" hidden>
+      <div class="chips"></div>
+      <div class="listhead">
+        <h2 id="localTitle">Favorites</h2>
+        <span class="meta" id="localMeta"></span>
+      </div>
+      <div id="localList" class="localgrid"></div>
+      <div class="footer">Favorites and history are stored only in this browser.</div>
+    </section>
+
+    <section id="playerView" hidden>
+      <div class="watch" id="watchGrid">
+        <div class="watch-main">
+          <div class="player" id="playerBox">
+            <canvas id="canvas" width="1280" height="720"></canvas>
+            <div class="hud" id="hud">VOD</div>
+            <div class="overlay" id="overlay">
+              <div class="spinner" id="spinner"></div>
+              <div id="overlayText">Starting…</div>
+              <button class="btn accent" id="retryBtn" type="button" hidden>Retry</button>
+              <button class="btn" id="browseBtn" type="button" hidden>Back to streams</button>
+            </div>
+            <div class="pcontrols">
+              <div class="pbar" id="pBar" role="slider" tabindex="0" aria-label="Seek" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden><div class="pfill" id="pFill"></div><div class="pthumb" id="pThumb"></div></div>
+              <div class="prow">
+                <button class="pbtn" id="backBtn" type="button" title="Back to streams" aria-label="Back to streams"><span class="ic" data-icon="arrowBack"></span></button>
+                <button class="pbtn" id="playBtn" type="button" title="Pause" aria-label="Pause"><span class="ic i-on" data-icon="pause"></span><span class="ic i-off" data-icon="play"></span></button>
+                <button class="pbtn" id="back10Btn" type="button" title="Back 10 seconds" aria-label="Back 10 seconds"><span class="ic" data-icon="replay10"></span></button>
+                <button class="pbtn" id="fwd10Btn" type="button" title="Forward 10 seconds" aria-label="Forward 10 seconds"><span class="ic" data-icon="forward10"></span></button>
+                <button class="pbtn" id="restartBtn" type="button" title="Restart from the beginning" aria-label="Restart from the beginning"><span class="ic" data-icon="replay"></span></button>
+                <span class="ptime" id="pTime">0:00</span>
+                <span class="spacer"></span>
+                <span class="volwrap">
+                  <button class="pbtn" id="muteBtn" type="button" title="Mute" aria-label="Mute"><span class="ic i-on" data-icon="volumeUp"></span><span class="ic i-off" data-icon="volumeOff"></span></button>
+                  <input type="range" id="vol" min="0" max="100" value="90" aria-label="Volume">
+                </span>
+                <label class="pselect" title="Quality"><select id="quality" aria-label="Quality">
+                  <option value="360">360p</option>
+                  <option value="480">480p</option>
+                  <option value="720" selected>720p</option>
+                  <option value="1080">1080p</option>
+                </select><span class="caret"></span></label>
+                <button class="pbtn" id="codecBtn" type="button" title="Video codec: H.264" aria-label="Video codec">H.264</button>
+                <button class="pbtn" id="fsBtn" type="button" title="Fullscreen" aria-label="Fullscreen"><span class="ic i-on" data-icon="fullscreen"></span><span class="ic i-off" data-icon="fullscreenExit"></span></button>
+              </div>
+            </div>
+          </div>
+          <h2 class="wtitle" id="playerTitle"></h2>
+          <div class="wmeta">
+            <div class="wchan">
+              <div class="avatar" id="playerAvatar">S</div>
+              <div class="wchinfo">
+                <div class="wchname" id="playerChannel"></div>
+                <div class="wchsub"><span id="playerMeta"></span> <span class="pstatus" id="playerStatus"></span></div>
+              </div>
+            </div>
+            <div class="wactions">
+              <button class="pill" id="playerFav" type="button" title="Toggle favorite"><span class="ic" data-icon="bookmark"></span><span id="favLbl">Favorite</span></button>
+              <button class="pill" id="playerStreamsBtn" type="button"><span class="ic" data-icon="guide"></span><span>Streams</span></button>
+            </div>
+          </div>
+          <button class="btn accent soundbtn" id="soundBtn" type="button" hidden><span class="ic" data-icon="volumeUp"></span> Tap to enable sound</button>
+        </div>
+        <aside class="watch-side" id="watchSide" hidden>
+          <div class="uphead">More streams</div>
+          <div class="uplist" id="otherStreams"></div>
+        </aside>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+<script src="/shared/media-core.js?v=20261231"></script>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+
+  // ---------- icons (static SVG paths) ----------
+  var ICONS = {
+    menu: 'M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z',
+    search: 'M15.5 14h-.79l-.28-.27C15.41 12.59 16 11.11 16 9.5 16 5.91 13.09 3 9.5 3S3 5.91 3 9.5 5.91 16 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z',
+    close: 'M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z',
+    movies: 'M18 3v2h-2V3H8v2H6V3H4v18h2v-2h2v2h8v-2h2v2h2V3h-2zM8 17H6v-2h2v2zm0-4H6v-2h2v2zm0-4H6V7h2v2zm10 8h-2v-2h2v2zm0-4h-2v-2h2v2zm0-4h-2V7h2v2z',
+    subscriptions: 'M20 8H4V6h16v2zm-2-6H6v2h12V2zm4 10v8c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2v-8c0-1.1.9-2 2-2h16c1.1 0 2 .9 2 2zm-6 4l-6-3.75v7.5L16 16z',
+    bookmark: 'M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z',
+    clock: 'M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z',
+    home: 'M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z',
+    arrowBack: 'M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z',
+    replay: 'M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z',
+    pause: 'M6 19h4V5H6v14zm8-14v14h4V5h-4z',
+    play: 'M8 5v14l11-7z',
+    replay10: 'M11.99 5V1l-5 5 5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6h-2c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8.01-8zM10.89 16h-.85v-3.26l-1.01.31v-.69l1.77-.63h.09V16zm3.86-4.5c0 .32-.03.6-.1.82s-.17.42-.29.57-.28.26-.45.33-.37.1-.59.1-.41-.03-.59-.1-.33-.18-.46-.33-.23-.34-.3-.57-.11-.5-.11-.82V13.5c0-.32.03-.6.1-.82s.17-.42.29-.57.28-.26.45-.33.37-.1.59-.1.41.03.59.1c.18.07.33.18.46.33s.23.34.3.57.11.5.11.82V14.24zm-.85-.86c0-.19-.01-.35-.04-.48s-.07-.23-.12-.31-.11-.14-.19-.17-.16-.05-.25-.05-.18.02-.25.05-.14.09-.19.17-.09.18-.12.31-.04.29-.04.48v.97c0 .19.01.35.04.48s.07.24.12.32.11.14.19.17.16.05.25.05.18-.02.25-.05.14-.09.19-.17.09-.19.11-.32.04-.29.04-.48v-.97z',
+    forward10: 'M18 13c0 3.31-2.69 6-6 6s-6-2.69-6-6 2.69-6 6-6v4l5-5-5-5v4c-4.42 0-8 3.58-8 8s3.58 8 8 8 8-3.58 8-8h-2zM10.86 15.94v-4.27h-.09L9 12.3v.69l1.01-.31v4.26h.85zm1.39-2.5v.74c0 1.9 1.31 1.82 1.44 1.82.14 0 1.44.09 1.44-1.82v-.74c0-1.9-1.31-1.82-1.44-1.82-.13 0-1.43-.09-1.44 1.82zm2.04-.12v.97c0 .77-.21 1.03-.59 1.03-.38 0-.6-.26-.6-1.03v-.97c0-.75.22-1.01.59-1.01.38-.01.6.26.6 1.01z',
+    volumeUp: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
+    volumeOff: 'M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z',
+    settings: 'M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z',
+    guide: 'M3 3h8v8H3V3zm10 0h8v8h-8V3zM3 13h8v8H3v-8zm10 0h8v8h-8v-8z',
+    fullscreen: 'M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z',
+    fullscreenExit: 'M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z'
+  };
+  function renderIcons() {
+    var nodes = document.querySelectorAll('[data-icon]');
+    for (var i = 0; i < nodes.length; i++) {
+      var name = nodes[i].getAttribute('data-icon');
+      var path = ICONS[name];
+      if (!path) continue;
+      nodes[i].innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + path + '"/></svg>';
+      nodes[i].removeAttribute('data-icon');
+    }
+  }
+  function iconHtml(name) {
+    return '<span class="ic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + (ICONS[name] || ICONS.movies) + '"/></svg></span>';
+  }
+
+  // ---------- helpers ----------
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+  function toggleClass(n, cls, on) { if (on) n.classList.add(cls); else n.classList.remove(cls); }
+  function lsGet(k, d) { try { var v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  function readList(key) {
+    try { var a = JSON.parse(localStorage.getItem(key) || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  }
+  function writeList(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {} }
+  function fmtDur(s) {
+    s = Math.max(0, Math.round(s || 0));
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    return (h > 0 ? h + ':' : '') + (h > 0 && m < 10 ? '0' : '') + m + ':' + (sec < 10 ? '0' : '') + sec;
+  }
+  function json(url, options) {
+    return fetch(url, options || {}).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) { var e = new Error(d.error || ('Request failed (' + r.status + ')')); e.status = r.status; throw e; }
+        return d;
+      });
+    });
+  }
+  function isLiveType(type) { return type !== 'movie' && type !== 'series'; }
+  function typeLabel(type) {
+    if (type === 'movie') return 'Movie';
+    if (type === 'series') return 'Series';
+    if (type === 'tv' || type === 'live' || type === 'channel') return 'Live';
+    return type ? String(type) : 'Title';
+  }
+  function yearOf(item) {
+    var info = item && (item.releaseInfo || item.released || item.year) ? String(item.releaseInfo || item.released || item.year) : '';
+    var m = /\b(19|20)\d{2}\b/.exec(info);
+    return m ? m[0] : info.slice(0, 12);
+  }
+  // ---------- state ----------
+  var state = {
+    addons: [], catalogs: [], addonsLoaded: false,
+    view: 'list', returnView: 'list', type: 'movie',
+    catalogKey: '', genre: '', q: '',
+    items: [], skip: 0, hasMore: false, req: 0,
+    detailsReq: 0, detailsItem: null, detailsMeta: null, detailsVideo: null, season: null,
+    streamsFor: null, streams: [], streamsBusy: false, streamsReq: 0, streamsError: '',
+    streamsAddonsQueried: 0, streamsErrors: [], streamsTruncated: false,
+    addonsMeta: ''
+  };
+  var current = null, mediaToken = '', player = null, watch = null, fpsCount = 0, lastFps = 0, reconnectTimer = null, reconnectAttempt = 0, playSeq = 0;
+  var paused = null, playOffset = 0;
+  var quality = $('quality'), vol = $('vol'), muted = false;
+  var formatCodec = lsGet('stremio_format', 'h264');
+  if (['h264', 'h265'].indexOf(formatCodec) < 0) formatCodec = 'h264';
+  function setCodecLabel() {
+    var btn = $('codecBtn');
+    btn.textContent = formatCodec === 'h265' ? 'H.265' : 'H.264';
+    var other = formatCodec === 'h265' ? 'H.264' : 'H.265';
+    btn.title = 'Video codec: ' + (formatCodec === 'h265' ? 'H.265' : 'H.264') + ' \u2014 tap to switch to ' + other + (formatCodec === 'h265' ? '' : ' (lower bandwidth; falls back to H.264 if unsupported)');
+  }
+  setCodecLabel();
+  var playerBox = $('playerBox');
+  var pBar = $('pBar'), pThumb = $('pThumb');
+  var scrub = { active: false, pointerId: null, ratio: 0 };
+  var lastClock = '', lastPct = -1;
+  var LS_FAV = 'stremio_favorites', LS_RECENT = 'stremio_recent';
+
+  // ---------- notices / overlay / toast ----------
+  function setNotice(id, text, error) {
+    var n = $(id);
+    if (!n) return;
+    n.textContent = text || '';
+    n.hidden = !text;
+    n.className = 'msg' + (error ? ' error' : '');
+  }
+  function setOverlay(text, busy, retry) {
+    $('overlay').hidden = !text;
+    $('spinner').hidden = !busy;
+    $('overlayText').textContent = text || '';
+    $('retryBtn').hidden = !retry;
+    $('browseBtn').hidden = !retry;
+    $('retryBtn').onclick = retry || null;
+    $('browseBtn').onclick = function () { showDetailsAgain(); };
+  }
+  var toastTimer = null;
+  function toast(msg) {
+    var t = $('toast');
+    t.textContent = msg;
+    t.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, 2400);
+  }
+
+  // ---------- favorites / recent ----------
+  function localKey(item) { return item.type + ':' + String(item.id); }
+  function favorites() { return readList(LS_FAV); }
+  function isFavorite(item) { return !!item && favorites().some(function (x) { return localKey(x) === localKey(item); }); }
+  function toggleFavorite(item) {
+    if (!item) return;
+    var list = favorites();
+    var exists = list.some(function (x) { return localKey(x) === localKey(item); });
+    list = exists ? list.filter(function (x) { return localKey(x) !== localKey(item); }) : [item].concat(list);
+    writeList(LS_FAV, list.slice(0, 300));
+    if (state.view === 'list' || state.view === 'search') renderCards(state.items);
+    if (state.view === 'favorites' || state.view === 'recent') renderLocal(state.view);
+    if (state.view === 'details' && state.detailsItem) renderDetails();
+    if (current) renderPlayerFavorite();
+    toast(exists ? 'Removed from favorites' : 'Added to favorites');
+  }
+  function rememberRecent(item) {
+    var entry = {
+      id: item.metaId || item.id, type: item.type, name: item.name || 'Untitled',
+      poster: item.poster || '', releaseInfo: item.releaseInfo || '', imdbRating: item.imdbRating || ''
+    };
+    var list = [entry].concat(readList(LS_RECENT).filter(function (x) { return localKey(x) !== localKey(entry); }));
+    writeList(LS_RECENT, list.slice(0, 80));
+  }
+
+  // ---------- navigation chrome ----------
+  function setActiveNav(id) {
+    ['navMovies', 'navSeries', 'navFav', 'navRecent', 'navAddons'].forEach(function (x) { $(x).classList.remove('active'); });
+    if (id) $(id).classList.add('active');
+  }
+  function closeDrawer() { document.body.classList.remove('nav-open'); }
+  function hideAllViews() {
+    $('catalogView').hidden = true;
+    $('detailsView').hidden = true;
+    $('addonsView').hidden = true;
+    $('localView').hidden = true;
+    $('playerView').hidden = true;
+  }
+
+  // ---------- add-ons ----------
+  function flattenCatalogs(addons) {
+    var out = [];
+    (addons || []).forEach(function (a) {
+      (a.catalogs || []).forEach(function (c) {
+        out.push({
+          key: c.key, addonKey: a.key, addonName: a.name || c.addonName || 'Add-on',
+          type: c.type, id: c.id, name: c.name || c.id,
+          genres: c.genres || [], extraSupported: c.extraSupported || [], extraRequired: c.extraRequired || [],
+          supportsSearch: !!c.supportsSearch, supportsSkip: !!c.supportsSkip
+        });
+      });
+    });
+    return out;
+  }
+  function loadAddons() {
+    return json('/api/stremio/addons').then(function (d) {
+      state.addons = Array.isArray(d.addons) ? d.addons : [];
+      state.catalogs = flattenCatalogs(state.addons);
+      state.addonsLoaded = true;
+      var ok = state.addons.filter(function (a) { return !a.error; }).length;
+      $('addonStatus').textContent = ok + ' add-on' + (ok === 1 ? '' : 's') + ' connected';
+      if (!$('addonsView').hidden) renderAddons();
+      return state.addons;
+    }).catch(function (e) {
+      state.addonsLoaded = false;
+      $('addonStatus').textContent = 'Add-ons unavailable';
+      if (!$('addonsView').hidden) renderAddons(e.message);
+      throw e;
+    });
+  }
+  function renderAddons(loadError) {
+    var list = $('addonList');
+    list.innerHTML = '';
+    $('addonsMeta').textContent = state.addons.length + ' configured';
+    setNotice('addonsNotice', loadError || '', true);
+    if (!state.addons.length) {
+      list.appendChild(el('div', 'sub', 'No add-ons are configured. Set STREMIO_ADDONS on the server or add one above.'));
+      return;
+    }
+    state.addons.forEach(function (a) {
+      var row = el('div', 'addonrow');
+      var logo = el('div', 'addonlogo', (a.name || '?').charAt(0).toUpperCase());
+      if (a.logo) {
+        var img = document.createElement('img');
+        img.alt = ''; img.referrerPolicy = 'no-referrer';
+        img.onerror = function () { img.remove(); logo.textContent = (a.name || '?').charAt(0).toUpperCase(); };
+        img.src = a.logo; logo.textContent = ''; logo.appendChild(img);
+      }
+      row.appendChild(logo);
+      var info = el('div', 'addoninfo');
+      var title = el('div');
+      title.appendChild(el('b', null, a.name || 'Unnamed add-on'));
+      if (a.version) title.appendChild(el('span', 'ver', 'v' + a.version));
+      info.appendChild(title);
+      if (a.description) info.appendChild(el('p', null, a.description));
+      if (a.error) info.appendChild(el('p', null, 'Error: ' + a.error));
+      var tags = el('div', 'tagrow');
+      tags.appendChild(el('span', 'tag ' + (a.builtin ? 'builtin' : 'user'), a.builtin ? 'Built-in' : 'User add-on'));
+      if (a.error) tags.appendChild(el('span', 'tag err', 'Unavailable'));
+      (a.resources || []).forEach(function (r) { tags.appendChild(el('span', 'tag', r)); });
+      if ((a.catalogs || []).length) tags.appendChild(el('span', 'tag', a.catalogs.length + ' catalog' + (a.catalogs.length === 1 ? '' : 's')));
+      info.appendChild(tags);
+      row.appendChild(info);
+      if (a.removable) {
+        var remove = el('button', 'btn', 'Remove');
+        remove.type = 'button';
+        remove.onclick = function () { removeAddon(a); };
+        row.appendChild(remove);
+      }
+      list.appendChild(row);
+    });
+  }
+  function removeAddon(addon) {
+    if (!window.confirm('Remove ' + (addon.name || 'this add-on') + '?')) return;
+    setNotice('addonsNotice', '', false);
+    json('/api/stremio/addons?key=' + encodeURIComponent(addon.key), { method: 'DELETE' }).then(function () {
+      toast('Add-on removed');
+      return loadAddons();
+    }).then(function () {
+      renderAddons();
+      if (state.view === 'list') { ensureCatalogForType(true); loadCatalog(false); }
+    }).catch(function (e) { setNotice('addonsNotice', e.message, true); });
+  }
+  function showAddons() {
+    stopPlayer(); current = null;
+    state.view = 'addons'; state.q = '';
+    $('search').value = ''; $('clearBtn').hidden = true;
+    hideAllViews(); $('addonsView').hidden = false;
+    setActiveNav('navAddons'); closeDrawer();
+    setNotice('addonsNotice', '', false);
+    renderAddons();
+    loadAddons().then(function () { renderAddons(); }).catch(function (e) { renderAddons(e.message); });
+  }
+
+  // ---------- catalog ----------
+  function catalogsForType(type) {
+    return state.catalogs.filter(function (c) { return c.type === type; });
+  }
+  function currentCatalog() {
+    var list = catalogsForType(state.type);
+    for (var i = 0; i < list.length; i++) if (list[i].key === state.catalogKey) return list[i];
+    return null;
+  }
+  function ensureCatalogForType(force) {
+    var list = catalogsForType(state.type);
+    var exists = false;
+    for (var i = 0; i < list.length; i++) if (list[i].key === state.catalogKey) { exists = true; break; }
+    if (!exists || force) {
+      var preferred = null;
+      for (var j = 0; j < list.length; j++) {
+        if (list[j].id === 'top' || list[j].id === 'popular') { preferred = list[j]; break; }
+      }
+      state.catalogKey = (preferred || list[0] || {}).key || '';
+      state.genre = '';
+    }
+    var cat = currentCatalog();
+    if (cat && cat.extraRequired.indexOf('genre') >= 0 && !state.genre && cat.genres.length) state.genre = cat.genres[0];
+  }
+  function renderChips() {
+    var wrap = $('catalogChips'); wrap.innerHTML = '';
+    wrap.hidden = state.view !== 'list';
+    if (state.view !== 'list') return;
+    var list = catalogsForType(state.type);
+    if (!list.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    list.forEach(function (c) {
+      var b = el('button', 'chip' + (c.key === state.catalogKey ? ' active' : ''), c.addonName + ' \u00b7 ' + c.name);
+      b.type = 'button';
+      b.onclick = function () {
+        if (state.catalogKey === c.key) return;
+        state.catalogKey = c.key; state.genre = '';
+        var cat = currentCatalog();
+        if (cat && cat.extraRequired.indexOf('genre') >= 0 && !state.genre && cat.genres.length) state.genre = cat.genres[0];
+        loadCatalog(false);
+      };
+      wrap.appendChild(b);
+    });
+  }
+  function renderGenreSelect() {
+    var sel = $('genreSelect'), cat = currentCatalog();
+    var genres = cat && cat.genres ? cat.genres : [];
+    if ((!cat || state.view !== 'list' || !genres.length)) { sel.hidden = true; return; }
+    sel.hidden = false;
+    sel.innerHTML = '';
+    if (cat.extraRequired.indexOf('genre') < 0) {
+      var all = document.createElement('option'); all.value = ''; all.textContent = 'All genres'; sel.appendChild(all);
+    }
+    genres.forEach(function (g) {
+      var opt = document.createElement('option'); opt.value = g; opt.textContent = g; sel.appendChild(opt);
+    });
+    sel.value = state.genre || '';
+  }
+  function cardSub(item) {
+    var bits = [typeLabel(item.type)];
+    var y = yearOf(item);
+    if (y) bits.push(y);
+    if (item.imdbRating) bits.push('\u2605 ' + item.imdbRating);
+    return bits.join(' \u00b7 ');
+  }
+  function makeCard(item) {
+    var wrap = el('div', 'cardwrap');
+    var card = el('button', 'card');
+    card.type = 'button';
+    var thumb = el('div', 'thumb');
+    if (item.poster) {
+      var img = document.createElement('img');
+      img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer';
+      img.onerror = function () { img.remove(); thumb.classList.add('noimg'); thumb.textContent = (item.name || '?').charAt(0).toUpperCase(); };
+      img.src = item.poster; thumb.appendChild(img);
+    } else {
+      thumb.classList.add('noimg'); thumb.textContent = (item.name || '?').charAt(0).toUpperCase();
+    }
+    var y = yearOf(item);
+    if (y) thumb.appendChild(el('span', 'badge', y));
+    card.appendChild(thumb);
+    var body = el('div', 'cbody');
+    body.appendChild(el('div', 'ctitle', item.name || 'Untitled'));
+    body.appendChild(el('div', 'csub', cardSub(item)));
+    card.appendChild(body);
+    card.title = item.name || '';
+    card.onclick = function () { openDetails(item); };
+    wrap.appendChild(card);
+    var fav = el('button', 'cardq' + (isFavorite(item) ? ' on' : ''));
+    fav.type = 'button';
+    fav.innerHTML = iconHtml('bookmark');
+    fav.title = isFavorite(item) ? 'Remove from favorites' : 'Add to favorites';
+    fav.setAttribute('aria-label', fav.title);
+    fav.onclick = function (e) { e.stopPropagation(); toggleFavorite(item); };
+    wrap.appendChild(fav);
+    return wrap;
+  }
+  function renderCards(items) {
+    var grid = $('grid'); grid.innerHTML = '';
+    if (!items || !items.length) {
+      grid.appendChild(el('div', 'empty', 'No titles found. Try another catalog, add a streaming add-on, or search for something else.'));
+      return;
+    }
+    items.forEach(function (item) { grid.appendChild(makeCard(item)); });
+  }
+  function loadCatalog(append) {
+    if (state.view !== 'list') return;
+    var cat = currentCatalog();
+    var req = ++state.req;
+    if (!cat) {
+      state.items = []; state.hasMore = false;
+      $('listTitle').textContent = state.type === 'series' ? 'Series' : 'Movies';
+      $('listMeta').textContent = '';
+      renderChips(); renderGenreSelect(); $('moreBtn').hidden = true;
+      if (!state.addonsLoaded) return;
+      var anyOk = state.addons.some(function (a) { return !a.error; });
+      setNotice('notice', anyOk
+        ? 'No ' + state.type + ' catalogs are available from your add-ons. Open Manage add-ons to add one.'
+        : 'No Stremio add-ons are reachable. Check the server network or add an add-on.', true);
+      renderCards([]);
+      return;
+    }
+    var skip = append ? state.skip : 0;
+    if (!append) { state.items = []; state.skip = 0; state.hasMore = false; }
+    else { $('moreBtn').disabled = true; $('moreBtn').textContent = 'Loading\u2026'; }
+    setNotice('notice', '', false);
+    renderChips(); renderGenreSelect();
+    $('listTitle').textContent = (cat.addonName ? cat.addonName + ' \u00b7 ' : '') + cat.name;
+    if (!append) $('grid').innerHTML = '<div class="empty">Loading catalog\u2026</div>';
+    var params = new URLSearchParams({ addon: cat.addonKey, type: cat.type, id: cat.id, skip: String(skip) });
+    if (state.genre) params.set('genre', state.genre);
+    json('/api/stremio/catalog?' + params.toString()).then(function (d) {
+      if (req !== state.req || state.view !== 'list') return;
+      var metas = d.metas || [];
+      state.items = append ? state.items.concat(metas) : metas;
+      state.skip = typeof d.nextSkip === 'number' ? d.nextSkip : state.items.length;
+      state.hasMore = !!d.hasMore;
+      $('listMeta').textContent = state.items.length + ' titles' + (state.hasMore ? ' loaded' : '');
+      renderCards(state.items);
+      $('moreBtn').hidden = !state.hasMore; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Show more';
+    }).catch(function (e) {
+      if (req !== state.req || state.view !== 'list') return;
+      $('moreBtn').hidden = true; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Show more';
+      setNotice('notice', e.message, true);
+      if (!append) renderCards([]);
+    });
+  }
+  function selectType(type) {
+    stopPlayer(); current = null;
+    state.view = 'list'; state.returnView = 'list'; state.type = type; state.q = ''; state.genre = '';
+    $('search').value = ''; $('clearBtn').hidden = true;
+    closeDrawer(); setActiveNav(type === 'series' ? 'navSeries' : 'navMovies');
+    hideAllViews(); $('catalogView').hidden = false;
+    setNotice('notice', '', false);
+    ensureCatalogForType(false);
+    renderChips();
+    $('moreBtn').hidden = true;
+    if (!state.addonsLoaded) {
+      $('addonStatus').textContent = 'Loading add-ons\u2026';
+      loadAddons().then(function () {
+        if (state.view !== 'list') return;
+        ensureCatalogForType(false);
+        if (!currentCatalog() && state.type === 'movie' && catalogsForType('series').length) { selectType('series'); return; }
+        loadCatalog(false);
+      }).catch(function (e) { if (state.view === 'list') setNotice('notice', e.message, true); });
+      return;
+    }
+    loadCatalog(false);
+  }
+  function loadSearch(q) {
+    stopPlayer(); current = null;
+    var req = ++state.req;
+    state.view = 'search'; state.q = q; state.genre = '';
+    hideAllViews(); $('catalogView').hidden = false;
+    closeDrawer();
+    $('catalogChips').hidden = true; $('genreSelect').hidden = true; $('moreBtn').hidden = true;
+    $('listTitle').textContent = 'Search results';
+    $('listMeta').textContent = '';
+    setNotice('notice', '', false);
+    $('grid').innerHTML = '<div class="empty">Searching configured add-ons\u2026</div>';
+    $('search').value = q; $('clearBtn').hidden = !q;
+    json('/api/stremio/search?q=' + encodeURIComponent(q)).then(function (d) {
+      if (req !== state.req || state.view !== 'search') return;
+      state.items = d.items || [];
+      renderCards(state.items);
+      $('listMeta').textContent = state.items.length + ' titles';
+      if (!d.searchAvailable) setNotice('notice', 'None of your add-ons expose a searchable catalog. Add Cinemeta or another catalog add-on.', true);
+      else if ((d.errors || []).length) setNotice('notice', 'Some add-ons could not be searched: ' + d.errors.map(function (x) { return x.addon + ' (' + x.message + ')'; }).join('; '), true);
+    }).catch(function (e) {
+      if (req !== state.req || state.view !== 'search') return;
+      state.items = [];
+      $('listTitle').textContent = 'Search results';
+      $('listMeta').textContent = '';
+      setNotice('notice', e.message, true);
+      renderCards([]);
+    });
+  }
+
+  // ---------- local library ----------
+  function renderLocal(view) {
+    var items = view === 'favorites' ? favorites() : readList(LS_RECENT);
+    var list = $('localList'); list.innerHTML = '';
+    $('localTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
+    $('localMeta').textContent = items.length + ' items';
+    if (!items.length) {
+      list.appendChild(el('div', 'empty', view === 'favorites' ? 'No favorites yet. Tap the bookmark on any title.' : 'Nothing watched yet. Titles you play will appear here.'));
+      return;
+    }
+    items.forEach(function (it) {
+      var row = el('button', 'localrow'); row.type = 'button';
+      var th = el('div', 'localthumb');
+      if (it.poster) {
+        var img = document.createElement('img'); img.alt = ''; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.src = it.poster; th.appendChild(img);
+      }
+      row.appendChild(th);
+      var info = el('div', 'localinfo');
+      info.appendChild(el('b', null, it.name || 'Untitled'));
+      info.appendChild(el('small', null, cardSub(it)));
+      row.appendChild(info);
+      row.appendChild(el('span', 'btn', 'Open'));
+      row.onclick = function () { openDetails(it); };
+      list.appendChild(row);
+    });
+  }
+  function showLocal(view) {
+    stopPlayer(); current = null;
+    state.view = view; state.q = '';
+    $('search').value = ''; $('clearBtn').hidden = true;
+    hideAllViews(); $('localView').hidden = false;
+    closeDrawer(); setActiveNav(view === 'favorites' ? 'navFav' : 'navRecent');
+    renderLocal(view);
+  }
+
+  // ---------- details / episodes ----------
+  function clipText(value, max) {
+    var s = String(value == null ? '' : value);
+    s = s.replace(/\s+/g, ' ').trim();
+    return s.length > max ? s.slice(0, max - 1) + '\u2026' : s;
+  }
+  function favoriteEntry(item, meta) {
+    var src = Object.assign({}, item || {}, meta || {});
+    return {
+      id: src.id, type: src.type, name: src.name || 'Untitled',
+      poster: src.poster || '', releaseInfo: src.releaseInfo || '', imdbRating: src.imdbRating || ''
+    };
+  }
+  // Series are favorited at series level (not per-episode) so opening a
+  // favorite reopens the show with its episode list.
+  function playerFavoriteTarget() {
+    if (!current) return null;
+    if (current.type === 'series' && state.detailsItem && state.detailsItem.type === 'series' && state.detailsItem.id) {
+      return favoriteEntry(state.detailsItem, state.detailsMeta || {});
+    }
+    return favoriteEntry(current);
+  }
+  function episodeTag(v) {
+    var bits = [];
+    if (v.season != null) bits.push('S' + v.season);
+    if (v.episode != null) bits.push('E' + v.episode);
+    return bits.join(' ');
+  }
+  function openDetails(item) {
+    if (!item || !item.id || !item.type) return;
+    stopPlayer(); current = null;
+    if (state.view !== 'details' && state.view !== 'player') state.returnView = state.view;
+    state.view = 'details';
+    state.detailsItem = {
+      id: item.id, type: item.type, name: item.name || 'Untitled',
+      poster: item.poster || '', releaseInfo: item.releaseInfo || '',
+      imdbRating: item.imdbRating || '', genres: item.genres || [], description: item.description || ''
+    };
+    state.detailsMeta = null; state.detailsVideo = null; state.season = null;
+    state.streamsFor = null; state.streams = []; state.streamsBusy = false; state.streamsError = '';
+    state.streamsReq++;
+    var req = ++state.detailsReq;
+    hideAllViews(); $('detailsView').hidden = false;
+    closeDrawer();
+    if (item.type === 'series') setActiveNav('navSeries'); else if (item.type === 'movie') setActiveNav('navMovies'); else setActiveNav(null);
+    setNotice('detailsNotice', '', false);
+    $('streamSection').hidden = true;
+    $('detailsBody').innerHTML = '<div class="empty">Loading details\u2026</div>';
+    json('/api/stremio/meta?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id)).then(function (d) {
+      if (req !== state.detailsReq || state.view !== 'details') return;
+      state.detailsMeta = d.meta || null;
+      chooseDefaultSeason();
+      renderDetails();
+    }).catch(function (e) {
+      if (req !== state.detailsReq || state.view !== 'details') return;
+      setNotice('detailsNotice', e.message + ' Showing catalog information only.', true);
+      renderDetails();
+    });
+  }
+  function seasonList(meta) {
+    var videos = meta && Array.isArray(meta.videos) ? meta.videos : [];
+    var seasons = [];
+    videos.forEach(function (v) {
+      var s = v.season == null ? 0 : v.season;
+      if (seasons.indexOf(s) < 0) seasons.push(s);
+    });
+    seasons.sort(function (a, b) { return a - b; });
+    return seasons;
+  }
+  function chooseDefaultSeason() {
+    var seasons = seasonList(state.detailsMeta);
+    if (!seasons.length) { state.season = null; return; }
+    state.season = seasons.indexOf(1) >= 0 ? 1 : seasons[0];
+  }
+  function videosForSeason(meta, season) {
+    var videos = meta && Array.isArray(meta.videos) ? meta.videos : [];
+    if (season == null) return videos.slice();
+    return videos.filter(function (v) { return (v.season == null ? 0 : v.season) === season; });
+  }
+  function renderDetails() {
+    var body = $('detailsBody');
+    body.innerHTML = '';
+    var item = state.detailsItem || {};
+    var meta = state.detailsMeta || {};
+    var data = Object.assign({}, item, meta);
+    var wrap = el('div', 'details');
+    var posterBox = el('div', 'dback');
+    if (data.poster) {
+      var img = document.createElement('img');
+      img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = data.poster;
+      img.onerror = function () { img.remove(); posterBox.appendChild(el('div', 'noimg', (data.name || '?').charAt(0).toUpperCase())); };
+      posterBox.appendChild(img);
+    } else {
+      posterBox.appendChild(el('div', 'noimg', (data.name || '?').charAt(0).toUpperCase()));
+    }
+    wrap.appendChild(posterBox);
+
+    var info = el('div', 'dinfo');
+    info.appendChild(el('h1', 'dtitle', data.name || 'Untitled'));
+    var metaLine = el('div', 'dmeta');
+    if (data.releaseInfo) metaLine.appendChild(el('span', null, data.releaseInfo));
+    if (data.runtime) metaLine.appendChild(el('span', null, data.runtime));
+    if (data.imdbRating) metaLine.appendChild(el('span', 'rating', '\u2605 ' + data.imdbRating));
+    metaLine.appendChild(el('span', null, typeLabel(data.type)));
+    if (metaLine.childNodes.length) info.appendChild(metaLine);
+    var genres = Array.isArray(data.genres) ? data.genres : [];
+    if (genres.length) {
+      var genreWrap = el('div', 'genres');
+      genres.forEach(function (g) { genreWrap.appendChild(el('span', 'genre', g)); });
+      info.appendChild(genreWrap);
+    }
+    if (data.description) info.appendChild(el('div', 'ddesc', data.description));
+
+    var credits = [];
+    if (Array.isArray(data.director) && data.director.length) credits.push('Director: ' + data.director.join(', '));
+    if (Array.isArray(data.writer) && data.writer.length) credits.push('Writer: ' + data.writer.join(', '));
+    if (Array.isArray(data.cast) && data.cast.length) credits.push('Cast: ' + data.cast.slice(0, 12).join(', '));
+    if (credits.length) info.appendChild(el('div', 'dcredits', credits.join('\n')));
+
+    var actions = el('div', 'dactions');
+    var favEntry = favoriteEntry(item, meta);
+    var favOn = isFavorite(favEntry);
+    var primary = el('button', 'btn accent');
+    primary.type = 'button';
+    primary.innerHTML = iconHtml('play');
+    var primaryText = el('span', null, 'Play');
+    primary.appendChild(primaryText);
+    var videos = Array.isArray(meta.videos) ? meta.videos : [];
+    if (!isLiveType(data.type) && data.type === 'series') {
+      if (videos.length) {
+        primary.onclick = function () {
+          var ep = state.detailsVideo && videos.some(function (v) { return v.id === state.detailsVideo.id; })
+            ? state.detailsVideo : videosForSeason(meta, state.season)[0] || videos[0];
+          if (ep) chooseEpisode(ep);
+        };
+      } else {
+        primary.hidden = true;
+      }
+    } else {
+      primary.onclick = function () { chooseTitleStreams(); };
+    }
+    actions.appendChild(primary);
+    var favBtn = el('button', 'pill' + (favOn ? ' on' : ''));
+    favBtn.type = 'button';
+    favBtn.innerHTML = iconHtml('bookmark');
+    favBtn.appendChild(el('span', null, favOn ? 'Saved' : 'Favorite'));
+    favBtn.onclick = function () { toggleFavorite(favEntry); };
+    actions.appendChild(favBtn);
+    info.appendChild(actions);
+    wrap.appendChild(info);
+    body.appendChild(wrap);
+
+    if (!isLiveType(data.type) && data.type === 'series') renderEpisodes(meta);
+  }
+  function renderEpisodes(meta) {
+    var body = $('detailsBody');
+    var videos = Array.isArray(meta.videos) ? meta.videos : [];
+    if (!videos.length) {
+      body.appendChild(el('div', 'panel sub', 'The metadata add-on did not return an episode list for this series. Try another metadata add-on or check back later.'));
+      return;
+    }
+    var seasons = seasonList(meta);
+    var head = el('div', 'ephead');
+    head.appendChild(el('h3', null, 'Episodes'));
+    if (seasons.length > 1) {
+      var sel = document.createElement('select');
+      sel.setAttribute('aria-label', 'Season');
+      seasons.forEach(function (s) {
+        var opt = document.createElement('option');
+        opt.value = String(s);
+        opt.textContent = s === 0 ? 'Specials' : 'Season ' + s;
+        sel.appendChild(opt);
+      });
+      sel.value = String(state.season == null ? seasons[0] : state.season);
+      sel.onchange = function () {
+        state.season = parseInt(sel.value, 10);
+        if (!isFinite(state.season)) state.season = 0;
+        state.detailsVideo = null;
+        renderDetails();
+      };
+      head.appendChild(sel);
+    }
+    var count = videosForSeason(meta, state.season).length;
+    head.appendChild(el('span', 'meta', count + ' episode' + (count === 1 ? '' : 's')));
+    body.appendChild(head);
+    var panel = el('div', 'panel');
+    videosForSeason(meta, state.season).forEach(function (v) {
+      var row = el('div', 'eprow');
+      if (v.thumbnail) {
+        var th = el('div', 'epthumb');
+        var img = document.createElement('img');
+        img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = v.thumbnail;
+        img.onerror = function () { th.style.visibility = 'hidden'; };
+        th.appendChild(img); row.appendChild(th);
+      }
+      var txt = el('div', 'txt');
+      var tag = episodeTag(v);
+      txt.appendChild(el('b', null, (tag ? tag + ' \u00b7 ' : '') + (v.name || v.id)));
+      var detailBits = [];
+      if (v.released) detailBits.push(String(v.released).slice(0, 10));
+      if (v.rating) detailBits.push('\u2605 ' + v.rating);
+      var sub = detailBits.join(' \u00b7 ');
+      if (v.overview) sub = (sub ? sub + ' \u2014 ' : '') + clipText(v.overview, 220);
+      if (sub) txt.appendChild(el('small', null, sub));
+      row.appendChild(txt);
+      var btn = el('button', 'btn accent', 'Play');
+      btn.type = 'button';
+      btn.onclick = function () { chooseEpisode(v); };
+      row.appendChild(btn);
+      panel.appendChild(row);
+    });
+    if (!panel.childNodes.length) panel.appendChild(el('div', 'sub', 'No episodes found for this season.'));
+    body.appendChild(panel);
+  }
+  function currentMetaItem() {
+    var meta = state.detailsMeta || {};
+    var item = state.detailsItem || {};
+    var data = Object.assign({}, item, meta);
+    return {
+      id: data.id, type: data.type, name: data.name || 'Untitled',
+      poster: data.poster || '', releaseInfo: data.releaseInfo || '',
+      imdbRating: data.imdbRating || '', runtimeSeconds: meta.runtimeSeconds || null
+    };
+  }
+  function chooseTitleStreams() {
+    var item = state.detailsItem;
+    if (!item) return;
+    state.detailsVideo = null;
+    loadStreamsFor(item.type, item.id, currentMetaItem(), null, item.name || 'this title');
+  }
+  function chooseEpisode(video) {
+    var item = state.detailsItem;
+    if (!item || !video) return;
+    state.detailsVideo = video;
+    renderDetails();
+    var tag = episodeTag(video);
+    var label = (tag ? tag + ' \u00b7 ' : '') + (video.name || video.id);
+    loadStreamsFor(item.type, video.id, currentMetaItem(), video, label);
+  }
+  function loadStreamsFor(type, id, metaItem, video, labelText) {
+    var info = { type: type, id: id, metaItem: metaItem, video: video, labelText: labelText };
+    state.streamsFor = info;
+    state.streams = [];
+    state.streamsBusy = true;
+    state.streamsError = '';
+    state.streamsAddonsQueried = 0;
+    state.streamsErrors = [];
+    state.streamsTruncated = false;
+    var req = ++state.streamsReq;
+    renderStreamSection();
+    try { $('streamSection').scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) {}
+    json('/api/stremio/streams?type=' + encodeURIComponent(type) + '&id=' + encodeURIComponent(id)).then(function (d) {
+      if (req !== state.streamsReq || state.streamsFor !== info) return;
+      state.streams = Array.isArray(d.streams) ? d.streams : [];
+      state.streamsAddonsQueried = d.addonsQueried || 0;
+      state.streamsErrors = Array.isArray(d.errors) ? d.errors : [];
+      state.streamsTruncated = !!d.truncated;
+      state.streamsBusy = false;
+      renderStreamSection();
+    }).catch(function (e) {
+      if (req !== state.streamsReq || state.streamsFor !== info) return;
+      state.streamsBusy = false;
+      state.streamsError = e.message || 'Could not load streams';
+      state.streamsAddonsQueried = 0;
+      state.streamsErrors = [];
+      renderStreamSection();
+    });
+  }
+  function renderStreamSection() {
+    var section = $('streamSection');
+    var info = state.streamsFor;
+    if (!info) { section.hidden = true; return; }
+    section.hidden = false;
+    section.innerHTML = '';
+    var head = el('div', 'streamhead');
+    head.appendChild(el('h3', null, 'Streams \u00b7 ' + clipText(info.labelText, 90)));
+    if (state.streamsBusy) head.appendChild(el('span', 'meta', 'Loading from add-ons\u2026'));
+    else if (!state.streamsError) {
+      var playable = state.streams.filter(function (s) { return s.playable; }).length;
+      head.appendChild(el('span', 'meta', state.streams.length + ' result' + (state.streams.length === 1 ? '' : 's') + (playable !== state.streams.length ? ' \u00b7 ' + playable + ' playable here' : '')));
+    }
+    section.appendChild(head);
+
+    if (state.streamsError) {
+      var errPanel = el('div', 'msg error', state.streamsError);
+      section.appendChild(errPanel);
+      return;
+    }
+    if (state.streamsBusy) {
+      var loadPanel = el('div', 'panel');
+      loadPanel.appendChild(el('div', 'sub', 'Querying configured stream add-ons\u2026'));
+      section.appendChild(loadPanel);
+      return;
+    }
+    if (!state.streamsAddonsQueried) {
+      var nonePanel = el('div', 'panel');
+      nonePanel.appendChild(el('h2', null, 'No stream add-ons available'));
+      nonePanel.appendChild(el('div', 'sub', 'None of your configured add-ons provides streams for this title. Open Manage add-ons and add a streaming add-on that returns direct HTTP(S) URLs, or a debrid/proxy add-on for torrent sources.'));
+      section.appendChild(nonePanel);
+      return;
+    }
+    var list = el('div', 'streamlist');
+    if (!state.streams.length) {
+      list.appendChild(el('div', 'panel'));
+      list.lastChild.appendChild(el('div', 'sub', 'No streams were returned for this title. Try a different catalog/stream add-on or another episode.'));
+    }
+    state.streams.forEach(function (stream, index) {
+      var row = el('div', 'streamrow' + (stream.kind === 'external' ? ' ext' : ''));
+      var infoBox = el('div', 'streaminfo');
+      infoBox.appendChild(el('div', 'streamaddon', stream.addonName || 'Add-on'));
+      var headline = clipText(stream.title || stream.name || ('Stream ' + (index + 1)), 500);
+      infoBox.appendChild(el('div', 'streamtitle', headline));
+      var subBits = [];
+      if (stream.name && stream.name !== headline) subBits.push(clipText(stream.name, 180));
+      if (stream.description) subBits.push(clipText(stream.description, 420));
+      if (subBits.length) infoBox.appendChild(el('div', 'streamsub', subBits.join('\n')));
+      if (stream.kind === 'external') {
+        infoBox.appendChild(el('div', 'streamnote', stream.reason || 'Opens in the browser'));
+      } else if (stream.kind === 'torrent') {
+        infoBox.appendChild(el('div', 'streamnote', stream.reason || 'Torrent streams need a debrid/proxy add-on that returns a direct URL'));
+      } else if (!stream.playable) {
+        infoBox.appendChild(el('div', 'streamnote', stream.reason || 'This stream cannot be played here'));
+      } else {
+        infoBox.appendChild(el('div', 'streamnote ok', 'Direct stream \u00b7 plays on the canvas player'));
+      }
+      row.appendChild(infoBox);
+      if (stream.playable) {
+        var play = el('button', 'btn accent', 'Play');
+        play.type = 'button';
+        play.onclick = function () { startPlayback(stream); };
+        row.appendChild(play);
+      } else if (stream.kind === 'external' && stream.externalUrl) {
+        var open = el('a', 'btn', 'Open');
+        open.href = stream.externalUrl;
+        open.target = '_blank';
+        open.rel = 'noopener noreferrer';
+        row.appendChild(open);
+      } else {
+        var off = el('button', 'btn', 'Unavailable');
+        off.type = 'button'; off.disabled = true;
+        row.appendChild(off);
+      }
+      list.appendChild(row);
+    });
+    section.appendChild(list);
+    if (state.streamsTruncated) {
+      section.appendChild(el('div', 'panel sub', 'Only the first 150 streams are shown. Install more specific add-ons if you need to narrow the list.'));
+    }
+    if (Array.isArray(state.streamsErrors) && state.streamsErrors.length) {
+      var errs = el('div', 'panel');
+      errs.appendChild(el('h2', null, 'Add-on errors'));
+      state.streamsErrors.forEach(function (x) {
+        errs.appendChild(el('div', 'sub', (x.addon || 'Add-on') + ': ' + (x.message || 'Could not load streams')));
+      });
+      section.appendChild(errs);
+    }
+  }
+
+  // ---------- player ----------
+  function renderPlayerFavorite() {
+    var target = playerFavoriteTarget();
+    var on = target && isFavorite(target);
+    toggleClass($('playerFav'), 'on', !!on);
+    $('favLbl').textContent = on ? 'Saved' : 'Favorite';
+    $('playerFav').title = on ? 'Remove from favorites' : 'Add to favorites';
+  }
+  function setAvatar(item) {
+    var av = $('playerAvatar');
+    av.innerHTML = '';
+    if (item.poster) {
+      var img = document.createElement('img');
+      img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = item.poster;
+      img.onerror = function () { av.innerHTML = ''; av.textContent = (item.name || '?').charAt(0).toUpperCase(); };
+      av.appendChild(img);
+    } else {
+      av.textContent = (item.name || '?').charAt(0).toUpperCase();
+    }
+  }
+  function buildPlaybackItem(stream) {
+    var info = state.streamsFor || {};
+    var meta = info.metaItem || {};
+    var video = info.video || null;
+    var showId = (info.type === 'series' && state.detailsItem && state.detailsItem.type === 'series' && state.detailsItem.id)
+      ? state.detailsItem.id : (info.id || '');
+    var item = {
+      type: info.type || 'movie',
+      id: info.id || '',
+      metaId: showId,
+      name: meta.name || info.labelText || 'Untitled',
+      poster: meta.poster || '',
+      releaseInfo: meta.releaseInfo || '',
+      imdbRating: meta.imdbRating || '',
+      duration: (info.type === 'movie' && meta.runtimeSeconds > 0) ? meta.runtimeSeconds : null,
+      video: video,
+      stream: stream,
+      streamAddon: stream.addonName || 'Add-on'
+    };
+    return item;
+  }
+  function showPlayerChrome(item) {
+    var title = item.video ? (item.video.name || 'Episode') : item.name;
+    $('playerTitle').textContent = title;
+    var channel = item.name;
+    if (item.video) {
+      var tag = episodeTag(item.video);
+      if (tag) channel += ' \u00b7 ' + tag;
+    } else if (isLiveType(item.type)) {
+      channel = item.name;
+    }
+    $('playerChannel').textContent = channel;
+    var bits = [item.streamAddon || 'Add-on'];
+    if (!isLiveType(item.type)) bits.push(typeLabel(item.type));
+    if (item.releaseInfo) bits.push(item.releaseInfo);
+    $('playerMeta').textContent = bits.join(' \u00b7 ');
+    $('hud').textContent = isLiveType(item.type) ? 'LIVE' : 'VOD';
+    setAvatar(item);
+    renderPlayerFavorite();
+    renderOtherStreams(item);
+  }
+  function renderOtherStreams(item) {
+    var side = $('watchSide'), list = $('otherStreams');
+    list.innerHTML = '';
+    var others = (state.streams || []).filter(function (s) {
+      return s.playable && item && item.stream && s.id !== item.stream.id;
+    }).slice(0, 20);
+    side.hidden = !others.length;
+    toggleClass($('watchGrid'), 'noside', !others.length);
+    others.forEach(function (s) {
+      var b = el('button', 'upitem'); b.type = 'button';
+      var th = el('div', 'upthumb');
+      if (item.poster) {
+        var img = document.createElement('img'); img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = item.poster;
+        img.onerror = function () { img.remove(); };
+        th.appendChild(img);
+      }
+      b.appendChild(th);
+      var tx = el('div', 'uptext');
+      tx.appendChild(el('div', 'uptitle', clipText(s.title || s.name || 'Stream', 90)));
+      tx.appendChild(el('div', 'upmeta', (s.addonName || 'Add-on') + (s.name && s.name !== s.title ? ' \u00b7 ' + clipText(s.name, 40) : '')));
+      b.appendChild(tx);
+      b.title = clipText(s.title || s.name || 'Stream', 200);
+      b.onclick = function () { startPlayback(s); };
+      list.appendChild(b);
+    });
+  }
+  function startPlayback(stream, opts) {
+    opts = opts || {};
+    if (!stream && current) stream = current.stream;
+    if (!stream || !stream.id) return;
+    var item = opts.item || buildPlaybackItem(stream);
+    var live = isLiveType(item.type);
+    var start = (!live && opts.start > 0) ? Math.floor(opts.start) : 0;
+    stopPlayer();
+    if (!opts.keepAttempt) reconnectAttempt = 0;
+    current = item;
+    paused = null;
+    playOffset = start;
+    state.view = 'player';
+    rememberRecent(item);
+    hideAllViews(); $('playerView').hidden = false;
+    closeDrawer();
+    if (!live) setActiveNav(item.type === 'series' ? 'navSeries' : 'navMovies'); else setActiveNav(null);
+    showPlayerChrome(item);
+    setOverlay('Requesting secure stream\u2026', true, null);
+    updatePlayUi();
+    updateClockUi(start);
+    var seq = playSeq;
+    json('/api/stremio/play?stream=' + encodeURIComponent(stream.id) + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264'), { method: 'POST' }).then(function (d) {
+      if (seq !== playSeq || current !== item) return;
+      mediaToken = d.token;
+      startPipes(d.token, item, seq, start);
+    }).catch(function (e) {
+      if (seq !== playSeq || current !== item) return;
+      setOverlay(e.message, false, function () { startPlayback(item.stream, { item: item, start: start, keepUi: true }); });
+    });
+  }
+  function startPipes(token, item, seq, start) {
+    var id = token;
+    var openedAt = Date.now();
+    var live = isLiveType(item.type);
+    function scheduleReconnect(reason) {
+      if (current !== item || seq !== playSeq || !live) {
+        var retryAt = current === item ? Math.max(0, Math.floor(currentPlayTime())) : 0;
+        stopPlayer(); setOverlay(reason || 'Stream ended.', false, function () { startPlayback(item.stream, { item: item, start: retryAt, keepUi: true }); });
+        return;
+      }
+      paused = null; updatePlayUi();
+      if (player) { try { player.destroy(); } catch (e) {} player = null; }
+      if (watch) { clearInterval(watch); watch = null; }
+      if (Date.now() - openedAt > 30000) reconnectAttempt = 0;
+      reconnectAttempt++;
+      if (reconnectAttempt > 5) {
+        stopPlayer(); setOverlay('Stream could not reconnect.', false, function () { startPlayback(item.stream, { item: item, keepUi: true }); });
+        return;
+      }
+      var delay = Math.min(8000, 1500 * reconnectAttempt);
+      setOverlay((reason || 'Stream disconnected.') + ' Reconnecting in ' + Math.ceil(delay / 1000) + 's\u2026', true, null);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(function () {
+        reconnectTimer = null;
+        if (current === item && seq === playSeq) startPlayback(item.stream, { item: item, keepAttempt: true, keepUi: true });
+      }, delay);
+    }
+    var wsUrl = (location.protocol === 'https:' ? 'wss:' : 'ws:') + '//' + location.host + '/ws/stream?stremio=' + encodeURIComponent(token) + '&quality=' + (parseInt(quality.value, 10) || 720) + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264') + (!live && start > 0 ? '&start=' + start : '');
+    function onVideoFrame() {
+      if (mediaToken !== id) return;
+      if (Date.now() - openedAt > 5000) reconnectAttempt = 0;
+      $('overlay').hidden = true;
+      fpsCount++;
+      var now = Date.now();
+      if (now - lastFps >= 1000) {
+        $('hud').textContent = (live ? 'LIVE \u00b7 ' : '') + fpsCount + ' FPS';
+        fpsCount = 0; lastFps = now;
+      }
+      if (!live && player) updateClockUi(currentPlayTime());
+    }
+    function onMessage(m) {
+      if (!m || mediaToken !== id) return;
+      if (m.type === 'error') {
+        var retryAt = current === item ? Math.max(0, Math.floor(currentPlayTime())) : 0;
+        stopPlayer();
+        setOverlay(m.message || 'Stream failed', false, function () { startPlayback(item.stream, { item: item, start: retryAt, keepUi: true }); });
+      } else if (m.type === 'status' && m.message) {
+        $('playerStatus').textContent = m.message;
+      }
+    }
+    function onAudioBlocked() {
+      if (mediaToken !== id) return;
+      $('soundBtn').hidden = false;
+      $('playerStatus').textContent = 'Tap to enable sound';
+    }
+    function onAudioUnlocked() {
+      if (mediaToken !== id) return;
+      $('soundBtn').hidden = true;
+      $('playerStatus').textContent = 'Playing';
+    }
+    $('playerStatus').textContent = 'Starting stream\u2026';
+    try {
+      player = TVDMedia.createStreamPlayer({
+        url: wsUrl,
+        canvas: $('canvas'),
+        volume: muted ? 0 : (parseInt(vol.value, 10) || 0) / 100,
+        codec: formatCodec,
+        onVideoDecode: onVideoFrame,
+        onMessage: onMessage,
+        onAudioBlocked: onAudioBlocked,
+        onAudioUnlocked: onAudioUnlocked
+      });
+    } catch (e) {
+      stopPlayer();
+      setOverlay('Player failed: ' + e.message, false, function () { startPlayback(item.stream, { item: item, keepUi: true }); });
+      return;
+    }
+    watch = setInterval(function () {
+      if (mediaToken !== id || paused) return;
+      var socket = player && player.source && player.source.socket;
+      if (socket && socket.readyState === 3) {
+        if (live) scheduleReconnect('Stream disconnected.');
+        else {
+          var retryAt = Math.max(0, Math.floor(currentPlayTime()));
+          stopPlayer();
+          setOverlay('Stream ended.', false, function () { startPlayback(item.stream, { item: item, start: retryAt, keepUi: true }); });
+        }
+      }
+    }, 500);
+    updatePlayUi();
+  }
+
+  // ---------- player state ----------
+  function isLiveItem(item) { return !item || isLiveType(item.type); }
+  function teardownStream() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (watch) { clearInterval(watch); watch = null; }
+    if (player) { try { player.destroy(); } catch (e) {} player = null; }
+    $('soundBtn').hidden = true;
+    mediaToken = '';
+  }
+  function stopPlayer() {
+    playSeq++;
+    teardownStream();
+    paused = null;
+    playOffset = 0;
+    resetScrub();
+    lastClock = ''; lastPct = -1;
+    updatePlayUi();
+  }
+  function playerDuration() {
+    if (!current || isLiveItem(current)) return null;
+    return (typeof current.duration === 'number' && current.duration > 0) ? current.duration : null;
+  }
+  function setProgressUi(pct) {
+    pct = Math.max(0, Math.min(100, pct));
+    if (Math.abs(pct - lastPct) < 0.05) return;
+    lastPct = pct;
+    $('pFill').style.width = pct.toFixed(2) + '%';
+    pThumb.style.left = pct.toFixed(2) + '%';
+    pBar.setAttribute('aria-valuenow', String(Math.round(pct)));
+  }
+  function updateClockUi(abs) {
+    var t = $('pTime');
+    if (isLiveItem(current)) {
+      t.classList.add('live');
+      if (t.textContent !== 'LIVE') t.textContent = 'LIVE';
+      pBar.hidden = true;
+      lastClock = '';
+      return;
+    }
+    t.classList.remove('live');
+    var dur = playerDuration();
+    var txt = fmtDur(Math.floor(abs || 0)) + (dur != null ? ' / ' + fmtDur(dur) : '');
+    if (txt !== lastClock) { lastClock = txt; t.textContent = txt; }
+    pBar.hidden = dur == null;
+    if (dur != null) setProgressUi(Math.min(100, (abs || 0) / dur * 100));
+  }
+  function updatePlayUi() {
+    var btn = $('playBtn');
+    if (!btn) return;
+    var playing = !!(player && !paused);
+    toggleClass(btn, 'on', !playing);
+    var label = playing ? 'Pause' : 'Play';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    var live = isLiveItem(current);
+    $('back10Btn').hidden = live;
+    $('fwd10Btn').hidden = live;
+    $('restartBtn').title = live ? 'Reconnect to stream' : 'Restart from the beginning';
+    $('restartBtn').setAttribute('aria-label', $('restartBtn').title);
+  }
+  function currentPlayTime() {
+    if (paused && paused.at != null) return paused.at;
+    if (player) {
+      var t = player.currentTime;
+      if (typeof t === 'number' && isFinite(t) && t >= 0) return playOffset + t;
+    }
+    return playOffset;
+  }
+  // VOD pause tears down the pipe and remembers the position (resume seeks
+  // there). Live-style sources freeze the rendered frame/audio in place.
+  function pausePlayback() {
+    if (!current || paused) return;
+    if (isLiveItem(current)) {
+      if (!player) return;
+      paused = { at: null };
+      try { player.pause(); } catch (e) {}
+      $('hud').textContent = 'PAUSED';
+      setOverlay('Paused', false, null);
+      $('playerStatus').textContent = 'Paused';
+      updatePlayUi();
+      return;
+    }
+    var at = Math.max(0, Math.floor(currentPlayTime()));
+    playSeq++;
+    teardownStream();
+    paused = { at: at };
+    updateClockUi(at);
+    $('hud').textContent = 'PAUSED';
+    setOverlay('Paused at ' + fmtDur(at), false, null);
+    $('playerStatus').textContent = 'Paused';
+    updatePlayUi();
+  }
+  function resumePlayback() {
+    if (!paused || !current) return;
+    var wasLive = paused.at == null;
+    var at = paused.at || 0;
+    paused = null;
+    if (wasLive && player) {
+      setOverlay('', false, null);
+      var pr = null;
+      try { pr = player.resume(); } catch (e) {}
+      if (pr && pr.then) {
+        pr.then(function (ok) {
+          if (!paused && player && (ok || TVDMedia.audioRunning(player))) {
+            $('soundBtn').hidden = true;
+            $('playerStatus').textContent = 'Playing';
+          }
+        }, function () {});
+      }
+      updatePlayUi();
+      return;
+    }
+    if (wasLive) startPlayback(current.stream, { item: current, keepUi: true });
+    else startPlayback(current.stream, { item: current, start: at, keepUi: true });
+  }
+  function togglePlayPause() {
+    if (!current) return;
+    if (paused) { resumePlayback(); return; }
+    if (player) { pausePlayback(); return; }
+    startPlayback(current.stream, { item: current, start: isLiveItem(current) ? 0 : playOffset, keepUi: true });
+  }
+  function seekTo(seconds) {
+    if (!current || isLiveItem(current)) return;
+    var dur = playerDuration();
+    var target = Math.max(0, Math.floor(seconds));
+    if (dur != null) target = Math.min(target, Math.max(0, Math.floor(dur - 1)));
+    if (paused && paused.at != null) {
+      paused.at = target;
+      updateClockUi(target);
+      setOverlay('Paused at ' + fmtDur(target), false, null);
+      return;
+    }
+    startPlayback(current.stream, { item: current, start: target, keepUi: true });
+  }
+  function skipBy(delta) {
+    if (!current || isLiveItem(current)) return;
+    seekTo(currentPlayTime() + delta);
+  }
+
+  // ---------- scrubbing (VOD with known duration) ----------
+  function resetScrub() {
+    scrub.active = false;
+    scrub.pointerId = null;
+    pBar.classList.remove('drag');
+  }
+  function scrubRatioFromEvent(e) {
+    var rect = pBar.getBoundingClientRect();
+    if (!rect.width) return 0;
+    return Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  }
+  function setScrubPreview(ratio) {
+    ratio = Math.max(0, Math.min(1, ratio));
+    scrub.ratio = ratio;
+    var dur = playerDuration();
+    lastPct = -1;
+    setProgressUi(ratio * 100);
+    if (dur != null) {
+      lastClock = '';
+      $('pTime').textContent = fmtDur(Math.floor(ratio * dur)) + ' / ' + fmtDur(dur);
+      pBar.setAttribute('aria-valuetext', fmtDur(Math.floor(ratio * dur)));
+    }
+  }
+  function refreshAfterScrub() {
+    resetScrub();
+    lastClock = ''; lastPct = -1;
+    updateClockUi(currentPlayTime());
+  }
+  function endScrub(e, commit) {
+    if (!scrub.active || e.pointerId !== scrub.pointerId) return;
+    var ratio = scrubRatioFromEvent(e);
+    try { pBar.releasePointerCapture(e.pointerId); } catch (err) {}
+    resetScrub();
+    if (commit) {
+      var dur = playerDuration();
+      if (dur == null) { refreshAfterScrub(); e.preventDefault(); return; }
+      seekTo(Math.max(0, Math.min(Math.floor(dur - 1), Math.floor(ratio * dur))));
+    } else {
+      refreshAfterScrub();
+    }
+    e.preventDefault();
+  }
+  pBar.addEventListener('pointerdown', function (e) {
+    if (!current || isLiveItem(current) || scrub.active || e.button > 0) return;
+    if (playerDuration() == null) return;
+    scrub.active = true;
+    scrub.pointerId = e.pointerId;
+    pBar.classList.add('drag');
+    try { pBar.setPointerCapture(e.pointerId); } catch (err) {}
+    setScrubPreview(scrubRatioFromEvent(e));
+    e.preventDefault();
+  });
+  pBar.addEventListener('pointermove', function (e) {
+    if (!scrub.active || e.pointerId !== scrub.pointerId) return;
+    setScrubPreview(scrubRatioFromEvent(e));
+    e.preventDefault();
+  });
+  pBar.addEventListener('pointerup', function (e) { endScrub(e, true); });
+  pBar.addEventListener('pointercancel', function (e) { endScrub(e, false); });
+  pBar.addEventListener('keydown', function (e) {
+    if (!current || isLiveItem(current)) return;
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { skipBy(10); e.preventDefault(); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { skipBy(-10); e.preventDefault(); }
+  });
+
+  // ---------- volume / fullscreen ----------
+  function applyVolume() {
+    var v = parseInt(vol.value, 10);
+    if (!(v >= 0)) v = 0;
+    if (v > 100) v = 100;
+    if (player) player.volume = muted ? 0 : v / 100;
+    var silent = muted || v === 0;
+    toggleClass($('muteBtn'), 'on', silent);
+    $('muteBtn').title = silent ? 'Unmute' : 'Mute';
+    $('muteBtn').setAttribute('aria-label', $('muteBtn').title);
+    if (!muted && v > 0) lsSet('stremio_vol', String(v));
+  }
+  var fsEnabled = !!(playerBox.requestFullscreen || playerBox.webkitRequestFullscreen);
+  if (!fsEnabled) $('fsBtn').hidden = true;
+  function isFullscreen() {
+    return document.fullscreenElement === playerBox || document.webkitFullscreenElement === playerBox;
+  }
+  function exitFs() {
+    try {
+      if (document.exitFullscreen) document.exitFullscreen();
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+    } catch (e) {}
+  }
+  function syncFsBtn() { toggleClass($('fsBtn'), 'on', isFullscreen()); }
+
+  function showDetailsAgain() {
+    if (!state.detailsItem) { showReturnView(); return; }
+    stopPlayer(); current = null; paused = null;
+    hideAllViews(); $('detailsView').hidden = false;
+    state.view = 'details';
+    setOverlay('', false, null);
+    if (state.detailsItem.type === 'series') setActiveNav('navSeries');
+    else if (state.detailsItem.type === 'movie') setActiveNav('navMovies');
+    renderDetails();
+    renderStreamSection();
+    closeDrawer();
+  }
+  function showReturnView() {
+    stopPlayer(); current = null; paused = null;
+    var view = state.returnView || 'list';
+    setOverlay('', false, null);
+    closeDrawer();
+    if (view === 'search') {
+      var q = state.q || $('search').value.trim();
+      if (q.length >= 2) loadSearch(q); else selectType(state.type);
+      return;
+    }
+    if (view === 'favorites' || view === 'recent') { showLocal(view); return; }
+    state.view = 'list';
+    hideAllViews(); $('catalogView').hidden = false;
+    setActiveNav(state.type === 'series' ? 'navSeries' : 'navMovies');
+    ensureCatalogForType(false);
+    var cat = currentCatalog();
+    setNotice('notice', '', false);
+    renderChips(); renderGenreSelect();
+    $('listTitle').textContent = cat ? ((cat.addonName ? cat.addonName + ' \u00b7 ' : '') + cat.name) : (state.type === 'series' ? 'Series' : 'Movies');
+    $('listMeta').textContent = state.items.length ? state.items.length + ' titles' + (state.hasMore ? ' loaded' : '') : '';
+    $('moreBtn').hidden = !state.hasMore || !state.items.length;
+    renderCards(state.items);
+    if (!state.items.length) loadCatalog(false);
+  }
+
+  // ---------- events ----------
+  $('navMovies').onclick = function () { selectType('movie'); };
+  $('navSeries').onclick = function () { selectType('series'); };
+  $('navFav').onclick = function () { showLocal('favorites'); };
+  $('navRecent').onclick = function () { showLocal('recent'); };
+  $('navAddons').onclick = showAddons;
+  $('detailsBackBtn').onclick = showReturnView;
+  $('backBtn').onclick = showDetailsAgain;
+  $('restartBtn').onclick = function () {
+    if (!current) return;
+    startPlayback(current.stream, { item: current, start: 0, keepUi: true });
+  };
+  $('playBtn').onclick = togglePlayPause;
+  $('back10Btn').onclick = function () { skipBy(-10); };
+  $('fwd10Btn').onclick = function () { skipBy(10); };
+  $('playerFav').onclick = function () { if (current) toggleFavorite(playerFavoriteTarget()); };
+  $('playerStreamsBtn').onclick = showDetailsAgain;
+  $('muteBtn').onclick = function () { muted = !muted; applyVolume(); if (!muted) TVDMedia.resumeAudio(player); };
+  $('soundBtn').onclick = function () {
+    TVDMedia.resumeAudio(player).then(function (ok) {
+      if (ok || TVDMedia.audioRunning(player)) {
+        muted = false; applyVolume(); $('soundBtn').hidden = true;
+        if (!paused) $('playerStatus').textContent = 'Playing';
+      }
+    });
+  };
+  vol.oninput = function () { muted = false; applyVolume(); TVDMedia.resumeAudio(player); };
+  quality.onchange = function () {
+    if (current) startPlayback(current.stream, { item: current, start: isLiveItem(current) ? 0 : currentPlayTime(), keepUi: true });
+  };
+  $('codecBtn').onclick = function () {
+    formatCodec = formatCodec === 'h265' ? 'h264' : 'h265';
+    lsSet('stremio_format', String(formatCodec));
+    setCodecLabel();
+    toast('Codec: ' + (formatCodec === 'h265' ? 'H.265' : 'H.264'));
+    if (current) startPlayback(current.stream, { item: current, start: isLiveItem(current) ? 0 : currentPlayTime(), keepUi: true });
+  };
+  $('fsBtn').onclick = function () {
+    try {
+      if (isFullscreen()) exitFs();
+      else if (playerBox.requestFullscreen) playerBox.requestFullscreen();
+      else if (playerBox.webkitRequestFullscreen) playerBox.webkitRequestFullscreen();
+    } catch (e) {}
+  };
+  document.addEventListener('fullscreenchange', syncFsBtn);
+  document.addEventListener('webkitfullscreenchange', syncFsBtn);
+  $('moreBtn').onclick = function () { loadCatalog(true); };
+  $('genreSelect').onchange = function () { state.genre = $('genreSelect').value; loadCatalog(false); };
+  $('addonForm').onsubmit = function (e) {
+    e.preventDefault();
+    var input = $('addonUrl'), btn = $('addonAddBtn');
+    var url = input.value.trim();
+    if (!url) { setNotice('addonsNotice', 'Enter an add-on manifest URL or stremio:// link.', true); input.focus(); return; }
+    setNotice('addonsNotice', '', false);
+    btn.disabled = true; btn.textContent = 'Checking\u2026';
+    json('/api/stremio/addons', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: url })
+    }).then(function (d) {
+      input.value = '';
+      toast('Added ' + ((d.addon && d.addon.name) || 'add-on'));
+      return loadAddons();
+    }).then(function () {
+      btn.disabled = false; btn.textContent = 'Add add-on';
+      renderAddons();
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Add add-on';
+      setNotice('addonsNotice', err.message, true);
+    });
+  };
+  $('searchForm').onsubmit = function (e) {
+    e.preventDefault();
+    var q = $('search').value.trim();
+    if (q.length < 2) {
+      if (state.view === 'list' || state.view === 'search') setNotice('notice', 'Enter at least 2 characters to search movies and series.', true);
+      else toast('Enter at least 2 characters to search');
+      return;
+    }
+    loadSearch(q);
+  };
+  $('search').oninput = function () {
+    $('clearBtn').hidden = !$('search').value;
+    if (!$('search').value.trim() && state.view === 'search') selectType(state.type);
+  };
+  $('clearBtn').onmousedown = function (e) { e.preventDefault(); };
+  $('clearBtn').onclick = function () {
+    $('search').value = '';
+    $('clearBtn').hidden = true;
+    $('search').focus();
+    if (state.view === 'search') selectType(state.type);
+  };
+  $('menuBtn').onclick = function () {
+    if (window.innerWidth >= 1312) document.body.classList.toggle('nav-collapsed');
+    else document.body.classList.toggle('nav-open');
+  };
+  $('scrim').onclick = closeDrawer;
+  window.addEventListener('resize', function () { if (window.innerWidth >= 1312) closeDrawer(); });
+  $('brandLink').onclick = function (e) {
+    e.preventDefault();
+    closeDrawer();
+    if (state.view !== 'list' || state.q) selectType(state.type);
+  };
+
+  // ---------- init ----------
+  renderIcons();
+  var savedVol = parseInt(lsGet('stremio_vol', '90'), 10);
+  if (!(savedVol >= 0 && savedVol <= 100)) savedVol = 90;
+  vol.value = String(savedVol);
+  applyVolume();
+  updatePlayUi();
+  selectType('movie');
+})();
+</script>
+</body>
+</html>

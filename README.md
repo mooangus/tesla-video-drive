@@ -2,7 +2,7 @@
 
 Stream live video in your Tesla while driving — bypassing the Drive Mode browser restriction.
 
-A diagnostic **probe** to map Tesla browser capabilities, a fully-functional **Twitch live stream client**, and a **YouTube browser** that plays any YouTube video through the same pipeline — using only what the embedded Chromium provides.
+A diagnostic **probe** to map Tesla browser capabilities, a fully-functional **Twitch live stream client**, a **YouTube browser**, an **IPTV client**, and a **Stremio add-on client** that all play through the same canvas/WebCodecs pipeline — using only what the embedded Chromium provides.
 
 **Disclaimer**: Watching video while driving is **dangerous and illegal** in most jurisdictions. This project is purely a technical research exercise to explore the limits of Tesla's Drive Mode browser restrictions. Do not use it while operating a vehicle. The author assumes no responsibility for misuse.
 
@@ -52,6 +52,8 @@ Pages:
 | `/probe/` | Browser capability diagnostic — tests APIs, codecs, WebGL, mic |
 | `/twitch-client/` | Full Twitch client — browse live/games, search, follows, saved channels, single-stream WebCodecs canvas video + audio, queue |
 | `/youtube/` | YouTube browser & player — browse popular videos by category, search, play through the shared WebCodecs canvas player |
+| `/iptv/` | Xtream-compatible IPTV (with iptv-org fallback) — Live TV, Movies, Series, EPG, favorites and recent history through the shared canvas player |
+| `/stremio/` | Stremio add-on client — Cinemeta and user-configured add-ons for catalogs, metadata, episodes and streams; direct HTTP(S)/HLS sources play through the shared canvas player |
 
 ## Requirements
 
@@ -109,13 +111,13 @@ Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHu
 
 #### Docker Compose (recommended)
 
-Copy `.env.example` to `.env` and add any Twitch/Google OAuth, YouTube API, or Xtream IPTV settings you use. Keep `.env` private and never commit it; Compose loads it as an optional environment file.
+Copy `.env.example` to `.env` and add any Twitch/Google OAuth, YouTube API, Xtream IPTV, or Stremio add-on settings you use. Keep `.env` private and never commit it; Compose loads it as an optional environment file.
 
 ```bash
 docker compose up -d
 ```
 
-The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest` and also has a `build:` section for building the local `Dockerfile` on demand. It maps host port `8742` (override with `TVD_PORT=8080`, bind address with `TVD_BIND=127.0.0.1`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
+The [`docker-compose.yml`](docker-compose.yml) pulls `ghcr.io/mooangus/tesla-video-drive:latest` and also has a `build:` section for building the local `Dockerfile` on demand. It maps host port `8742` (override with `TVD_PORT=8080`, bind address with `TVD_BIND=127.0.0.1`), stores probe reports in the `tesla-reports` named volume, stores YouTube OAuth tokens and user-added Stremio add-ons in the `tesla-oauth` named volume, and restarts unless stopped. The image tag can be overridden with `TVD_IMAGE`.
 
 ```bash
 docker compose pull && docker compose up -d   # use the latest published image
@@ -145,7 +147,7 @@ docker run -d --name tesla-video-drive -p 8742:8742 \
   tesla-video-drive:latest
 ```
 
-Use named volumes (not bind mounts) for `/app/probe-reports` and `/app/data` — the container runs as the unprivileged `node` user. The `/app/data` volume holds `youtube-oauth.json` (the optional YouTube account token store); in Docker, `YOUTUBE_OAUTH_STORE` defaults to `/app/data/youtube-oauth.json`. If you want a YouTube Data API key, add `YOUTUBE_API_KEY=...` to `.env` (or pass `-e YOUTUBE_API_KEY=...`).
+Use named volumes (not bind mounts) for `/app/probe-reports` and `/app/data` — the container runs as the unprivileged `node` user. The `/app/data` volume holds `youtube-oauth.json` (the optional YouTube account token store) and `stremio-addons.json` (the user-added Stremio add-on list); in Docker, `YOUTUBE_OAUTH_STORE` defaults to `/app/data/youtube-oauth.json` and `STREMIO_ADDONS_STORE` defaults to `/app/data/stremio-addons.json`. If you want a YouTube Data API key, add `YOUTUBE_API_KEY=...` to `.env` (or pass `-e YOUTUBE_API_KEY=...`).
 
 ### Apache reverse proxy (optional)
 
@@ -184,6 +186,11 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 | `IPTV_USERNAME` / `IPTV_PASSWORD` | Xtream account credentials; kept server-side and never returned to the browser |
 | `IPTV_EPG_URL_TEMPLATE` | Optional public XMLTV fallback used when a provider's EPG API returns no data for a channel that carries an `epg_channel_id`. `"{cc}"` is replaced with the channel's country code (uk, us, ca, …). Defaults to `https://iptv-epg.org/files/epg-{cc}.xml.gz`; guides are streamed, parsed in memory and cached for 6 hours |
 | `IPTV_PUBLIC_PLAYLIST_URL` | Free public channel list used when no provider is configured or the subscription has expired. Defaults to `https://iptv-org.github.io/iptv/index.m3u`; it is fetched and parsed server-side, filtered (HTTP(S) only, private/loopback hosts dropped) and cached for 6 hours |
+| `STREMIO_DEFAULT_ADDON` | Built-in Stremio catalog/metadata add-on manifest URL (default: `https://v3-cinemeta.strem.io/manifest.json`). Set to `off`/`none` to disable the built-in add-on |
+| `STREMIO_ADDONS` | Optional comma/space-separated list of extra Stremio add-on manifest URLs configured by the server operator. Add-on URLs stay server-side; the browser only receives opaque keys and normalized data |
+| `STREMIO_ADDONS_STORE` | Persistent JSON store for add-ons added in the `/stremio/` UI (default: `./stremio-addons.json`, mode `0600`; Docker: `/app/data/stremio-addons.json`, git-ignored) |
+| `STREMIO_MAX_ADDONS` | Max user-added Stremio add-ons from the UI, 1–100 (default: `20`) |
+| `STREMIO_ALLOW_PRIVATE_HOSTS` | Set to `1`/`true` only on a trusted network to allow add-ons/streams on localhost or private LAN hosts. Default off — public HTTP(S) hosts only |
 | `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
 | `ALLOWED_ORIGINS` | Optional comma-separated extra browser origins allowed to open WebSocket streams (e.g. `https://tesla.moo.pics`). Only needed when a reverse proxy rewrites the `Host` header and does not forward `X-Forwarded-Host`/`Forwarded` and the browser does not send `Sec-Fetch-Site: same-origin` |
 | `TRUST_PROXY` | Set to `1`/`true` only when behind a trusted reverse proxy that sets `X-Forwarded-For`; makes per-IP rate limits key on the client address instead of the proxy's |
@@ -197,6 +204,7 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 - Built-in per-IP limits: API requests 600/min, probe reports 30/min, `/auth` POSTs 20 per 15 min, WebSocket upgrades 120/min. Without `TRUST_PROXY=1` (only for a trusted reverse proxy that sets `X-Forwarded-For`) clients behind a proxy share its address; the limits are intentionally generous for normal use.
 - WebSocket upgrades with an `Origin` header must be same-origin with `Host` (or `X-Forwarded-Host`/`Forwarded`, an entry in `ALLOWED_ORIGINS`, or carry `Sec-Fetch-Site: same-origin` when a proxy rewrites `Host`); non-browser clients that omit `Origin` are allowed. This prevents cross-site WebSocket hijacking.
 - FFmpeg inputs are restricted to `http,https,tcp,tls,crypto` protocols so upstream playlists cannot reference local files. ffmpeg/yt-dlp error messages shown to the browser have URLs (which may include signed tokens or IPTV credentials) redacted.
+- Stremio add-on manifests, catalogs and stream URLs are fetched and validated server-side. Add-on URLs and direct stream URLs/headers never reach the browser; streams are identified by opaque, expiring tokens. Outbound add-on and stream URLs must be HTTP(S) without embedded credentials, and localhost/private/link-local/metadata-style hosts are blocked unless `STREMIO_ALLOW_PRIVATE_HOSTS=1` is explicitly set. Redirects are re-validated at every hop. Add-on `externalUrl` links are surfaced for opening in a separate browser tab, not proxied or played by this server. Torrent `infoHash` streams are listed as unavailable unless a debrid/proxy add-on returns a direct URL; peer-to-peer streaming is not implemented.
 - Probe reports are accepted only from authenticated clients when `AUTH_TOKEN` is set, rate-limited, capped at 256 KB and pruned to `PROBE_REPORT_MAX_FILES` (default 200). Still keep `AUTH_TOKEN` set whenever the port is reachable beyond localhost and prefer binding `127.0.0.1` (`TVD_BIND=127.0.0.1` in Compose) when a reverse proxy/tunnel is in front.
 - Docker builds pin the Node base image, static ffmpeg image and yt-dlp version; bump the `yt-dlp==...` pin in the `Dockerfile` when YouTube extraction changes.
 
@@ -383,6 +391,23 @@ When no provider is configured — or the account check reports an expired subsc
 | `GET` | `/api/iptv/epg?stream_id=ID` | Short now/next program guide for a live channel |
 | `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT][&codec=h264\|h265]` | Create an opaque playback token; use it with `/ws/stream?iptv=TOKEN&quality=720` (audio is AAC) |
 
+### Stremio (add-ons)
+
+Cinemeta is configured by default for movie/series catalogs, metadata and episode lists. Add stream add-ons that return direct HTTP(S)/HLS URLs via `STREMIO_ADDONS` or the **Manage add-ons** panel in `/stremio/`. Manifest URLs are stored server-side (the UI store is `stremio-addons.json`, mode `0600`); API responses expose only an opaque add-on key and normalized metadata/stream descriptions. Direct stream URLs stay server-side behind opaque tokens.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/stremio/addons` | Configured add-ons with status, resources, types and normalized catalogs (never manifest URLs) |
+| `POST` | `/api/stremio/addons` | Validate and persist a user add-on URL (`{"url":"https://.../manifest.json"}` or `stremio://...`); fetches and validates the manifest first |
+| `DELETE` | `/api/stremio/addons?key=KEY` | Remove a user-added add-on (built-ins cannot be removed) |
+| `GET` | `/api/stremio/catalog?type=...&id=...[&addon=KEY&genre=...&search=...&skip=0]` | Normalized catalog page with `hasMore`/`nextSkip`; follows validated redirects and caches responses in memory |
+| `GET` | `/api/stremio/search?q=TEXT` | Aggregate search across catalogs that support search (at least 2 characters) |
+| `GET` | `/api/stremio/meta?type=...&id=...[&addon=KEY]` | Normalized metadata including episode list (`videos`), runtime seconds, cast/director and images |
+| `GET` | `/api/stremio/streams?type=...&id=...` | Query stream add-ons; returns safe stream descriptions with `kind` (`direct`/`torrent`/`external`/`unavailable`), `playable` and an opaque selection token for direct sources |
+| `POST` | `/api/stremio/play?stream=SELECTION_TOKEN[&codec=h264\|h265]` | Mint an opaque 8-hour playback token for a playable stream; use it with `/ws/stream?stremio=TOKEN&quality=720[&start=SECONDS][&codec=...]` |
+
+Stremio `movie` and `series` sources are VOD (seekable with `start=SECONDS`); other Stremio types are treated as live and ignore `start`. User-Agent/Referer hints from `behaviorHints.proxyHeaders` are sanitized and replayed to ffmpeg when present. A stream with `externalUrl` (or a YouTube id) is shown as an **Open** link instead of canvas playback. Torrent `infoHash`/`magnet` streams are shown as unavailable with an explanation because this server does not implement BitTorrent.
+
 ### Resume offsets, seeking, concurrency and shutdown
 
 - `start=SECONDS` seeks both video and audio with ffmpeg `-ss SECONDS` before their inputs (HTTP range seek) in the same single-stream transcode. The WebSocket emits `{"type":"offset","offset":N}` when output begins.
@@ -435,6 +460,16 @@ The Xtream client uses the same server-side FFmpeg → muxed MPEG-TS (H.264/H.26
 - **Movies & Series**: browse VOD groups and movie entries; open series details and episodes, then play through the same single-stream WebCodecs canvas/audio player. IPTV VOD/series read ahead without `-re` and are paced by the same output pacer (with ffmpeg backpressure), avoiding network-stall jitter. Provider durations are normalized to seconds, so movies and episodes show a YouTube-style seek bar with scrub-to-seek (plus ±10 second skip buttons and play/pause); the player controls overlay the video like the YouTube section, including fullscreen.
 - **Playback security**: the browser receives only an opaque, expiring playback token. The Xtream password and full stream URLs stay on the server. Configure an exact trusted stream base URL; do not broaden the general stream allowlist to arbitrary hosts.
 - **M3U playlists**: this client currently reads Xtream categories, not an uploaded or remote M3U file. M3U `group-title` filtering would require a separate playlist-import mode.
+
+### Stremio Client (`/stremio/`)
+
+A first-class Stremio add-on client that speaks the add-on protocol on the server and plays direct stream URLs through the same WebCodecs canvas/WebAudio pipeline. It does not use Stremio's own player or DRM modules.
+
+- **Add-ons**: Cinemeta is built in for catalogs, metadata and series episodes. Add extra manifest URLs with `STREMIO_ADDONS` or **Manage add-ons** in the sidebar. Install links (`stremio://...`), bare hosts and manifest URLs are normalized; manifests are fetched server-side and validated. Localhost, private-network, link-local, credential-bearing and non-HTTP(S) URLs are rejected unless the operator opts in with `STREMIO_ALLOW_PRIVATE_HOSTS=1`. Catalogs, metadata and searches are cached in memory with bounded in-flight deduplication, and catalog redirects are followed only after re-validating each hop.
+- **Browse, details & episodes**: catalog chips group each add-on's catalogs for Movies and Series, with genre filters, paging (**Show more**) and aggregate search across searchable catalogs. Opening a title shows poster, rating, runtime, genres, description and credits; series get a season selector and episode rows. Favorites and recently watched history live in `localStorage`.
+- **Streams**: the stream picker lists results from every configured stream add-on with add-on name, title/description and playability. Direct HTTP(S)/HLS links get an opaque selection token; the browser never sees the raw URL or proxy headers. `externalUrl` streams open in a separate browser tab. Torrent/infoHash sources are clearly marked unavailable with guidance to use a debrid/proxy add-on; no peer-to-peer code exists in this project.
+- **Watch page**: canvas rendering, HUD, pause/resume, **±10 s** skip, restart, mute/volume, quality selector (360p/480p/720p/1080p), H.264/H.265 toggle, fullscreen, tap-to-enable-sound and a **More streams** side list. Movies show a scrub bar when Cinemeta supplies a runtime; series episodes without runtime metadata still support ±10 s seeking/restart. Live-style add-on types reconnect with backoff and ignore seek offsets. Pause tears down the VOD transcode and resumes at the remembered offset; ffmpeg receives `-ss` for seeks, `-re` for live types, and only whitelisted input protocols.
+- **Safety**: the page keeps the parked-use-only warning and asks users to connect only add-ons and streams they are authorized to access. It does not bypass DRM or payment systems; DRM-protected services are outside the scope of the canvas pipeline.
 
 ### YouTube Browser (`/youtube/`)
 
@@ -506,6 +541,7 @@ npm test
 - `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: single-stream video+audio muxing, direct URL resolution caching for video (per quality) and audio, VOD `-ss` seeking, live-mode reconnect flags, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
 - `test/youtube-live.test.js` and `test/youtube-live-api.test.js` — keyless live-result filtering and channel `/live` URL resolution, plus mocked Data API top-live ranking and viewer counts.
 - `test/iptv.test.js` — mocked Xtream account/categories/Live/VOD/Series/EPG responses, secret-free API objects, opaque playback grants, and single-stream muxed WebSocket playback through the shared FFmpeg paths.
+- `test/stremio.test.js` — add-on URL normalization/private-host blocking, add-on add/remove/persistence with opaque keys, mocked manifests/catalogs (including redirects)/search/meta/episodes/streams, secret-free API responses, stream classification (direct/torrent/external/unsafe), opaque playback grants, and VOD-seek/header/live ffmpeg arguments through `/ws/stream?stremio=`.
 - `test/youtube-oauth.test.js` — with a mocked Google OAuth/YouTube Data API (`global.fetch`) and a temp token store: login redirect/scope/state cookie, callback state validation and 0600 token persistence, account status, signed-in subscriptions feed (aggregation/cache), playlists, playlist videos, liked videos, automatic access-token refresh, revoked-refresh-token cleanup, and logout.
 
 CI runs the same suite on Node 20 and 22 via [`.github/workflows/test.yml`](.github/workflows/test.yml). The Docker image build remains in its own workflow.

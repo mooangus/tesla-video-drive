@@ -1,0 +1,1144 @@
+'use strict';
+
+// ============================================================
+// STREMIO: add-on catalogs, metadata, streams and playback grants
+// All add-on URLs and stream URLs stay on the server; the browser only gets
+// normalized metadata and opaque stream/playback tokens.
+// ============================================================
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const express = require('express');
+
+const DEFAULT_CINEMETA_MANIFEST = 'https://v3-cinemeta.strem.io/manifest.json';
+const MAX_ADDON_URL = 2048;
+const MAX_STREAM_URL = 8192;
+const MAX_MANIFEST_BYTES = 512 * 1024;
+const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MANIFEST_TTL_MS = 10 * 60 * 1000;
+const CATALOG_TTL_MS = 5 * 60 * 1000;
+const SEARCH_TTL_MS = 2 * 60 * 1000;
+const META_TTL_MS = 10 * 60 * 1000;
+const STREAM_CANDIDATE_TTL_MS = 2 * 60 * 60 * 1000;
+const PLAYBACK_TTL_MS = 8 * 60 * 60 * 1000;
+
+function envFlag(value) {
+  return /^(1|true|yes|on)$/i.test(String(value || '').trim());
+}
+
+function parseAddonList(value) {
+  return String(value || '').split(/[\s,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+}
+
+function cleanOneLine(value, max) {
+  // eslint-disable-next-line no-control-regex -- strip control characters on purpose
+  return String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max || 200);
+}
+
+function cleanMultiline(value, max) {
+  // eslint-disable-next-line no-control-regex -- keep newlines, strip other controls
+  return String(value == null ? '' : value).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ').trim().slice(0, max || 2000);
+}
+
+function cleanStringArray(value, maxItems, maxLen) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    const s = cleanOneLine(item, maxLen || 80);
+    if (s && out.indexOf(s) < 0) out.push(s);
+    if (out.length >= (maxItems || 20)) break;
+  }
+  return out;
+}
+
+function safeImageUrl(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 2048) return '';
+  try {
+    const u = new URL(value.trim());
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) return '';
+    return u.toString();
+  } catch (e) { return ''; }
+}
+
+function parseRuntimeSeconds(value) {
+  if (typeof value === 'number' && isFinite(value) && value > 0) {
+    // Stremio metadata normally uses a string such as "49 min"; a bare number
+    // is treated as minutes when it looks like a plausible runtime.
+    return value > 600 ? Math.round(value) : Math.round(value * 60);
+  }
+  const raw = cleanOneLine(value, 80).toLowerCase();
+  if (!raw) return null;
+  let m = /^(\d+):(\d{2})(?::(\d{2}))?$/.exec(raw);
+  if (m) {
+    if (m[3] != null) return (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]);
+    return (+m[1]) * 60 + (+m[2]);
+  }
+  m = /^(?:(\d+)\s*h(?:ours?|rs?)?)?\s*(?:(\d+)\s*m(?:in(?:utes?)?)?)?$/.exec(raw);
+  if (m && (m[1] || m[2])) return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60;
+  m = /^(\d+)\s*s(?:ec(?:onds?)?)?$/.exec(raw);
+  if (m) return +m[1];
+  m = /^(\d+)$/.exec(raw);
+  if (m) return (+m[1]) * 60;
+  return null;
+}
+
+function ipv4Blocked(parts) {
+  const a = Number(parts[0]), b = Number(parts[1]), c = Number(parts[2]);
+  return a === 0 || a === 10 || a === 127
+    || (a === 100 && b >= 64 && b <= 127)
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 192 && b === 0)
+    || (a === 198 && (b === 18 || b === 19))
+    || (a === 198 && b === 51 && c === 100)
+    || (a === 203 && b === 0 && c === 113)
+    || a >= 224;
+}
+
+function hostBlocked(host) {
+  host = String(host || '').toLowerCase();
+  if (!host) return true;
+  if (host === 'localhost' || host.slice(-10) === '.localhost'
+      || host.slice(-6) === '.local' || host.slice(-9) === '.internal'
+      || host.slice(-10) === '.home.arpa' || host.slice(-4) === '.lan') return true;
+  let h = host.replace(/^\[|\]$/g, '');
+  if (h.slice(0, 7) === '::ffff:') return true;
+  const parts = h.indexOf(':') < 0 ? h.split('.') : null;
+  if (parts && parts.length === 4 && parts.every(function (part) { return /^\d{1,3}$/.test(part) && Number(part) <= 255; })) {
+    return ipv4Blocked(parts);
+  }
+  if (h.indexOf(':') >= 0) {
+    return h === '::' || h === '::1' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || /^ff/.test(h) || /^2001:db8:/.test(h);
+  }
+  // A single-label hostname is almost always an internal name.
+  return h.indexOf('.') < 0;
+}
+
+function isSafeRemoteUrl(raw, opts) {
+  opts = opts || {};
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim();
+  if (!s || s.length > (opts.maxLength || MAX_STREAM_URL)) return null;
+  let u;
+  try { u = new URL(s); } catch (e) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  if (!opts.allowPrivate && hostBlocked(u.hostname)) return null;
+  return u;
+}
+
+function normalizeAddonInput(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (!s || s.length > MAX_ADDON_URL) return '';
+  if (/^stremio:/i.test(s)) {
+    let rest = s.replace(/^stremio:\/{0,2}/i, '');
+    if (/^addon\//i.test(rest)) rest = rest.slice(6);
+    try {
+      if (/^https?%3a/i.test(rest)) rest = decodeURIComponent(rest);
+    } catch (e) { return ''; }
+    s = /^https?:\/\//i.test(rest) ? rest : ('https://' + rest.replace(/^\/+/, ''));
+  } else if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+    s = 'https://' + s.replace(/^\/+/, '');
+  } else if (!/^https?:\/\//i.test(s)) {
+    return '';
+  }
+  let u;
+  try { u = new URL(s); } catch (e) { return ''; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+  if (u.username || u.password) return '';
+  if (!/\/manifest\.json$/i.test(u.pathname)) {
+    u.pathname = u.pathname.replace(/\/+$/, '') + '/manifest.json';
+  }
+  u.hash = '';
+  const safe = isSafeRemoteUrl(u.toString(), { maxLength: MAX_ADDON_URL });
+  return safe ? safe.toString() : '';
+}
+
+function addonBaseUrl(manifestUrl) {
+  const u = new URL(manifestUrl);
+  let p = u.pathname.replace(/\/manifest\.json$/i, '');
+  p = p.replace(/\/+$/, '');
+  return u.origin + p;
+}
+
+function addonKey(manifestUrl) {
+  return crypto.createHash('sha256').update(String(manifestUrl)).digest('hex').slice(0, 16);
+}
+
+function validateManifest(manifest) {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    return 'Add-on manifest is not a JSON object';
+  }
+  if (typeof manifest.id !== 'string' || !manifest.id.trim()
+      || typeof manifest.name !== 'string' || !manifest.name.trim()
+      || typeof manifest.version !== 'string' || !manifest.version.trim()) {
+    return 'Add-on manifest is missing id, name or version';
+  }
+  if (!Array.isArray(manifest.resources)) return 'Add-on manifest is missing resources';
+  if (manifest.catalogs != null && !Array.isArray(manifest.catalogs)) {
+    return 'Add-on manifest catalogs must be an array';
+  }
+  return '';
+}
+
+function resourceNames(manifest) {
+  const names = [];
+  const list = manifest && Array.isArray(manifest.resources) ? manifest.resources : [];
+  for (const r of list) {
+    const name = typeof r === 'string' ? r : (r && typeof r.name === 'string' ? r.name : '');
+    const clean = cleanOneLine(name, 32);
+    if (clean && names.indexOf(clean) < 0) names.push(clean);
+  }
+  return names;
+}
+
+function supportsResource(manifest, resource, type, id) {
+  if (!manifest) return false;
+  const list = Array.isArray(manifest.resources) ? manifest.resources : [];
+  for (const r of list) {
+    let name = '';
+    let types = [];
+    let prefixes = [];
+    if (typeof r === 'string') {
+      name = r;
+      types = Array.isArray(manifest.types) ? manifest.types : [];
+      prefixes = Array.isArray(manifest.idPrefixes) ? manifest.idPrefixes : [];
+    } else if (r && typeof r === 'object') {
+      name = typeof r.name === 'string' ? r.name : '';
+      types = Array.isArray(r.types) ? r.types : (Array.isArray(manifest.types) ? manifest.types : []);
+      prefixes = Array.isArray(r.idPrefixes) ? r.idPrefixes : (Array.isArray(manifest.idPrefixes) ? manifest.idPrefixes : []);
+    }
+    if (name !== resource) continue;
+    if (types.length && types.indexOf(type) < 0) continue;
+    if (prefixes.length && !prefixes.some(function (p) { return typeof p === 'string' && String(id).indexOf(p) === 0; })) continue;
+    return true;
+  }
+  return false;
+}
+
+function normalizeManifestCatalogs(manifest, key, addonName) {
+  const out = [];
+  const list = manifest && Array.isArray(manifest.catalogs) ? manifest.catalogs : [];
+  for (const c of list) {
+    if (!c || typeof c !== 'object') continue;
+    const type = cleanOneLine(c.type, 32);
+    const id = cleanOneLine(c.id, 128);
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9._:-]{1,128}$/.test(id)) continue;
+    const extra = Array.isArray(c.extra) ? c.extra : [];
+    const extraSupported = cleanStringArray(
+      Array.isArray(c.extraSupported) && c.extraSupported.length
+        ? c.extraSupported
+        : extra.map(function (e) { return e && e.name; }),
+      20, 32
+    ).filter(function (s) { return /^[A-Za-z0-9_]+$/.test(s); });
+    const extraRequired = cleanStringArray(c.extraRequired, 20, 32)
+      .filter(function (s) { return /^[A-Za-z0-9_]+$/.test(s); });
+    extra.forEach(function (e) {
+      if (e && e.isRequired && e.name && extraRequired.indexOf(e.name) < 0) extraRequired.push(String(e.name).slice(0, 32));
+    });
+    let genres = cleanStringArray(c.genres, 100, 60);
+    for (const e of extra) {
+      if (e && e.name === 'genre' && Array.isArray(e.options)) {
+        genres = cleanStringArray(genres.concat(e.options), 100, 60);
+      }
+    }
+    out.push({
+      key: key + ':' + type + ':' + id,
+      addonKey: key,
+      addonName: addonName,
+      type: type,
+      id: id,
+      name: cleanOneLine(c.name, 120) || id,
+      genres: genres,
+      extraSupported: extraSupported,
+      extraRequired: extraRequired,
+      supportsSearch: extraSupported.indexOf('search') >= 0,
+      supportsSkip: extraSupported.indexOf('skip') >= 0,
+    });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function normalizeMetaItem(raw, fallbackType) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = cleanOneLine(raw.id || raw.imdb_id, 256);
+  if (!id) return null;
+  const type = cleanOneLine(raw.type || fallbackType, 32) || fallbackType;
+  const runtime = cleanOneLine(raw.runtime, 80);
+  return {
+    id: id,
+    type: type,
+    name: cleanOneLine(raw.name, 200) || id,
+    poster: safeImageUrl(raw.poster),
+    background: safeImageUrl(raw.background),
+    logo: safeImageUrl(raw.logo),
+    releaseInfo: cleanOneLine(raw.releaseInfo || raw.year, 80),
+    imdbRating: cleanOneLine(raw.imdbRating, 16),
+    description: cleanOneLine(raw.description, 2000),
+    genres: cleanStringArray(raw.genres || raw.genre, 20, 40),
+    runtime: runtime,
+    runtimeSeconds: parseRuntimeSeconds(runtime),
+  };
+}
+
+function normalizeMeta(raw, fallbackType) {
+  const base = normalizeMetaItem(raw, fallbackType);
+  if (!base) return null;
+  const videos = [];
+  const list = Array.isArray(raw.videos) ? raw.videos : [];
+  for (const v of list) {
+    if (!v || typeof v !== 'object') continue;
+    const id = cleanOneLine(v.id, 256);
+    if (!id) continue;
+    const seasonNum = parseInt(v.season, 10);
+    const episodeNum = parseInt(v.number != null ? v.number : v.episode, 10);
+    videos.push({
+      id: id,
+      name: cleanOneLine(v.name || v.title, 200) || id,
+      season: isFinite(seasonNum) ? seasonNum : null,
+      episode: isFinite(episodeNum) ? episodeNum : null,
+      released: cleanOneLine(v.released || v.firstAired, 80),
+      overview: cleanOneLine(v.overview || v.description, 2000),
+      thumbnail: safeImageUrl(v.thumbnail),
+      rating: cleanOneLine(v.rating, 16),
+    });
+    if (videos.length >= 3000) break;
+  }
+  base.cast = cleanStringArray(raw.cast, 20, 80);
+  base.director = cleanStringArray(raw.director, 10, 80);
+  base.writer = cleanStringArray(raw.writer, 10, 80);
+  base.videos = videos;
+  return base;
+}
+
+function extractProxyHeaders(behaviorHints) {
+  const out = { userAgent: '', referrer: '' };
+  const hints = behaviorHints && typeof behaviorHints === 'object' ? behaviorHints : {};
+  const proxy = hints.proxyHeaders && typeof hints.proxyHeaders === 'object' ? hints.proxyHeaders : {};
+  const req = proxy.request && typeof proxy.request === 'object' ? proxy.request : null;
+  if (!req) return out;
+  Object.keys(req).forEach(function (name) {
+    const lower = String(name).toLowerCase();
+    if (lower !== 'user-agent' && lower !== 'referer') return;
+    // External input: never allow CRLF/control chars into ffmpeg arguments.
+    // eslint-disable-next-line no-control-regex -- strip control characters on purpose
+    const value = String(req[name] == null ? '' : req[name]).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 512);
+    if (!value) return;
+    if (lower === 'user-agent') out.userAgent = value;
+    else out.referrer = value;
+  });
+  return out;
+}
+
+function createStremio() {
+  const defaultRaw = process.env.STREMIO_DEFAULT_ADDON != null
+    ? String(process.env.STREMIO_DEFAULT_ADDON).trim()
+    : DEFAULT_CINEMETA_MANIFEST;
+  const defaultAddon = /^(off|none|0|false|disabled)$/i.test(defaultRaw) ? '' : defaultRaw;
+  const envAddons = parseAddonList(process.env.STREMIO_ADDONS);
+  const allowPrivateHosts = envFlag(process.env.STREMIO_ALLOW_PRIVATE_HOSTS);
+  const storeFile = process.env.STREMIO_ADDONS_STORE || path.join(__dirname, '..', 'stremio-addons.json');
+  const maxUserAddons = Math.max(1, Math.min(100, parseInt(process.env.STREMIO_MAX_ADDONS, 10) || 20));
+
+  const manifestCache = new Map(); // manifestUrl -> { manifest, expiresAt }
+  const manifestPending = new Map();
+  const catalogCache = new Map();
+  const metaCache = new Map();
+  const streamCandidates = new Map(); // opaque token -> direct stream details
+  const playbackSessions = new Map(); // opaque token -> playback grant
+  const hooks = { subscribeStream: null, parseStart: null, sendJson: null };
+
+  function safeUrl(raw, opts) {
+    return isSafeRemoteUrl(raw, Object.assign({ allowPrivate: allowPrivateHosts }, opts || {}));
+  }
+
+  function normalizeAddon(raw) {
+    if (!allowPrivateHosts) return normalizeAddonInput(raw);
+    // Allow private/local add-on hosts only when explicitly opted in. Reuse
+    // the same parser but temporarily bypass the host block.
+    if (typeof raw !== 'string') return '';
+    let s = raw.trim();
+    if (!s || s.length > MAX_ADDON_URL) return '';
+    if (/^stremio:/i.test(s)) {
+      let rest = s.replace(/^stremio:\/{0,2}/i, '');
+      if (/^addon\//i.test(rest)) rest = rest.slice(6);
+      try {
+        if (/^https?%3a/i.test(rest)) rest = decodeURIComponent(rest);
+      } catch (e) { return ''; }
+      s = /^https?:\/\//i.test(rest) ? rest : ('https://' + rest.replace(/^\/+/, ''));
+    } else if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+      s = 'https://' + s.replace(/^\/+/, '');
+    } else if (!/^https?:\/\//i.test(s)) {
+      return '';
+    }
+    let u;
+    try { u = new URL(s); } catch (e) { return ''; }
+    if ((u.protocol !== 'http:' && u.protocol !== 'https:') || u.username || u.password) return '';
+    if (!/\/manifest\.json$/i.test(u.pathname)) {
+      u.pathname = u.pathname.replace(/\/+$/, '') + '/manifest.json';
+    }
+    u.hash = '';
+    return u.toString();
+  }
+
+  function readUserAddonUrls() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.addons) ? parsed.addons : []);
+      const out = [];
+      for (const raw of list) {
+        const url = normalizeAddon(raw);
+        if (url && out.indexOf(url) < 0) out.push(url);
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+
+  function writeUserAddonUrls(urls) {
+    const dir = path.dirname(storeFile);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = storeFile + '.' + process.pid + '.' + Date.now() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ addons: urls }, null, 2), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+    fs.renameSync(tmp, storeFile);
+  }
+
+  function configuredEntries() {
+    const entries = [];
+    const seen = new Set();
+    function add(raw, source) {
+      const url = normalizeAddon(raw);
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      entries.push({ manifestUrl: url, source: source });
+    }
+    if (defaultAddon) add(defaultAddon, 'default');
+    envAddons.forEach(function (u) { add(u, 'env'); });
+    readUserAddonUrls().forEach(function (u) { add(u, 'user'); });
+    return entries;
+  }
+
+  async function fetchJsonRemote(rawUrl, opts) {
+    opts = opts || {};
+    let current = safeUrl(rawUrl, { maxLength: MAX_ADDON_URL });
+    if (!current) {
+      const e = new Error('Add-on URL is not allowed');
+      e.httpStatus = 400;
+      throw e;
+    }
+    const maxBytes = opts.maxBytes || MAX_JSON_BYTES;
+    for (let hop = 0; hop <= 5; hop++) {
+      let res;
+      try {
+        res = await fetch(current.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          headers: { Accept: 'application/json', 'User-Agent': 'TeslaVideoDrive/1.0' },
+          signal: AbortSignal.timeout(opts.timeout || 15000),
+        });
+      } catch (e) {
+        const err = new Error('Could not reach the Stremio add-on');
+        err.httpStatus = 502;
+        throw err;
+      }
+      const status = Number(res && res.status) || (res && res.ok ? 200 : 0);
+      if ([301, 302, 303, 307, 308].indexOf(status) >= 0) {
+        const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '';
+        if (!location) {
+          const err = new Error('Stremio add-on redirect is missing a location');
+          err.httpStatus = 502;
+          throw err;
+        }
+        let next;
+        try { next = new URL(location, current); } catch (e) {
+          const err = new Error('Stremio add-on redirected to an invalid URL');
+          err.httpStatus = 502;
+          throw err;
+        }
+        if (!safeUrl(next.toString(), { maxLength: MAX_ADDON_URL })) {
+          const err = new Error('Stremio add-on redirected to a disallowed host');
+          err.httpStatus = 502;
+          throw err;
+        }
+        current = next;
+        continue;
+      }
+      if (res && res.ok === false || status >= 400 || (!status && !(res && res.ok === true))) {
+        const err = new Error('Stremio add-on returned HTTP ' + (status || 'error'));
+        err.httpStatus = status === 404 ? 404 : 502;
+        err.upstreamStatus = status;
+        throw err;
+      }
+      const contentLength = res && res.headers && typeof res.headers.get === 'function'
+        ? Number(res.headers.get('content-length')) : 0;
+      if (contentLength && contentLength > maxBytes) {
+        const err = new Error('Stremio add-on response is too large');
+        err.httpStatus = 502;
+        throw err;
+      }
+      if (res && typeof res.text === 'function') {
+        let text;
+        try { text = await res.text(); } catch (e) {
+          const err = new Error('Could not read the Stremio add-on response');
+          err.httpStatus = 502;
+          throw err;
+        }
+        text = String(text || '');
+        if (text.length > maxBytes) {
+          const err = new Error('Stremio add-on response is too large');
+          err.httpStatus = 502;
+          throw err;
+        }
+        try {
+          return JSON.parse(text.replace(/^\uFEFF/, ''));
+        } catch (e) {
+          const err = new Error('Stremio add-on returned invalid JSON');
+          err.httpStatus = 502;
+          throw err;
+        }
+      }
+      if (res && typeof res.json === 'function') {
+        try { return await res.json(); } catch (e) {
+          const err = new Error('Stremio add-on returned invalid JSON');
+          err.httpStatus = 502;
+          throw err;
+        }
+      }
+      const err = new Error('Stremio add-on returned an empty response');
+      err.httpStatus = 502;
+      throw err;
+    }
+    const err = new Error('Stremio add-on redirected too many times');
+    err.httpStatus = 502;
+    throw err;
+  }
+
+  function loadManifest(manifestUrl) {
+    const cached = manifestCache.get(manifestUrl);
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.manifest);
+    if (manifestPending.has(manifestUrl)) return manifestPending.get(manifestUrl);
+    const promise = fetchJsonRemote(manifestUrl, { maxBytes: MAX_MANIFEST_BYTES, timeout: 15000 }).then(function (manifest) {
+      const problem = validateManifest(manifest);
+      if (problem) {
+        const err = new Error(problem);
+        err.httpStatus = 502;
+        throw err;
+      }
+      manifestCache.set(manifestUrl, { manifest: manifest, expiresAt: Date.now() + MANIFEST_TTL_MS });
+      while (manifestCache.size > 200) manifestCache.delete(manifestCache.keys().next().value);
+      return manifest;
+    });
+    manifestPending.set(manifestUrl, promise);
+    const clear = function () { if (manifestPending.get(manifestUrl) === promise) manifestPending.delete(manifestUrl); };
+    promise.then(clear, clear);
+    return promise;
+  }
+
+  function makeRecord(entry, manifest) {
+    const key = addonKey(entry.manifestUrl);
+    const name = cleanOneLine(manifest.name, 120) || ('Add-on ' + key.slice(0, 6));
+    return {
+      key: key,
+      source: entry.source,
+      removable: entry.source === 'user',
+      builtin: entry.source !== 'user',
+      manifestUrl: entry.manifestUrl,
+      baseUrl: addonBaseUrl(entry.manifestUrl),
+      manifest: manifest,
+      name: name,
+      version: cleanOneLine(manifest.version, 40),
+      description: cleanOneLine(manifest.description, 1000),
+      logo: safeImageUrl(manifest.logo),
+      resources: resourceNames(manifest),
+      types: cleanStringArray(manifest.types, 40, 32),
+      catalogs: normalizeManifestCatalogs(manifest, key, name),
+      error: null,
+    };
+  }
+
+  async function getAddonRecords() {
+    const entries = configuredEntries();
+    return Promise.all(entries.map(async function (entry) {
+      try {
+        const manifest = await loadManifest(entry.manifestUrl);
+        return makeRecord(entry, manifest);
+      } catch (e) {
+        const key = addonKey(entry.manifestUrl);
+        return {
+          key: key,
+          source: entry.source,
+          removable: entry.source === 'user',
+          builtin: entry.source !== 'user',
+          manifestUrl: entry.manifestUrl,
+          baseUrl: addonBaseUrl(entry.manifestUrl),
+          manifest: null,
+          name: 'Unavailable add-on ' + key.slice(0, 6),
+          version: '',
+          description: '',
+          logo: '',
+          resources: [],
+          types: [],
+          catalogs: [],
+          error: e.message || 'Could not load add-on manifest',
+        };
+      }
+    }));
+  }
+
+  function publicAddon(record) {
+    const out = {
+      key: record.key,
+      name: record.name,
+      version: record.version || '',
+      description: record.description || '',
+      logo: record.logo || '',
+      source: record.source,
+      builtin: !!record.builtin,
+      removable: !!record.removable,
+      resources: record.resources || [],
+      types: record.types || [],
+      catalogs: record.catalogs || [],
+      error: record.error || null,
+    };
+    return out;
+  }
+
+  function cachedAsync(cache, key, ttlMs, fn) {
+    const hit = cache.get(key);
+    if (hit && hit.expiresAt > Date.now()) return hit.promise;
+    const promise = Promise.resolve().then(fn);
+    const entry = { expiresAt: Date.now() + ttlMs, promise: promise };
+    cache.set(key, entry);
+    const clear = function () { if (cache.get(key) === entry) cache.delete(key); };
+    promise.catch(clear);
+    while (cache.size > 250) cache.delete(cache.keys().next().value);
+    return promise;
+  }
+
+  function catalogUrl(record, catalog, extras) {
+    const parts = [];
+    if (extras.genre) parts.push('genre=' + encodeURIComponent(extras.genre));
+    if (extras.search) parts.push('search=' + encodeURIComponent(extras.search));
+    if (extras.skip > 0) parts.push('skip=' + encodeURIComponent(String(extras.skip)));
+    const extra = parts.length ? '/' + parts.join('&') : '';
+    return record.baseUrl + '/catalog/' + encodeURIComponent(catalog.type) + '/' + encodeURIComponent(catalog.id) + extra + '.json';
+  }
+
+  function fetchCatalog(record, catalog, extras) {
+    extras = extras || {};
+    const genre = extras.genre ? cleanOneLine(extras.genre, 80) : '';
+    const search = extras.search ? cleanOneLine(extras.search, 100) : '';
+    const skip = Math.max(0, Math.min(100000, parseInt(extras.skip, 10) || 0));
+    const key = [record.key, catalog.type, catalog.id, genre, search, skip].join('|');
+    const ttl = search ? SEARCH_TTL_MS : CATALOG_TTL_MS;
+    return cachedAsync(catalogCache, key, ttl, async function () {
+      const data = await fetchJsonRemote(catalogUrl(record, catalog, { genre: genre, search: search, skip: skip }), {
+        maxBytes: 3 * 1024 * 1024,
+        timeout: 20000,
+      });
+      if (!data || typeof data !== 'object' || !Array.isArray(data.metas)) {
+        const err = new Error('Stremio add-on returned an invalid catalog');
+        err.httpStatus = 502;
+        throw err;
+      }
+      const metas = data.metas.map(function (m) { return normalizeMetaItem(m, catalog.type); }).filter(Boolean);
+      return {
+        metas: metas,
+        upstreamHasMore: data.hasMore !== false,
+      };
+    });
+  }
+
+  function metaUrl(record, type, id) {
+    return record.baseUrl + '/meta/' + encodeURIComponent(type) + '/' + encodeURIComponent(id) + '.json';
+  }
+
+  function fetchMeta(record, type, id) {
+    const key = [record.key, type, id].join('|');
+    return cachedAsync(metaCache, key, META_TTL_MS, async function () {
+      const data = await fetchJsonRemote(metaUrl(record, type, id), { maxBytes: 2 * 1024 * 1024, timeout: 20000 });
+      if (!data || typeof data !== 'object' || !data.meta || typeof data.meta !== 'object') {
+        const err = new Error('This add-on did not return metadata for that title');
+        err.httpStatus = 404;
+        throw err;
+      }
+      const meta = normalizeMeta(data.meta, type);
+      if (!meta) {
+        const err = new Error('This add-on did not return metadata for that title');
+        err.httpStatus = 404;
+        throw err;
+      }
+      return meta;
+    });
+  }
+
+  function streamUrl(record, type, id) {
+    return record.baseUrl + '/stream/' + encodeURIComponent(type) + '/' + encodeURIComponent(id) + '.json';
+  }
+
+  function cleanupTokenMap(map, now) {
+    map.forEach(function (value, token) {
+      if (!value || value.expiresAt <= now) map.delete(token);
+    });
+  }
+
+  function mintStreamCandidate(candidate) {
+    const now = Date.now();
+    cleanupTokenMap(streamCandidates, now);
+    while (streamCandidates.size >= 5000) streamCandidates.delete(streamCandidates.keys().next().value);
+    const token = crypto.randomBytes(24).toString('hex');
+    streamCandidates.set(token, Object.assign({ expiresAt: now + STREAM_CANDIDATE_TTL_MS }, candidate));
+    return token;
+  }
+
+  function lookupStreamCandidate(token) {
+    const key = String(token || '');
+    const candidate = streamCandidates.get(key);
+    if (!candidate || candidate.expiresAt <= Date.now()) {
+      if (candidate) streamCandidates.delete(key);
+      return null;
+    }
+    return candidate;
+  }
+
+  function mintPlaybackSession(session) {
+    const now = Date.now();
+    cleanupTokenMap(playbackSessions, now);
+    while (playbackSessions.size >= 3000) playbackSessions.delete(playbackSessions.keys().next().value);
+    const token = crypto.randomBytes(24).toString('hex');
+    playbackSessions.set(token, Object.assign({ expiresAt: now + PLAYBACK_TTL_MS }, session));
+    return token;
+  }
+
+  function lookupPlaybackSession(token) {
+    const key = String(token || '');
+    const session = playbackSessions.get(key);
+    if (!session || session.expiresAt <= Date.now()) {
+      if (session) playbackSessions.delete(key);
+      return null;
+    }
+    return session;
+  }
+
+  function normalizeStream(raw, record, index, type, id) {
+    if (!raw || typeof raw !== 'object') return null;
+    const name = cleanOneLine(raw.name, 120);
+    const title = cleanMultiline(raw.title, 3000);
+    const description = cleanMultiline(raw.description, 3000);
+    const out = {
+      id: '',
+      addonKey: record.key,
+      addonName: record.name,
+      index: index,
+      name: name,
+      title: title,
+      description: description,
+      kind: 'unavailable',
+      playable: false,
+      reason: '',
+    };
+    const hints = raw.behaviorHints && typeof raw.behaviorHints === 'object' ? raw.behaviorHints : {};
+    const headers = extractProxyHeaders(hints);
+    let unsafeDirectReason = '';
+
+    if (typeof raw.url === 'string' && raw.url.trim() && !/^magnet:/i.test(raw.url.trim())) {
+      const safe = safeUrl(raw.url, { maxLength: MAX_STREAM_URL });
+      if (safe) {
+        out.kind = 'direct';
+        out.playable = true;
+        out.id = mintStreamCandidate({
+          url: safe.toString(),
+          userAgent: headers.userAgent,
+          referrer: headers.referrer,
+          type: type,
+          id: id,
+          addonName: record.name,
+          title: title || name,
+        });
+        return out;
+      }
+      unsafeDirectReason = allowPrivateHosts
+        ? 'Stream URL is invalid'
+        : 'Stream URL is not allowed (local/private hosts are blocked)';
+    }
+
+    if (typeof raw.externalUrl === 'string' && raw.externalUrl.trim()) {
+      const ext = safeUrl(raw.externalUrl, { maxLength: 4096 });
+      if (ext) {
+        out.kind = 'external';
+        out.externalUrl = ext.toString();
+        out.reason = 'Opens in the browser';
+        return out;
+      }
+    }
+    if (raw.ytId && /^[A-Za-z0-9_-]{11}$/.test(String(raw.ytId))) {
+      out.kind = 'external';
+      out.externalUrl = 'https://www.youtube.com/watch?v=' + encodeURIComponent(String(raw.ytId));
+      out.reason = 'YouTube stream — opens on YouTube';
+      return out;
+    }
+    if (raw.infoHash || raw.fileIdx != null || Array.isArray(raw.sources) || (typeof raw.url === 'string' && /^magnet:/i.test(raw.url.trim()))) {
+      out.kind = 'torrent';
+      out.reason = 'Torrent stream — add a debrid/proxy add-on that returns a direct URL to play it here';
+      return out;
+    }
+    if (unsafeDirectReason) {
+      out.reason = unsafeDirectReason;
+      return out;
+    }
+    out.reason = 'This stream does not include a playable URL';
+    return out;
+  }
+
+  async function loadStreams(type, id) {
+    const records = await getAddonRecords();
+    const streamRecords = records.filter(function (r) { return !r.error && supportsResource(r.manifest, 'stream', type, id); });
+    if (!streamRecords.length) {
+      return { streams: [], addonsQueried: 0, truncated: false, errors: [] };
+    }
+    const settled = await Promise.allSettled(streamRecords.map(async function (record) {
+      const data = await fetchJsonRemote(streamUrl(record, type, id), { maxBytes: 3 * 1024 * 1024, timeout: 20000 });
+      if (!data || typeof data !== 'object' || !Array.isArray(data.streams)) {
+        const err = new Error('Stremio add-on returned an invalid stream list');
+        err.httpStatus = 502;
+        throw err;
+      }
+      return data.streams;
+    }));
+    const streams = [];
+    const errors = [];
+    let truncated = false;
+    settled.forEach(function (result, i) {
+      const record = streamRecords[i];
+      if (result.status === 'rejected') {
+        const err = result.reason || {};
+        if (err.upstreamStatus !== 404) errors.push({ addon: record.name, message: err.message || 'Could not load streams' });
+        return;
+      }
+      for (let j = 0; j < result.value.length; j++) {
+        if (streams.length >= 150) { truncated = true; break; }
+        const normalized = normalizeStream(result.value[j], record, j, type, id);
+        if (normalized) streams.push(normalized);
+      }
+    });
+    return { streams: streams, addonsQueried: streamRecords.length, truncated: truncated, errors: errors };
+  }
+
+  function attach(app, attachHooks) {
+    hooks.subscribeStream = attachHooks && attachHooks.subscribeStream;
+    hooks.parseStart = attachHooks && attachHooks.parseStart;
+    hooks.sendJson = attachHooks && attachHooks.sendJson;
+
+    app.get('/api/stremio/addons', async function (req, res) {
+      try {
+        const records = await getAddonRecords();
+        res.set('Cache-Control', 'no-store').json({
+          defaultAddon: 'Cinemeta',
+          addons: records.map(publicAddon),
+        });
+      } catch (e) {
+        res.status(502).json({ error: 'Could not load Stremio add-ons' });
+      }
+    });
+
+    app.post('/api/stremio/addons', express.json({ limit: '16kb' }), async function (req, res) {
+      try {
+        const raw = req.body && typeof req.body.url === 'string' ? req.body.url : '';
+        const manifestUrl = normalizeAddon(raw);
+        if (!manifestUrl) {
+          return res.status(400).json({ error: 'Enter a valid public http(s) Stremio add-on manifest URL (or stremio:// link)' });
+        }
+        const existing = configuredEntries();
+        if (existing.some(function (e) { return e.manifestUrl === manifestUrl; })) {
+          return res.status(409).json({ error: 'That add-on is already configured' });
+        }
+        const userUrls = readUserAddonUrls();
+        if (userUrls.length >= maxUserAddons && userUrls.indexOf(manifestUrl) < 0) {
+          return res.status(400).json({ error: 'Too many user add-ons configured (limit ' + maxUserAddons + ')' });
+        }
+        let manifest;
+        try {
+          manifest = await loadManifest(manifestUrl);
+        } catch (e) {
+          return res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load the add-on manifest' });
+        }
+        const latest = readUserAddonUrls();
+        if (latest.indexOf(manifestUrl) < 0) {
+          latest.push(manifestUrl);
+          writeUserAddonUrls(latest);
+        }
+        const record = makeRecord({ manifestUrl: manifestUrl, source: 'user' }, manifest);
+        res.status(201).set('Cache-Control', 'no-store').json({ addon: publicAddon(record) });
+      } catch (e) {
+        res.status(500).json({ error: 'Could not save the add-on' });
+      }
+    });
+
+    app.delete('/api/stremio/addons', function (req, res) {
+      try {
+        const key = cleanOneLine(req.query && req.query.key, 32);
+        if (!/^[a-f0-9]{16}$/.test(key)) return res.status(400).json({ error: 'Invalid add-on key' });
+        const userUrls = readUserAddonUrls();
+        const removeIndex = userUrls.findIndex(function (url) { return addonKey(url) === key; });
+        if (removeIndex < 0) {
+          const isBuiltin = configuredEntries().some(function (e) { return addonKey(e.manifestUrl) === key; });
+          if (isBuiltin) return res.status(400).json({ error: 'Built-in add-ons cannot be removed' });
+          return res.status(404).json({ error: 'Add-on not found' });
+        }
+        userUrls.splice(removeIndex, 1);
+        writeUserAddonUrls(userUrls);
+        res.json({ ok: true });
+      } catch (e) {
+        res.status(500).json({ error: 'Could not update add-ons' });
+      }
+    });
+
+    app.get('/api/stremio/catalog', async function (req, res) {
+      try {
+        const type = cleanOneLine(req.query && req.query.type, 32);
+        const id = cleanOneLine(req.query && req.query.id, 128);
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9._:-]{1,128}$/.test(id)) {
+          return res.status(400).json({ error: 'type and catalog id are required' });
+        }
+        const records = await getAddonRecords();
+        const wantedKey = cleanOneLine(req.query && req.query.addon, 32);
+        let record = null;
+        let catalog = null;
+        if (wantedKey) {
+          record = records.find(function (r) { return r.key === wantedKey; }) || null;
+          if (!record) return res.status(404).json({ error: 'Add-on not found' });
+          if (record.error) return res.status(502).json({ error: record.error });
+          catalog = record.catalogs.find(function (c) { return c.type === type && c.id === id; }) || null;
+          if (!catalog) return res.status(404).json({ error: 'Catalog not found on this add-on' });
+        } else {
+          for (const candidate of records) {
+            if (!candidate.manifest) continue;
+            const c = candidate.catalogs.find(function (x) { return x.type === type && x.id === id; });
+            if (c) { record = candidate; catalog = c; break; }
+          }
+          if (!record) return res.status(404).json({ error: 'Catalog not found on any configured add-on' });
+        }
+        const genre = cleanOneLine(req.query && req.query.genre, 80);
+        const search = cleanOneLine(req.query && req.query.search, 100);
+        const skip = Math.max(0, Math.min(100000, parseInt(req.query && req.query.skip, 10) || 0));
+        if (search && !catalog.supportsSearch) return res.status(400).json({ error: 'This catalog does not support search' });
+        if (!genre && catalog.extraRequired.indexOf('genre') >= 0) {
+          return res.status(400).json({ error: 'This catalog requires a genre' });
+        }
+        const data = await fetchCatalog(record, catalog, { genre: genre, search: search, skip: skip });
+        const hasMore = !!(catalog.supportsSkip && data.upstreamHasMore && data.metas.length > 0);
+        res.set('Cache-Control', 'no-store').json({
+          addon: { key: record.key, name: record.name },
+          catalog: {
+            key: catalog.key, type: catalog.type, id: catalog.id, name: catalog.name,
+            addonKey: catalog.addonKey, addonName: catalog.addonName,
+          },
+          skip: skip,
+          metas: data.metas,
+          hasMore: hasMore,
+          nextSkip: skip + data.metas.length,
+        });
+      } catch (e) {
+        res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load catalog' });
+      }
+    });
+
+    app.get('/api/stremio/search', async function (req, res) {
+      try {
+        const q = cleanOneLine(req.query && req.query.q, 100);
+        if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search' });
+        const records = await getAddonRecords();
+        const tasks = [];
+        for (const record of records) {
+          if (!record.manifest) continue;
+          const seenTypes = new Set();
+          for (const catalog of record.catalogs) {
+            if (!catalog.supportsSearch || seenTypes.has(catalog.type)) continue;
+            if (catalog.extraRequired.indexOf('genre') >= 0) continue;
+            seenTypes.add(catalog.type);
+            tasks.push({ record: record, catalog: catalog });
+            if (seenTypes.size >= 4) break;
+          }
+        }
+        if (!tasks.length) {
+          return res.json({ query: q, items: [], searchAvailable: false, errors: [] });
+        }
+        const selected = tasks.slice(0, 12);
+        const settled = await Promise.allSettled(selected.map(function (task) {
+          return fetchCatalog(task.record, task.catalog, { search: q, skip: 0 });
+        }));
+        const items = [];
+        const seen = new Set();
+        const errors = [];
+        settled.forEach(function (result, i) {
+          const record = selected[i].record;
+          if (result.status === 'rejected') {
+            errors.push({ addon: record.name, message: (result.reason && result.reason.message) || 'Search failed' });
+            return;
+          }
+          for (const meta of result.value.metas) {
+            const dedupeKey = meta.type + ':' + meta.id;
+            if (seen.has(dedupeKey)) continue;
+            seen.add(dedupeKey);
+            items.push(meta);
+            if (items.length >= 60) break;
+          }
+        });
+        res.set('Cache-Control', 'no-store').json({ query: q, items: items, searchAvailable: true, errors: errors });
+      } catch (e) {
+        res.status(e.httpStatus || 502).json({ error: e.message || 'Search failed' });
+      }
+    });
+
+    app.get('/api/stremio/meta', async function (req, res) {
+      try {
+        const type = cleanOneLine(req.query && req.query.type, 32);
+        const id = cleanOneLine(req.query && req.query.id, 256);
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id)) {
+          return res.status(400).json({ error: 'type and id are required' });
+        }
+        const records = await getAddonRecords();
+        const wantedKey = cleanOneLine(req.query && req.query.addon, 32);
+        let candidates;
+        if (wantedKey) {
+          const record = records.find(function (r) { return r.key === wantedKey; }) || null;
+          if (!record) return res.status(404).json({ error: 'Add-on not found' });
+          if (record.error) return res.status(502).json({ error: record.error });
+          candidates = [record];
+        } else {
+          candidates = records.filter(function (r) { return !r.error && supportsResource(r.manifest, 'meta', type, id); });
+        }
+        if (!candidates.length) {
+          return res.status(404).json({ error: 'No configured add-on provides metadata for that title' });
+        }
+        let lastError = null;
+        for (const record of candidates.slice(0, 10)) {
+          if (!supportsResource(record.manifest, 'meta', type, id)) {
+            lastError = new Error('This add-on does not provide metadata for that title');
+            lastError.httpStatus = 400;
+            continue;
+          }
+          try {
+            const meta = await fetchMeta(record, type, id);
+            return res.set('Cache-Control', 'no-store').json({
+              addon: { key: record.key, name: record.name },
+              meta: meta,
+            });
+          } catch (e) {
+            lastError = e;
+            if (e.httpStatus === 404) continue;
+          }
+        }
+        res.status((lastError && lastError.httpStatus) || 502).json({
+          error: (lastError && lastError.message) || 'Could not load metadata',
+        });
+      } catch (e) {
+        res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load metadata' });
+      }
+    });
+
+    app.get('/api/stremio/streams', async function (req, res) {
+      try {
+        const type = cleanOneLine(req.query && req.query.type, 32);
+        const id = cleanOneLine(req.query && req.query.id, 256);
+        if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id)) {
+          return res.status(400).json({ error: 'type and id are required' });
+        }
+        const result = await loadStreams(type, id);
+        res.set('Cache-Control', 'no-store').json({
+          type: type,
+          id: id,
+          streams: result.streams,
+          addonsQueried: result.addonsQueried,
+          truncated: result.truncated,
+          errors: result.errors,
+        });
+      } catch (e) {
+        res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load streams' });
+      }
+    });
+
+    app.post('/api/stremio/play', function (req, res) {
+      try {
+        const codec = String((req.query && req.query.codec) || 'h264');
+        if (codec !== 'h264' && codec !== 'h265') {
+          return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
+        }
+        const token = String((req.query && req.query.stream) || '');
+        if (!/^[a-f0-9]{48}$/.test(token)) return res.status(400).json({ error: 'Invalid stream selection' });
+        const candidate = lookupStreamCandidate(token);
+        if (!candidate) {
+          return res.status(404).json({ error: 'Stream selection expired — choose the stream again' });
+        }
+        const safe = safeUrl(candidate.url, { maxLength: MAX_STREAM_URL });
+        if (!safe) return res.status(400).json({ error: 'Stream URL is not allowed' });
+        const live = !(candidate.type === 'movie' || candidate.type === 'series');
+        const playbackToken = mintPlaybackSession({
+          url: safe.toString(),
+          live: live,
+          type: candidate.type,
+          id: candidate.id,
+          addonName: candidate.addonName || '',
+          title: candidate.title || '',
+          userAgent: candidate.userAgent || '',
+          referrer: candidate.referrer || '',
+        });
+        res.set('Cache-Control', 'no-store').json({
+          token: playbackToken,
+          live: live,
+          codec: codec,
+          type: candidate.type,
+          id: candidate.id,
+          expiresIn: PLAYBACK_TTL_MS / 1000,
+        });
+      } catch (e) {
+        res.status(500).json({ error: 'Could not create a playback session' });
+      }
+    });
+  }
+
+  function streamOverWebSocket(ws, token, scale, codec, start) {
+    const session = lookupPlaybackSession(token);
+    const fail = function (message) {
+      if (hooks.sendJson) hooks.sendJson(ws, { type: 'error', message: message });
+      try { ws.close(); } catch (e) {}
+    };
+    if (!session) {
+      fail('Stremio playback session expired; choose the stream again');
+      return;
+    }
+    if (!hooks.subscribeStream || !hooks.parseStart) {
+      fail('Streaming is not available on this server');
+      return;
+    }
+    const safe = safeUrl(session.url, { maxLength: MAX_STREAM_URL });
+    if (!safe) {
+      fail('Stream URL is not allowed');
+      return;
+    }
+    hooks.subscribeStream(ws, {
+      type: 'stremio',
+      url: safe.toString(),
+      live: !!session.live,
+      realtime: !session.live,
+      codec: codec,
+      start: session.live ? 0 : hooks.parseStart(start),
+      userAgent: session.userAgent || '',
+      referrer: session.referrer || '',
+    }, scale || '1280:720');
+  }
+
+  return {
+    attach: attach,
+    streamOverWebSocket: streamOverWebSocket,
+  };
+}
+
+module.exports = createStremio;
+module.exports.isSafeRemoteUrl = isSafeRemoteUrl;
+module.exports.normalizeAddonInput = normalizeAddonInput;
+module.exports.hostBlocked = hostBlocked;
+module.exports.validateManifest = validateManifest;

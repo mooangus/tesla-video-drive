@@ -17,11 +17,13 @@ services:
     environment:
       PORT: "8742"
       HOST: 0.0.0.0
-      # Keep the server-side token store on the persistent volume below
+      # Keep server-side token/add-on stores on the persistent volume below
       YOUTUBE_OAUTH_STORE: /app/data/youtube-oauth.json
+      STREMIO_ADDONS_STORE: /app/data/stremio-addons.json
     volumes:
       - tesla-reports:/app/probe-reports
-      # Persists the optional YouTube OAuth token store (youtube-oauth.json)
+      # Persists the YouTube OAuth token store (youtube-oauth.json) and
+      # user-added Stremio add-ons (stremio-addons.json)
       - tesla-oauth:/app/data
     devices:
       - /dev/dri:/dev/dri
