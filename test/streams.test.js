@@ -53,6 +53,14 @@ fs.writeFileSync(fakeFfmpeg, [
 ].join('\n'));
 fs.chmodSync(fakeFfmpeg, 0o755);
 
+const fakeFfprobe = path.join(bin, 'ffprobe');
+fs.writeFileSync(fakeFfprobe, [
+  '#!/bin/sh',
+  'printf \'%s\' \'{"streams":[{}]}\'',
+  '',
+].join('\n'));
+fs.chmodSync(fakeFfprobe, 0o755);
+
 process.env.YT_DLP = fakeYtdlp;
 process.env.PATH = bin + path.delimiter + (process.env.PATH || '');
 process.env.FAKE_YTDLP_LOG = ytLog;

@@ -58,14 +58,14 @@ Pages:
 ## Requirements
 
 - Node.js 18+
-- ffmpeg (with libx264, libx265 and aac support)
+- ffmpeg and ffprobe (with libx264, libx265 and aac support plus the `zscale`, `tonemap` and `lut3d` filters for HDR/Dolby Vision conversion)
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) (install via `pip install yt-dlp`)
 
 ## Installation
 
 ### 1. System dependencies
 
-The server requires **ffmpeg** and **yt-dlp** on your system:
+The server requires **ffmpeg** (with **ffprobe**) and **yt-dlp** on your system:
 
 ```bash
 # Debian/Ubuntu
@@ -80,9 +80,10 @@ scoop install ffmpeg yt-dlp
 # or download manually: https://ffmpeg.org / https://github.com/yt-dlp/yt-dlp
 ```
 
-Verify both are available:
+Verify they are available:
 ```bash
 ffmpeg -version | head -1
+ffprobe -version | head -1
 yt-dlp --version
 ```
 
@@ -488,6 +489,17 @@ The same single-stream pipeline, driven by yt-dlp:
 
 With no `YOUTUBE_API_KEY`, the catalog uses yt-dlp on YouTube search results filtered to "this week" and limited to 3 hours; Trending requires the API key, while Live uses yt-dlp live search. The default catalog is pre-warmed at server startup; other categories take ~10 seconds on first load and are cached in memory. Each category loads up to 48 entries — the first page shows 24 and **Show more** reveals the rest.
 
+### HDR and Dolby Vision
+
+The canvas player renders 8-bit SDR H.264/H.265, so the server checks the first video stream with `ffprobe` when a stream starts (result cached for 30 minutes) and tone-maps wide-gamut/HDR sources before encoding:
+
+- **HDR10 (PQ / SMPTE 2084) and HLG**: converted with `zscale` to linear light and BT.709 primaries, tone-mapped with `tonemap=hable`, then encoded as BT.709 limited-range `yuv420p`.
+- **Dolby Vision Profile 8**: uses the backwards-compatible base layer (HDR10 or HLG) with the same tone-mapper; no Dolby-specific step is needed. Profile 8 streams whose base layer is SDR (compatibility id 2) play as SDR.
+- **Dolby Vision Profile 5**: pixels are stored in IPTPQc2 with no compatible transfer/primaries tags, which is why naive decoders produce the green/purple cast. The server converts the decoded BT.2020 planes through the bundled 33³ 3D LUT [`server/dv-p5-iptpqc2.cube`](server/dv-p5-iptpqc2.cube) (IPTPQc2 → BT.2020 PQ RGB) and then applies the same HDR-to-SDR tone-mapper. Regenerate the LUT with `node scripts/generate-iptpqc2-lut.js [size] [output]` if you want a larger grid (e.g. 49 or 65) or to audit the transform.
+- **SDR streams pay nothing**: the probe is skipped if it fails/times out and the original fast `scale` filter is used. Probe failures, missing `ffprobe`, and unparseable metadata all fall back to the SDR path rather than blocking playback.
+
+Limitations: converting P5 ignores dynamic per-scene RPU metadata (the static IPTPQc2 transform is applied), and HDR10+/DV dynamic metadata is not used; DRM-protected Dolby Vision sources cannot be decoded by this pipeline. The extra filters and 3D LUT cost CPU — expect lower throughput than the plain SDR path, especially on low-power hosts.
+
 ### Why H.264/H.265 over WebSocket?
 
 Modern video codecs decoded with the browser's native WebCodecs API beat raw-frame approaches on quality per bit:
@@ -522,7 +534,8 @@ The `<video>` element is hooked by Tesla's system — they call `video.pause()` 
 - **Microphone**: `getUserMedia` is blocked at the Chromium compilation level. Not bypassable from JavaScript.
 - **Audio autoplay**: browsers may suspend the WebAudio `AudioContext` until a user gesture; the player shows **Tap to enable sound** to resume it. Video can still render on the canvas while audio is unlocking.
 - **No native controls**: Volume, playback, and seeking must be controlled via the custom UI
-- **ffmpeg dependency**: The server requires ffmpeg on the path with libx264, libx265 and aac support
+- **ffmpeg dependency**: The server requires ffmpeg/ffprobe on the path with libx264, libx265, aac and the `zscale`/`tonemap`/`lut3d` filters (used for HDR/Dolby Vision sources)
+- **HDR/Dolby Vision CPU cost**: HDR10/HLG and especially Dolby Vision Profile 5 streams run extra colour-conversion filters (including a software 3D LUT) and are not dynamically tone-mapped from RPU metadata; see [HDR and Dolby Vision](#hdr-and-dolby-vision)
 - **YouTube VOD**: scrubbing/seek and resume restart the single stream at the target offset (`ffmpeg -ss` HTTP range seek on cached direct URLs); expect roughly 1–4 s before playback resumes, and seeking lands on the nearest keyframe, so the actual restart point can be a few seconds off. Live channel links are resolved when opened and only play while the channel is actively broadcasting. Without a YouTube Data API key, Live results come from yt-dlp search and may be less complete; Trending is unavailable. Some videos still need yt-dlp's JS challenge solver, adding a few seconds to the first play of that video.
 - **Resume accuracy**: seeking cuts at a keyframe near the requested offset, so the actual restart point can be a few seconds off; video and audio are muxed from the same offset.
 
@@ -541,7 +554,7 @@ npm test
 - `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: single-stream video+audio muxing, direct URL resolution caching for video (per quality) and audio, VOD `-ss` seeking, live-mode reconnect flags, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
 - `test/youtube-live.test.js` and `test/youtube-live-api.test.js` — keyless live-result filtering and channel `/live` URL resolution, plus mocked Data API top-live ranking and viewer counts.
 - `test/iptv.test.js` — mocked Xtream account/categories/Live/VOD/Series/EPG responses, secret-free API objects, opaque playback grants, and single-stream muxed WebSocket playback through the shared FFmpeg paths.
-- `test/stremio.test.js` — add-on URL normalization/private-host blocking, add-on add/remove/persistence with opaque keys, mocked manifests/catalogs (including redirects)/search/meta/episodes/streams, secret-free API responses, stream classification (direct/torrent/external/unsafe), opaque playback grants, and VOD-seek/header/live ffmpeg arguments through `/ws/stream?stremio=`.
+- `test/stremio.test.js` — add-on URL normalization/private-host blocking, add-on add/remove/persistence with opaque keys, mocked manifests/catalogs (including redirects)/search/meta/episodes/streams, secret-free API responses, stream classification (direct/torrent/external/unsafe), opaque playback grants, VOD-seek/header/live ffmpeg arguments through `/ws/stream?stremio=`, and HDR10/HLG/Dolby Vision Profile 5 & 8 filter selection plus probe-failure SDR fallback.
 - `test/youtube-oauth.test.js` — with a mocked Google OAuth/YouTube Data API (`global.fetch`) and a temp token store: login redirect/scope/state cookie, callback state validation and 0600 token persistence, account status, signed-in subscriptions feed (aggregation/cache), playlists, playlist videos, liked videos, automatic access-token refresh, revoked-refresh-token cleanup, and logout.
 
 CI runs the same suite on Node 20 and 22 via [`.github/workflows/test.yml`](.github/workflows/test.yml). The Docker image build remains in its own workflow.

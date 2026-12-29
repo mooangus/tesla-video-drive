@@ -3129,7 +3129,159 @@ function iptvLiveInputArgs() {
 // audioInput selects which ffmpeg input supplies audio (0 for single-source
 // streams, 1 for YouTube where video and audio are separate direct URLs).
 
-function h265VideoArgs(rate, scale, audioInput) {
+// ============================================================
+// HDR / DOLBY VISION COLOUR HANDLING
+// ============================================================
+// The canvas player always decodes 8-bit H.264/H.265 SDR. HDR10/HLG sources
+// must be tone-mapped to BT.709 or their colours look washed out when the PQ
+// values are interpreted as SDR. Dolby Vision Profile 5 stores pixels in
+// IPTPQc2 without backwards-compatible transfer/primaries tags; it needs an
+// extra IPTPQc2 -> BT.2020 PQ transform (3D LUT) before the same tone-mapper,
+// otherwise greens/purples are badly shifted.
+const DV_P5_LUT_PATH = path.join(__dirname, 'dv-p5-iptpqc2.cube');
+const HDR_PROBE_CACHE = new Map();
+const HDR_PROBE_TTL_MS = 30 * 60 * 1000;
+const HDR_PROBE_TIMEOUT_MS = 10000;
+
+function hdrProbeCacheSet(key, hdr) {
+  const now = Date.now();
+  HDR_PROBE_CACHE.set(key, { hdr: hdr, at: now });
+  if (HDR_PROBE_CACHE.size <= 500) return;
+  for (const entry of Array.from(HDR_PROBE_CACHE.entries())) {
+    if (HDR_PROBE_CACHE.size <= 500) break;
+    if (now - entry[1].at > HDR_PROBE_TTL_MS) HDR_PROBE_CACHE.delete(entry[0]);
+  }
+  while (HDR_PROBE_CACHE.size > 500) HDR_PROBE_CACHE.delete(HDR_PROBE_CACHE.keys().next().value);
+}
+
+function classifyHdrInfo(info) {
+  const stream = info && Array.isArray(info.streams) && info.streams[0];
+  if (!stream || typeof stream !== 'object') return null;
+  let dvProfile = null;
+  let dvCompat = null;
+  const sideData = Array.isArray(stream.side_data_list) ? stream.side_data_list : [];
+  for (const item of sideData) {
+    if (!item || typeof item !== 'object') continue;
+    const type = String(item.side_data_type || '');
+    if (!/dovi|dolby vision/i.test(type) && !Object.prototype.hasOwnProperty.call(item, 'dv_profile')) continue;
+    const profile = parseInt(item.dv_profile, 10);
+    if (Number.isFinite(profile)) dvProfile = profile;
+    const compat = parseInt(item.dv_bl_signal_compatibility_id, 10);
+    if (Number.isFinite(compat)) dvCompat = compat;
+  }
+  if (dvProfile === 5) return { kind: 'dolby-p5' };
+
+  const trc = String(stream.color_transfer || '').toLowerCase();
+  let transfer = '';
+  if (trc === 'smpte2084') transfer = 'smpte2084';
+  else if (trc === 'arib-std-b67') transfer = 'arib-std-b67';
+  else if (dvProfile && dvProfile !== 5) {
+    // Profile 8.x can omit colour tags on some sources; the compatibility id
+    // tells us whether the base layer is HDR10 (1) or HLG (4).
+    if (dvCompat === 1) transfer = 'smpte2084';
+    else if (dvCompat === 4) transfer = 'arib-std-b67';
+  }
+  if (!transfer) return null;
+
+  const matrix = String(stream.color_space || '').toLowerCase() === 'bt2020c' ? 'bt2020c' : 'bt2020nc';
+  const range = ['pc', 'full', 'jpeg'].includes(String(stream.color_range || '').toLowerCase()) ? 'full' : 'limited';
+  return { kind: 'hdr', transfer: transfer, primaries: 'bt2020', matrix: matrix, range: range };
+}
+
+function escapeFilterPath(p) {
+  return String(p).replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'").replace(/,/g, '\\,');
+}
+
+function hdrVideoFilter(scale, hdr) {
+  if (!hdr) return 'scale=' + scale + ':flags=fast_bilinear';
+  if (hdr.kind === 'dolby-p5') {
+    return 'scale=' + scale + ':flags=fast_bilinear:in_range=full:in_color_matrix=bt2020:out_range=full'
+      + ',format=gbrp16le,lut3d=file=' + escapeFilterPath(DV_P5_LUT_PATH)
+      + ',setparams=colorspace=gbr:color_primaries=bt2020:color_trc=smpte2084:range=full'
+      + ',zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709'
+      + ',tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+  }
+  return 'scale=' + scale + ':flags=fast_bilinear'
+    + ',zscale=transferin=' + hdr.transfer + ':primariesin=' + hdr.primaries
+    + ':matrixin=' + hdr.matrix + ':rangein=' + hdr.range + ':t=linear:npl=100'
+    + ',format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0'
+    + ',zscale=t=bt709:m=bt709:r=tv,format=yuv420p';
+}
+
+// Probe the first video stream for HDR/DV metadata. Failure or timeout falls
+// back to the old SDR path so an unreachable/funny probe never blocks
+// playback. The probe only receives the server-side stream URL and the same
+// sanitized proxy headers/protocol whitelist as ffmpeg.
+function probeHdrInfo(source, url, procs) {
+  source = source || {};
+  const key = url + '\n' + (source.userAgent || '') + '\n' + (source.referrer || '');
+  const now = Date.now();
+  const cached = HDR_PROBE_CACHE.get(key);
+  if (cached && now - cached.at < HDR_PROBE_TTL_MS) return Promise.resolve(cached.hdr);
+  if (cached) HDR_PROBE_CACHE.delete(key);
+
+  return new Promise(function (resolve) {
+    const args = [
+      '-v', 'error',
+      '-rw_timeout', '8000000',
+      '-analyzeduration', '2000000',
+      '-probesize', '2000000',
+      '-protocol_whitelist', 'http,https,tcp,tls,crypto',
+      '-select_streams', 'v:0',
+      '-show_entries', 'stream=codec_name,pix_fmt,color_space,color_transfer,color_primaries,color_range:stream_side_data',
+      '-of', 'json',
+    ];
+    if (source.userAgent) args.push('-user_agent', source.userAgent);
+    if (source.referrer) args.push('-headers', 'Referer: ' + source.referrer + '\r\n');
+    args.push(url);
+
+    let proc;
+    try {
+      proc = spawn('ffprobe', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      return resolve(null);
+    }
+    if (procs) procs.push(proc);
+    let settled = false;
+    let out = '';
+    const timer = setTimeout(function () { finish({ ok: false, hdr: null }); }, HDR_PROBE_TIMEOUT_MS);
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (procs) {
+        const i = procs.indexOf(proc);
+        if (i >= 0) procs.splice(i, 1);
+      }
+      if (!result.ok) killProc(proc);
+      resolve(result);
+    }
+
+    proc.stdout.on('data', function (d) {
+      out += d.toString();
+      if (out.length > 262144) out = out.slice(-131072);
+    });
+    proc.stderr.on('data', function () {});
+    proc.on('error', function () { finish({ ok: false, hdr: null }); });
+    proc.on('close', function () {
+      if (settled) return;
+      let result = { ok: false, hdr: null };
+      try {
+        const parsed = JSON.parse(out);
+        if (parsed && Array.isArray(parsed.streams) && parsed.streams.length) {
+          result = { ok: true, hdr: classifyHdrInfo(parsed) };
+        }
+      } catch (e) {}
+      finish(result);
+    });
+  }).then(function (result) {
+    if (result.ok) hdrProbeCacheSet(key, result.hdr);
+    return result.hdr;
+  });
+}
+
+function h265VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
   return [
     '-map', '0:v:0',
@@ -3149,7 +3301,7 @@ function h265VideoArgs(rate, scale, audioInput) {
     '-sc_threshold', '0',
     '-bf', '0',
     '-threads', '2',
-    '-vf', 'scale=' + scale + ':flags=fast_bilinear',
+    '-vf', videoFilter || ('scale=' + scale + ':flags=fast_bilinear'),
     '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
     '-f', 'mpegts',
     '-muxdelay', '0.1', '-muxpreload', '0',
@@ -3159,12 +3311,12 @@ function h265VideoArgs(rate, scale, audioInput) {
 
 // Video encode args selector: choose the right codec args based on source.codec
 // (H.264/H.265 video + AAC audio only)
-function videoEncodeArgs(rate, scale, codec, audioInput) {
-  if (codec === 'h265') return h265VideoArgs(rate, scale, audioInput);
-  return h264VideoArgs(rate, scale, audioInput);
+function videoEncodeArgs(rate, scale, codec, audioInput, videoFilter) {
+  if (codec === 'h265') return h265VideoArgs(rate, scale, audioInput, videoFilter);
+  return h264VideoArgs(rate, scale, audioInput, videoFilter);
 }
 
-function h264VideoArgs(rate, scale, audioInput) {
+function h264VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
   return [
     '-map', '0:v:0',
@@ -3181,7 +3333,7 @@ function h264VideoArgs(rate, scale, audioInput) {
     '-sc_threshold', '0',
     '-bf', '0',
     '-threads', '2',
-    '-vf', 'scale=' + scale + ':flags=fast_bilinear',
+    '-vf', videoFilter || ('scale=' + scale + ':flags=fast_bilinear'),
     '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
     '-f', 'mpegts',
     '-muxdelay', '0.1', '-muxpreload', '0',
@@ -3230,9 +3382,11 @@ function createStreamJob(key, source, scale) {
     for (const sub of job.subs) { try { sub.ws.close(); } catch (e) {} }
   }
 
-  function startFfmpeg(streamUrl) {
+  async function startFfmpeg(streamUrl) {
     if (stopped) return;
     setStatus('Starting stream...');
+    const hdr = await probeHdrInfo(source, streamUrl, procs);
+    if (stopped) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     // Live provider streams keep input pacing. Other hub sources (Twitch HLS,
     // IPTV VOD/series) are paced by the output pacer below: input `-re` stalls
@@ -3248,7 +3402,7 @@ function createStreamJob(key, source, scale) {
     if (source.referrer) args.push('-headers', 'Referer: ' + source.referrer + '\r\n');
     args.push.apply(args, FFMPEG_INPUT_SAFETY);
     args.push('-i', streamUrl);
-    args.push.apply(args, videoEncodeArgs(rate, scale, source.codec));
+    args.push.apply(args, videoEncodeArgs(rate, scale, source.codec, 0, hdrVideoFilter(scale, hdr)));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     pacer = createStreamPacer({
@@ -3304,7 +3458,9 @@ function createStreamJob(key, source, scale) {
   }
 
   if (source.type === 'url' || source.type === 'iptv' || source.type === 'stremio') {
-    startFfmpeg(source.url);
+    startFfmpeg(source.url).catch(function (e) {
+      endAll('ffmpeg failed: ' + String(e && e.message || e).slice(0, 100));
+    });
   } else {
     job.status = 'Resolving ' + source.channel + '...';
     const maxHeight = parseInt(String(scale).split(':')[1], 10) || 720;
@@ -3331,7 +3487,9 @@ function createStreamJob(key, source, scale) {
       if (code !== 0 || !first) return endAll('Channel offline or not found');
       if (!isAllowedStreamUrl(first)) return endAll('Stream URL not allowed');
       ffmpegStarted = true;
-      startFfmpeg(first);
+      startFfmpeg(first).catch(function (e) {
+        endAll('ffmpeg failed: ' + String(e && e.message || e).slice(0, 100));
+      });
     });
   }
 
@@ -3595,7 +3753,9 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     return { video: results[0].value, audio: audio };
   }
 
-  function spawnStream(info, from, retried) {
+  async function spawnStream(info, from, retried) {
+    if (closed) return;
+    const hdr = await probeHdrInfo(null, info.video.url, procs);
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     function addInput(url) {
@@ -3609,7 +3769,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     }
     addInput(info.video.url);
     if (info.audio) addInput(info.audio.url);
-    args.push.apply(args, videoEncodeArgs(rate, scale, codec, info.audio ? 1 : 0));
+    args.push.apply(args, videoEncodeArgs(rate, scale, codec, info.audio ? 1 : 0, hdrVideoFilter(scale, hdr)));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     const a = { ffmpeg: ffmpeg, from: from, started: false, pacer: null };
@@ -3681,7 +3841,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         if (info.audio) invalidateYouTubeDirect(info.audio.key, info.audio.url);
         if (!retried) {
           resolveSources({ refresh: true, forceJs: true, live: live })
-            .then(function (fresh) { if (!closed) spawnStream(fresh, from, true); })
+            .then(function (fresh) { if (!closed) return spawnStream(fresh, from, true); })
             .catch(function (e) {
               fail(lastLine(e.message) || 'Could not resolve YouTube video stream');
             });
@@ -3715,7 +3875,9 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     return;
   }
   if (closed) return;
-  spawnStream(info, requestedStart, false);
+  spawnStream(info, requestedStart, false).catch(function (e) {
+    fail(lastLine(e && e.message) || 'Could not start YouTube video stream');
+  });
 }
 
 // ============================================================

@@ -21,6 +21,19 @@ fs.writeFileSync(fakeFfmpeg, [
 ].join('\n'));
 fs.chmodSync(fakeFfmpeg, 0o755);
 
+const fakeFfprobe = path.join(bin, 'ffprobe');
+fs.writeFileSync(fakeFfprobe, `#!/bin/sh
+case "$*" in
+  *hdr10.mp4*) printf '%s' '{"streams":[{"color_space":"bt2020nc","color_transfer":"smpte2084","color_primaries":"bt2020","color_range":"tv"}]}' ;;
+  *hlg.mp4*) printf '%s' '{"streams":[{"color_space":"bt2020nc","color_transfer":"arib-std-b67","color_primaries":"bt2020","color_range":"tv"}]}' ;;
+  *dv8.mp4*) printf '%s' '{"streams":[{"pix_fmt":"yuv420p10le","color_range":"tv","side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_bl_signal_compatibility_id":1}]}]}' ;;
+  *dv5.mp4*) printf '%s' '{"streams":[{"pix_fmt":"yuv420p10le","color_range":"pc","side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":5}]}]}' ;;
+  *probe-fail.mp4*) exit 1 ;;
+  *) printf '%s' '{"streams":[{}]}' ;;
+esac
+`);
+fs.chmodSync(fakeFfprobe, 0o755);
+
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.PATH = bin + path.delimiter + (process.env.PATH || '');
@@ -163,6 +176,16 @@ global.fetch = async function (input, init) {
   if (host === 'cinemeta.test' && url.pathname === '/meta/movie/missing.json') return jsonResponse({ error: 'not found' }, 404);
   const decodedPath = decodeURIComponent(url.pathname);
   if (host === 'streams.test' && decodedPath === '/stream/movie/tt1.json') return jsonResponse({ streams: movieStreams });
+  if (host === 'streams.test' && decodedPath === '/stream/movie/tt3.json') {
+    return jsonResponse({ streams: [
+      { name: 'SDR', url: 'https://cdn.stream.test/sdr.mp4' },
+      { name: 'HDR10', url: 'https://cdn.stream.test/hdr10.mp4' },
+      { name: 'HLG', url: 'https://cdn.stream.test/hlg.mp4' },
+      { name: 'DV8', url: 'https://cdn.stream.test/dv8.mp4' },
+      { name: 'DV5', url: 'https://cdn.stream.test/dv5.mp4' },
+      { name: 'ProbeFail', url: 'https://cdn.stream.test/probe-fail.mp4' },
+    ] });
+  }
   if (host === 'streams.test' && decodedPath === '/stream/series/tt2:1:1.json') {
     return jsonResponse({ streams: [{ name: 'Episode Direct', title: 'Episode 1', url: 'https://cdn.stream.test/episode1.mp4' }] });
   }
@@ -505,4 +528,47 @@ test('Stremio playback grants opaque tokens and streams VOD seeks/headers and li
   assert.equal(r.status, 404);
   const badWs = await wsPlay(wsBase + '/ws/stream?stremio=' + '0'.repeat(48) + '&quality=720');
   assert.ok(badWs.messages.some(function (m) { return m.type === 'error' && /expired/i.test(m.message); }), JSON.stringify(badWs));
+});
+
+test('Stremio applies HDR10 tone-mapping and Dolby Vision Profile 5 conversion filters', async () => {
+  const d = await (await fetch(base + '/api/stremio/streams?type=movie&id=tt3')).json();
+  const tokens = {
+    SDR: streamToken(d.streams, 'SDR'),
+    HDR10: streamToken(d.streams, 'HDR10'),
+    HLG: streamToken(d.streams, 'HLG'),
+    DV8: streamToken(d.streams, 'DV8'),
+    DV5: streamToken(d.streams, 'DV5'),
+    ProbeFail: streamToken(d.streams, 'ProbeFail'),
+  };
+  async function play(name, quality) {
+    const r = await fetch(base + '/api/stremio/play?stream=' + tokens[name], { method: 'POST' });
+    assert.equal(r.status, 200);
+    const grant = await r.json();
+    const ws = await wsPlay(wsBase + '/ws/stream?stremio=' + grant.token + '&quality=' + quality);
+    assert.ok(!ws.timeout && !ws.error, name + ': ' + JSON.stringify(ws));
+    return lastFfArgs();
+  }
+
+  let args = await play('SDR', 480);
+  assert.match(args, /-vf scale=854:480:flags=fast_bilinear /);
+  assert.ok(!args.includes('zscale='), 'SDR must not pay for HDR tone-mapping filters');
+  assert.ok(!args.includes('lut3d='));
+
+  args = await play('HDR10', 720);
+  assert.match(args, /-vf scale=1280:720:flags=fast_bilinear,zscale=transferin=smpte2084:primariesin=bt2020:matrixin=bt2020nc:rangein=limited:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p /);
+  assert.ok(!args.includes('lut3d='), 'HDR10 does not need the Profile 5 LUT');
+
+  args = await play('HLG', 720);
+  assert.match(args, /-vf scale=1280:720:flags=fast_bilinear,zscale=transferin=arib-std-b67:primariesin=bt2020:matrixin=bt2020nc:rangein=limited:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p /);
+
+  args = await play('DV8', 720);
+  assert.match(args, /-vf scale=1280:720:flags=fast_bilinear,zscale=transferin=smpte2084:primariesin=bt2020:matrixin=bt2020nc:rangein=limited:t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p /);
+  assert.ok(!args.includes('lut3d='), 'Profile 8 uses its HDR10 base layer, not the Profile 5 LUT');
+
+  args = await play('DV5', 720);
+  assert.match(args, /-vf scale=1280:720:flags=fast_bilinear:in_range=full:in_color_matrix=bt2020:out_range=full,format=gbrp16le,lut3d=file=[^ ]*dv-p5-iptpqc2\.cube,setparams=colorspace=gbr:color_primaries=bt2020:color_trc=smpte2084:range=full,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p /);
+
+  args = await play('ProbeFail', 480);
+  assert.match(args, /-vf scale=854:480:flags=fast_bilinear /, 'probe failure must fall back to the plain SDR filter');
+  assert.ok(!args.includes('zscale=') && !args.includes('lut3d='));
 });

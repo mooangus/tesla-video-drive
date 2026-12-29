@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server/server.js",
     "test": "node --test",
-    "lint": "eslint server/ test/ public/ eslint.config.js"
+    "lint": "eslint server/ scripts/ test/ public/ eslint.config.js"
   },
   "engines": {
     "node": ">=18"

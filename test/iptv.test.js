@@ -22,6 +22,14 @@ fs.writeFileSync(fakeFfmpeg, [
 ].join('\n'));
 fs.chmodSync(fakeFfmpeg, 0o755);
 
+const fakeFfprobe = path.join(bin, 'ffprobe');
+fs.writeFileSync(fakeFfprobe, [
+  '#!/bin/sh',
+  'printf \'%s\' \'{"streams":[{}]}\'',
+  '',
+].join('\n'));
+fs.chmodSync(fakeFfprobe, 0o755);
+
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.IPTV_BASE_URL = 'http://provider.test:8080';
 process.env.IPTV_STREAM_BASE_URL = 'http://streams.provider.test:8090';
