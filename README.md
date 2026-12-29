@@ -451,6 +451,10 @@ For YouTube, `source` in catalog responses is `"api"` when `YOUTUBE_API_KEY` is 
 
 ## How it works
 
+### Hub (`/`)
+
+The landing page groups everything like an entertainment dashboard: a hero with direct entries into the clients, a **Watch** card grid (YouTube, Twitch, IPTV & Live TV, Stremio), a three-step **From your phone to your Tesla** section explaining the phone remote, a **one-search-everything** box wired to `/api/search` (results deep-link straight into the matching client), a **Built for the cabin** shelf (charge break, M3U playlists, Twitch chat, HDR/Dolby Vision, privacy, encrypted backups) and a passenger/parked-only safety footer.
+
 ### Probe (`/probe/`)
 
 A standalone diagnostic page that systematically tests the Tesla browser's capabilities:

@@ -6,84 +6,355 @@
 <title>Tesla Video Drive</title>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:#0a0a0f;color:#e0e0e0;padding:20px;font-size:15px}
-h1{font-size:1.3rem;color:#00d4ff;text-align:center;margin-bottom:4px}
-.subtitle{text-align:center;color:#888;font-size:.8rem;margin-bottom:20px}
-.card{display:flex;align-items:center;gap:14px;background:#0f0f1a;border:1px solid #2a2a3a;border-radius:10px;padding:16px;margin-bottom:12px;cursor:pointer;text-decoration:none;color:inherit;transition:all .2s}
-.card:active{transform:scale(.97)}
-.card .icon{width:44px;height:44px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:1.4rem;flex-shrink:0}
-.icon.blue{background:#002a40}
-.icon.purple{background:#220044}
-.icon.red{background:#3a0009;color:#ff4d6a;font-size:1rem}
-.card .body{flex:1}
-.card .title{font-size:.95rem;font-weight:600;margin-bottom:2px}
-.card .desc{font-size:.75rem;color:#888}
-.card .arrow{font-size:1.2rem;color:#555}
-.footer{text-align:center;font-size:.7rem;color:#555;margin-top:20px;padding:10px}
+:root{
+  --bg:#07070d;--bg2:#0b0b14;--card:#101019;--card2:#14141f;--line:#22222e;--line2:#2c2c3c;
+  --text:#f0f0f6;--dim:#a8a8bc;--faint:#6c6c82;
+  --accent:#8b5cf6;--accent2:#c26bff;--cyan:#00d4ff;--grad:linear-gradient(135deg,#8b5cf6,#c26bff);
+}
+html{scroll-behavior:smooth}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:var(--bg);color:var(--text);font-size:15px;-webkit-font-smoothing:antialiased}
+a{color:inherit;text-decoration:none}
+.wrap{max-width:1060px;margin:0 auto;padding:0 22px}
+
+/* masthead */
+.mast{position:sticky;top:0;z-index:50;background:rgba(7,7,13,.86);backdrop-filter:blur(14px);border-bottom:1px solid var(--line)}
+.mast .wrap{display:flex;align-items:center;gap:14px;height:62px}
+.brand{display:flex;align-items:center;gap:11px;font-weight:800;font-size:17px;letter-spacing:.4px}
+.brandmark{width:32px;height:32px;border-radius:9px;background:var(--grad);display:flex;align-items:center;justify-content:center;font-size:15px;box-shadow:0 4px 18px #8b5cf655}
+.brand small{font-weight:600;font-size:10px;color:var(--faint);display:block;letter-spacing:.8px;margin-top:1px}
+.mast .spacer{flex:1}
+.pillbtn{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;border-radius:19px;border:1px solid var(--line2);background:var(--card2);color:var(--text);font-size:13px;font-weight:600;cursor:pointer}
+.pillbtn:active{background:#1c1c2a}
+.pillbtn.accent{background:var(--grad);border:none;box-shadow:0 4px 20px #8b5cf644}
+
+/* hero */
+.hero{position:relative;padding:72px 0 58px;text-align:center;overflow:hidden;border-bottom:1px solid var(--line)}
+.hero::before{content:'';position:absolute;inset:-40% -20% auto;height:130%;background:
+  radial-gradient(600px 300px at 30% 20%,#8b5cf62e,transparent 70%),
+  radial-gradient(700px 320px at 75% 25%,#c26bff24,transparent 70%),
+  radial-gradient(500px 260px at 60% 90%,#00d4ff14,transparent 70%);pointer-events:none}
+.hero>*{position:relative}
+.badge{display:inline-flex;align-items:center;gap:8px;padding:7px 14px;border-radius:999px;border:1px solid #8b5cf655;background:#8b5cf61a;color:#cdb8ff;font-size:12.5px;font-weight:600;letter-spacing:.3px}
+.badge .dot{width:8px;height:8px;border-radius:50%;background:var(--accent2);box-shadow:0 0 10px var(--accent2)}
+.hero h1{font-size:clamp(30px,5vw,52px);line-height:1.08;letter-spacing:-1px;margin:20px auto 14px;max-width:820px;font-weight:800}
+.hero h1 em{font-style:normal;background:var(--grad);-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+.hero .sub{color:var(--dim);font-size:16px;max-width:620px;margin:0 auto 28px;line-height:1.55}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.bigbtn{display:inline-flex;align-items:center;gap:10px;height:52px;padding:0 26px;border-radius:26px;font-size:15px;font-weight:700;border:none;cursor:pointer}
+.bigbtn.accent{background:var(--grad);color:#fff;box-shadow:0 8px 30px #8b5cf655}
+.bigbtn.accent:active{transform:scale(.97)}
+.bigbtn.ghost{background:var(--card2);color:var(--text);border:1px solid var(--line2)}
+.stats{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-top:30px}
+.stat{padding:8px 14px;border-radius:14px;border:1px solid var(--line);background:#0d0d17;color:var(--dim);font-size:12.5px}
+.stat b{color:var(--text);margin-right:4px}
+
+/* sections */
+.section{padding:54px 0 10px}
+.sechead{margin-bottom:26px}
+.sechead h2{font-size:26px;letter-spacing:-.4px;font-weight:800}
+.sechead p{color:var(--dim);margin-top:8px;font-size:14.5px;line-height:1.5;max-width:640px}
+.kicker{display:block;font-size:12px;font-weight:800;letter-spacing:2px;text-transform:uppercase;color:var(--accent2);margin-bottom:10px}
+
+/* watch cards */
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}
+.card{position:relative;display:flex;flex-direction:column;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px;transition:border-color .2s,transform .2s}
+.card:hover{border-color:#3a3a52}
+.card:active{transform:scale(.98)}
+.tile{width:46px;height:46px;border-radius:13px;display:flex;align-items:center;justify-content:center;font-size:21px;margin-bottom:14px}
+.tile.red{background:#3a0a10}.tile.purple{background:#251038}.tile.cyan{background:#062733}.tile.violet{background:#1d1440}.tile.blue{background:#0d1c33}
+.card h3{font-size:16.5px;margin-bottom:6px}
+.card p{color:var(--dim);font-size:13px;line-height:1.5;flex:1}
+.card .go{display:inline-flex;align-items:center;gap:6px;margin-top:14px;color:#b9a6ff;font-size:13px;font-weight:700}
+.card .tagrow{display:flex;gap:6px;flex-wrap:wrap;margin-top:12px}
+.chip{font-size:10.5px;font-weight:700;padding:4px 9px;border-radius:999px;border:1px solid var(--line2);color:var(--dim)}
+
+/* phone remote steps */
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px}
+.step{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:22px}
+.step .num{width:34px;height:34px;border-radius:50%;background:var(--grad);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:15px;margin-bottom:14px;box-shadow:0 4px 16px #8b5cf644}
+.step h3{font-size:15px;margin-bottom:6px}
+.step p{color:var(--dim);font-size:13px;line-height:1.55}
+
+/* global search */
+.searchbox{display:flex;gap:10px;flex-wrap:wrap}
+.searchbox input{flex:1;min-width:240px;height:52px;padding:0 20px;border-radius:26px;border:1px solid var(--line2);background:var(--card);color:var(--text);font-size:15px;outline:none}
+.searchbox input:focus{border-color:var(--accent)}
+.searchbox .bigbtn{height:52px}
+.serrors{color:#a77;font-size:12.5px;margin-top:10px;line-height:1.5}
+.sresults{margin-top:22px;display:grid;gap:10px}
+.res-group{display:flex;align-items:center;gap:8px;margin:8px 0 2px}
+.res-group b{font-size:14px}
+.res-group span{font-size:11.5px;color:var(--faint)}
+.rdot{width:9px;height:9px;border-radius:50%}
+.rdot.youtube{background:#ff5148}.rdot.twitch{background:#9146ff}.rdot.iptv{background:var(--cyan)}.rdot.stremio{background:#c2a6ff}
+.result{display:flex;align-items:center;gap:12px;padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:14px}
+.result:active{background:var(--card2)}
+.result .rthumb{width:56px;height:32px;border-radius:7px;background:#181826;object-fit:cover;flex:none}
+.result .rph{width:56px;height:32px;border-radius:7px;background:#181826;display:flex;align-items:center;justify-content:center;flex:none;font-size:15px}
+.result .rinfo{flex:1;min-width:0}
+.result .rt{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result .rs{font-size:12px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.result .rarr{color:var(--faint);font-size:16px}
+.livechip{display:inline-block;background:#ff3b4e;color:#fff;font-size:9.5px;font-weight:800;border-radius:4px;padding:1px 6px;margin-right:6px;vertical-align:middle}
+
+/* feature shelf */
+.features{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.feature{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
+.feature .fic{font-size:22px;margin-bottom:10px}
+.feature h3{font-size:14.5px;margin-bottom:6px}
+.feature p{color:var(--dim);font-size:12.5px;line-height:1.5}
+
+/* footer */
+.foot{margin-top:64px;border-top:1px solid var(--line);padding:34px 0 44px;background:var(--bg2)}
+.foot .wrap{display:flex;flex-direction:column;gap:10px;align-items:center;text-align:center}
+.foot .safety{font-size:13px;color:var(--text);font-weight:600}
+.foot .safety b{color:#ff6b81}
+.foot small{color:var(--faint);font-size:11.5px;line-height:1.6;max-width:640px}
+@media (max-width:640px){.hero{padding:46px 0 40px}.section{padding:38px 0 6px}.mast .wrap{height:56px}}
 </style>
 </head>
 <body>
 
-<h1>Tesla Video Drive</h1>
-<p class="subtitle">Browser restriction research project</p>
-
-<a class="card" href="/probe/">
-  <div class="icon blue">🔬</div>
-  <div class="body">
-    <div class="title">Browser Probe</div>
-    <div class="desc">Diagnostic — tests APIs, codecs, WebGL, mic, and Tesla-specific capabilities</div>
+<header class="mast">
+  <div class="wrap">
+    <a class="brand" href="/">
+      <span class="brandmark">▶</span>
+      <span>Tesla Video Drive<small>BROWSER RESEARCH PROJECT</small></span>
+    </a>
+    <span class="spacer"></span>
+    <a class="pillbtn" href="/probe/">🔬 Probe</a>
+    <a class="pillbtn accent" href="/remote/">📱 Phone remote</a>
   </div>
-  <span class="arrow">→</span>
-</a>
+</header>
 
-<a class="card" href="/youtube/">
-  <div class="icon red">▶</div>
-  <div class="body">
-    <div class="title">YouTube Browser</div>
-    <div class="desc">Browse trending &amp; search YouTube — plays any video through the H.264/H.265 + AAC pipeline</div>
+<section class="hero">
+  <div class="wrap">
+    <span class="badge"><span class="dot"></span> Plays in motion — for passengers</span>
+    <h1>Your entertainment.<br>On your <em>Tesla screen</em>.</h1>
+    <p class="sub">YouTube, Twitch, live TV and Stremio add-ons streamed through a WebCodecs canvas pipeline that keeps playing where the stock browser freezes. Passengers can watch in motion; anyone can watch while safely parked.</p>
+    <div class="cta">
+      <a class="bigbtn accent" href="/youtube/">▶ Watch something</a>
+      <a class="bigbtn ghost" href="/iptv/">Browse live TV</a>
+    </div>
+    <div class="stats">
+      <span class="stat"><b>4</b>integrated clients</span>
+      <span class="stat"><b>360–1080p</b>H.264 / H.265</span>
+      <span class="stat"><b>HDR +</b>Dolby Vision tone-mapped</span>
+      <span class="stat"><b>Self-hosted</b>no accounts, no tracking</span>
+    </div>
   </div>
-  <span class="arrow">→</span>
-</a>
+</section>
 
-<a class="card" href="/twitch-client/">
-  <div class="icon purple">📺</div>
-  <div class="body">
-    <div class="title">Twitch Client</div>
-    <div class="desc">Live stream at 30 FPS — H.264/H.265 WebCodecs + audio sync + OAuth follows</div>
+<main>
+  <div class="wrap">
+
+    <section class="section" id="watch">
+      <div class="sechead">
+        <span class="kicker">Watch</span>
+        <h2>More of what you love</h2>
+        <p>Every client plays through the same single-stream pipeline: FFmpeg transcodes H.264/H.265 + AAC on your server, the car renders it on canvas with Web Audio — no frozen <video> element, no DRM bypass.</p>
+      </div>
+      <div class="grid">
+        <a class="card" href="/youtube/">
+          <div class="tile red">▶</div>
+          <h3>YouTube Browser</h3>
+          <p>Trending, categories, search, queue, continue watching and account sign-in — every video plays, live or VOD.</p>
+          <div class="tagrow"><span class="chip">Search</span><span class="chip">Queue</span><span class="chip">Sign in</span></div>
+          <span class="go">Open →</span>
+        </a>
+        <a class="card" href="/twitch-client/">
+          <div class="tile purple">📺</div>
+          <h3>Twitch Client</h3>
+          <p>Live channels at up to 30 FPS with OAuth follows, quality presets and a read-only chat relay beside the player.</p>
+          <div class="tagrow"><span class="chip">Live</span><span class="chip">Chat</span><span class="chip">Following</span></div>
+          <span class="go">Open →</span>
+        </a>
+        <a class="card" href="/iptv/">
+          <div class="tile cyan">▣</div>
+          <h3>IPTV & Live TV</h3>
+          <p>Xtream live TV, movies and series with an EPG guide — or bring your own M3U playlists. Free iptv-org channels included.</p>
+          <div class="tagrow"><span class="chip">EPG</span><span class="chip">M3U</span><span class="chip">Favorites</span></div>
+          <span class="go">Open →</span>
+        </a>
+        <a class="card" href="/stremio/">
+          <div class="tile violet">✦</div>
+          <h3>Stremio Add-ons</h3>
+          <p>Catalogs, metadata and streams from your add-ons. Import add-on lists, back up settings to a short encrypted link.</p>
+          <div class="tagrow"><span class="chip">Add-ons</span><span class="chip">Backup</span><span class="chip">Import</span></div>
+          <span class="go">Open →</span>
+        </a>
+      </div>
+    </section>
+
+    <section class="section" id="remote">
+      <div class="sechead">
+        <span class="kicker">Phone remote</span>
+        <h2>From your phone to your Tesla</h2>
+        <p>Typing on a car screen is a chore. Pair once and your phone becomes the keyboard: search everything, send results to the big screen and control playback.</p>
+      </div>
+      <div class="steps">
+        <div class="step">
+          <div class="num">1</div>
+          <h3>Tap 📱 on the screen</h3>
+          <p>Any client's header has the phone-remote button. It shows a QR code and a 6-digit code.</p>
+        </div>
+        <div class="step">
+          <div class="num">2</div>
+          <h3>Scan with your phone</h3>
+          <p>Open the QR link or visit /remote/ and enter the code. No app, no account — pairing lasts 12 hours.</p>
+        </div>
+        <div class="step">
+          <div class="num">3</div>
+          <h3>Search & control</h3>
+          <p>Search across every source at once, open results on the screen, pause, resume, go back — from the driver's seat companion.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="search">
+      <div class="sechead">
+        <span class="kicker">One search</span>
+        <h2>Search everything from here</h2>
+        <p>One query across YouTube, Twitch, IPTV and Stremio. Tap a result to open it on this screen.</p>
+      </div>
+      <div class="searchbox">
+        <input id="q" type="search" placeholder="Search videos, channels, live TV, movies…" aria-label="Search all sources">
+        <button class="bigbtn accent" id="searchBtn" type="button">Search</button>
+      </div>
+      <div class="serrors" id="searchErrors"></div>
+      <div class="sresults" id="results"></div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="sechead">
+        <span class="kicker">Built for the cabin</span>
+        <h2>Made for charging breaks and road trips</h2>
+      </div>
+      <div class="features">
+        <div class="feature">
+          <div class="fic">⚡</div>
+          <h3>Charge break</h3>
+          <p>Tell the YouTube queue how many minutes you have and it trims itself to what fits, then plays back to back.</p>
+        </div>
+        <div class="feature">
+          <div class="fic">▣</div>
+          <h3>Bring your own playlists</h3>
+          <p>Import public M3U playlists beside your Xtream provider — grouped, searchable, streamed through opaque tokens.</p>
+        </div>
+        <div class="feature">
+          <div class="fic">💬</div>
+          <h3>Twitch chat</h3>
+          <p>Read-only chat relays server-side from Twitch's public IRC — no embedded players, no accounts.</p>
+        </div>
+        <div class="feature">
+          <div class="fic">🌈</div>
+          <h3>HDR & Dolby Vision</h3>
+          <p>HDR10, HLG and DV Profile 5/8 are detected and tone-mapped to perfect SDR colour on the car display.</p>
+        </div>
+        <div class="feature">
+          <div class="fic">🔐</div>
+          <h3>Private by design</h3>
+          <p>Self-hosted with opaque playback tokens, SSRF-hardened fetches and credentials that never reach the browser.</p>
+        </div>
+        <div class="feature">
+          <div class="fic">💾</div>
+          <h3>Encrypted backups</h3>
+          <p>Back up Stremio add-ons and settings to a short encrypted link; restore on any install in one paste.</p>
+        </div>
+      </div>
+    </section>
+
   </div>
-  <span class="arrow">→</span>
-</a>
+</main>
 
-<a class="card" href="/iptv/">
-  <div class="icon blue">▣</div>
-  <div class="body">
-    <div class="title">IPTV</div>
-    <div class="desc">Xtream Live TV, Movies, Series, Favorites and EPG over the H.264/H.265 + AAC pipeline</div>
+<footer class="foot">
+  <div class="wrap">
+    <p class="safety"><b>Passenger or safely parked use only.</b> Drivers must never watch or interact with video while driving.</p>
+    <small>Technical research project. Playing video in motion is for passengers where permitted by local law; it may be unsafe or illegal in your jurisdiction. Only connect services and streams you are authorized to use — DRM-protected services are not supported and are outside the scope of this project.</small>
   </div>
-  <span class="arrow">→</span>
-</a>
+</footer>
 
-<a class="card" href="/stremio/">
-  <div class="icon purple">✦</div>
-  <div class="body">
-    <div class="title">Stremio</div>
-    <div class="desc">Add-on catalogs, metadata and streams — plays direct HTTP(S)/HLS links through the canvas WebCodecs pipeline</div>
-  </div>
-  <span class="arrow">→</span>
-</a>
-
-<a class="card" href="/remote/">
-  <div class="icon blue">&#128241;</div>
-  <div class="body">
-    <div class="title">Phone Remote</div>
-    <div class="desc">Pair your phone with this screen &mdash; search everything and control playback from your phone</div>
-  </div>
-  <span class="arrow">&rarr;</span>
-</a>
-
-<div class="footer">
-  Disclaimer: Technical research only. Do not use while driving.
-</div>
-
+<script>
+(function () {
+  'use strict';
+  function $(id) { return document.getElementById(id); }
+  var names = { youtube: 'YouTube', twitch: 'Twitch', iptv: 'Live TV', stremio: 'Stremio' };
+  function fmtDur(s) {
+    if (s == null) return '';
+    var m = Math.round(s / 60);
+    if (m < 60) return m + ' min';
+    return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+  }
+  function search() {
+    var q = ($('q').value || '').trim();
+    if (q.length < 2) { $('searchErrors').textContent = 'Enter at least 2 characters.'; return; }
+    $('searchErrors').textContent = '';
+    $('results').replaceChildren();
+    $('searchBtn').textContent = 'Searching…';
+    fetch('/api/search?q=' + encodeURIComponent(q), { cache: 'no-store' })
+      .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || 'Search failed'); return d; }); })
+      .then(function (d) {
+        $('searchBtn').textContent = 'Search';
+        var out = $('results');
+        var sources = Object.keys(d.results || {});
+        if (!sources.length) { $('searchErrors').textContent = 'No results found.'; return; }
+        sources.forEach(function (src) {
+          var head = document.createElement('div');
+          head.className = 'res-group';
+          var dot = document.createElement('span');
+          dot.className = 'rdot ' + src;
+          head.appendChild(dot);
+          var b = document.createElement('b');
+          b.textContent = names[src] || src;
+          head.appendChild(b);
+          var n = document.createElement('span');
+          n.textContent = d.results[src].length + ' results';
+          head.appendChild(n);
+          out.appendChild(head);
+          d.results[src].forEach(function (item) {
+            var a = document.createElement('a');
+            a.className = 'result';
+            a.href = item.path;
+            if (item.thumb) {
+              var img = document.createElement('img');
+              img.className = 'rthumb'; img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer';
+              img.src = item.thumb;
+              img.onerror = function () { img.replaceChildren(); img.className = 'rph'; img.textContent = '📺'; };
+              a.appendChild(img);
+            } else {
+              var ph = document.createElement('div');
+              ph.className = 'rph'; ph.textContent = '📺';
+              a.appendChild(ph);
+            }
+            var info = document.createElement('div');
+            info.className = 'rinfo';
+            var t = document.createElement('div');
+            t.className = 'rt';
+            if (item.live) { var c = document.createElement('span'); c.className = 'livechip'; c.textContent = 'LIVE'; t.appendChild(c); }
+            t.appendChild(document.createTextNode(item.title || item.id || ''));
+            info.appendChild(t);
+            var s = document.createElement('div');
+            s.className = 'rs';
+            s.textContent = [item.subtitle || '', fmtDur(item.duration)].filter(Boolean).join(' · ');
+            info.appendChild(s);
+            a.appendChild(info);
+            var arr = document.createElement('span');
+            arr.className = 'rarr'; arr.textContent = '→';
+            a.appendChild(arr);
+            out.appendChild(a);
+          });
+        });
+        var errs = d.errors || {};
+        var errText = Object.keys(errs).map(function (k) { return (names[k] || k) + ': ' + errs[k]; }).join(' · ');
+        if (errText) $('searchErrors').textContent = errText;
+      }).catch(function (e) {
+        $('searchBtn').textContent = 'Search';
+        $('searchErrors').textContent = e.message || 'Search failed.';
+      });
+  }
+  $('searchBtn').onclick = search;
+  $('q').addEventListener('keydown', function (e) { if (e.key === 'Enter') search(); });
+})();
+</script>
 </body>
 </html>
