@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Phone Remote — Tesla Video Drive</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;background:#0a0a0f;color:#e0e0e0;padding:16px;font-size:15px}
+h1{font-size:1.1rem;color:#00d4ff;margin-bottom:4px}
+.sub{color:#888;font-size:.8rem;margin-bottom:16px;line-height:1.4}
+.panel{background:#0f0f1a;border:1px solid #2a2a3a;border-radius:12px;padding:16px;margin-bottom:14px}
+.panel h2{font-size:.95rem;margin-bottom:10px}
+input{width:100%;height:46px;padding:0 14px;border-radius:10px;border:1px solid #333;background:#14141f;color:#fff;font-size:16px;outline:none;text-align:center;letter-spacing:.3em}
+input:focus{border-color:#00d4ff}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 16px;border-radius:10px;border:none;background:#272727;color:#f1f1f1;font-size:14px;font-weight:600;cursor:pointer}
+.btn:active{background:#3f3f3f}
+.btn.accent{background:#6b5ce7;color:#fff}
+.btn.wide{width:100%;margin-top:10px}
+.controls{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.controls .btn{min-height:52px;font-size:13px;flex-direction:column;gap:2px}
+.controls .ic{font-size:20px}
+.status{margin-top:10px;color:#9aa;font-size:.78rem;text-align:center;min-height:18px}
+.reshead{display:flex;align-items:center;gap:8px;margin:14px 0 8px}
+.reshead b{font-size:.85rem;color:#fff}
+.reshead span{font-size:.7rem;color:#777}
+.dot{width:8px;height:8px;border-radius:50%}
+.dot.youtube{background:#ff5148}.dot.twitch{background:#9146ff}.dot.iptv{background:#00d4ff}.dot.stremio{background:#c2a6ff}
+.row{display:flex;align-items:center;gap:10px;padding:10px;background:#0f0f1a;border:1px solid #23232e;border-radius:12px;margin-bottom:8px}
+.row img{width:64px;height:36px;object-fit:cover;border-radius:6px;background:#181822;flex:none}
+.row .ph{width:64px;height:36px;border-radius:6px;background:#181822;display:flex;align-items:center;justify-content:center;font-size:16px;flex:none}
+.row .info{flex:1;min-width:0}
+.row .t{font-size:.85rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .s{font-size:.72rem;color:#888;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .send{flex:none;background:#6b5ce7;color:#fff;border:none;border-radius:18px;height:34px;padding:0 12px;font-size:.75rem;font-weight:700}
+.row .send:active{opacity:.75}
+.live{display:inline-block;background:#ff3b4e;color:#fff;font-size:.6rem;font-weight:800;border-radius:4px;padding:1px 5px;margin-right:5px;vertical-align:middle}
+.errors{color:#a66;font-size:.72rem;margin-top:8px;line-height:1.4}
+.pairbox{display:flex;gap:10px}
+.pairbox input{text-align:left;letter-spacing:.45em}
+.hidden{display:none}
+.foot{color:#555;font-size:.68rem;text-align:center;margin-top:18px;line-height:1.5}
+</style>
+</head>
+<body>
+
+<h1>Phone Remote</h1>
+<p class="sub">Search and control the Tesla screen from your phone. Parked or passenger use only.</p>
+
+<div id="pairPanel" class="panel">
+  <h2>Pair with your screen</h2>
+  <div class="pairbox">
+    <input id="codeInput" type="text" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="000000" aria-label="6-digit pairing code">
+    <button class="btn accent" id="pairBtn" type="button">Pair</button>
+  </div>
+  <div class="status" id="pairStatus">Enter the 6-digit code shown on the Tesla screen.</div>
+</div>
+
+<div id="remotePanel" class="hidden">
+  <div class="panel">
+    <h2>Screen controls</h2>
+    <div class="controls">
+      <button class="btn" id="ctlPause" type="button"><span class="ic">⏸</span>Pause</button>
+      <button class="btn" id="ctlPlay" type="button"><span class="ic">▶</span>Play</button>
+      <button class="btn" id="ctlBack" type="button"><span class="ic">←</span>Back</button>
+      <button class="btn" id="ctlReload" type="button"><span class="ic">⟳</span>Reload</button>
+    </div>
+    <div class="status" id="stateStatus">Waiting for the screen…</div>
+  </div>
+
+  <div class="panel">
+    <h2>Search everything</h2>
+    <input id="searchInput" type="search" style="letter-spacing:normal;text-align:left" placeholder="YouTube, Twitch, IPTV, Stremio…" aria-label="Search all sources">
+    <button class="btn accent wide" id="searchBtn" type="button">Search & send to screen</button>
+    <div id="results"></div>
+    <div class="errors" id="searchErrors"></div>
+  </div>
+
+  <div class="panel">
+    <h2>Send a message</h2>
+    <div class="pairbox">
+      <input id="msgInput" type="text" maxlength="200" style="letter-spacing:normal;text-align:left" placeholder="Short note for the screen" aria-label="Message to the screen">
+      <button class="btn" id="msgBtn" type="button">Send</button>
+    </div>
+  </div>
+</div>
+
+<div class="foot">Pairing expires after 12 hours or when the screen closes. Disconnect any time — the pairing lives only in this browser.</div>
+
+<script>
+(function () {
+  'use strict';
+  var LS_TOKEN = 'tvd_remote_token';
+  var $ = function (id) { return document.getElementById(id); };
+  var token = null;
+  try { token = localStorage.getItem(LS_TOKEN) || null; } catch (e) {}
+
+  function post(path, body) {
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify(body || {}),
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) { var e = new Error(d.error || ('Request failed (' + r.status + ')')); e.status = r.status; throw e; }
+        return d;
+      });
+    });
+  }
+
+  function showRemote() {
+    $('pairPanel').classList.add('hidden');
+    $('remotePanel').classList.remove('hidden');
+    refreshState();
+  }
+
+  function unpair(msg) {
+    token = null;
+    try { localStorage.removeItem(LS_TOKEN); } catch (e) {}
+    $('remotePanel').classList.add('hidden');
+    $('pairPanel').classList.remove('hidden');
+    if (msg) $('pairStatus').textContent = msg;
+  }
+
+  function refreshState() {
+    if (!token) return;
+    fetch('/api/remote/state', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' })
+      .then(function (r) { if (r.status === 401) throw new Error('expired'); if (!r.ok) throw new Error('state'); return r.json(); })
+      .then(function (d) {
+        var p = d.screenPath || '';
+        $('stateStatus').textContent = p ? ('Screen is on: ' + p) : 'Screen connected';
+        setTimeout(refreshState, 3000);
+      }).catch(function (e) {
+        if (e.message === 'expired') { unpair('Pairing expired. Enter a new code from the screen.'); return; }
+        $('stateStatus').textContent = 'Reconnecting to the screen…';
+        setTimeout(refreshState, 5000);
+      });
+  }
+
+  function pair() {
+    var code = ($('codeInput').value || '').replace(/\D/g, '').slice(0, 6);
+    if (code.length !== 6) { $('pairStatus').textContent = 'Enter the 6-digit code shown on the screen.'; return; }
+    $('pairStatus').textContent = 'Pairing…';
+    fetch('/api/remote/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: code }) })
+      .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || 'Pairing failed'); return d; }); })
+      .then(function (d) {
+        token = d.token;
+        try { localStorage.setItem(LS_TOKEN, token); } catch (e) {}
+        showRemote();
+      }).catch(function (e) { $('pairStatus').textContent = e.message || 'Pairing failed.'; });
+  }
+  $('pairBtn').onclick = pair;
+  $('codeInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') pair(); });
+
+  function control(cmd) {
+    post('/api/remote/command', { type: 'control', cmd: cmd }).catch(function (e) {
+      if (e.status === 401) unpair('Pairing expired. Enter a new code from the screen.');
+    });
+  }
+  $('ctlPause').onclick = function () { control('pause'); };
+  $('ctlPlay').onclick = function () { control('play'); };
+  $('ctlBack').onclick = function () { control('back'); };
+  $('ctlReload').onclick = function () { control('reload'); };
+
+  function sendMsg() {
+    var text = ($('msgInput').value || '').trim();
+    if (!text) return;
+    post('/api/remote/command', { type: 'toast', text: text }).then(function () {
+      $('msgInput').value = '';
+    }).catch(function (e) {
+      if (e.status === 401) unpair('Pairing expired. Enter a new code from the screen.');
+    });
+  }
+  $('msgBtn').onclick = sendMsg;
+  $('msgInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') sendMsg(); });
+
+  var sourceNames = { youtube: 'YouTube', twitch: 'Twitch', iptv: 'Live TV', stremio: 'Stremio' };
+  function fmtDur(s) {
+    if (s == null) return '';
+    var m = Math.round(s / 60);
+    if (m < 60) return m + ' min';
+    return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+  }
+  function renderResult(item) {
+    var row = document.createElement('div');
+    row.className = 'row';
+    if (item.thumb) {
+      var img = document.createElement('img');
+      img.loading = 'lazy'; img.alt = ''; img.referrerPolicy = 'no-referrer'; img.src = item.thumb;
+      img.onerror = function () { img.replaceChildren(); img.className = 'ph'; img.textContent = '📺'; };
+      row.appendChild(img);
+    } else {
+      var ph = document.createElement('div');
+      ph.className = 'ph'; ph.textContent = '📺';
+      row.appendChild(ph);
+    }
+    var info = document.createElement('div');
+    info.className = 'info';
+    var t = document.createElement('div');
+    t.className = 't';
+    if (item.live) { var b = document.createElement('span'); b.className = 'live'; b.textContent = 'LIVE'; t.appendChild(b); }
+    t.appendChild(document.createTextNode(item.title || item.id || ''));
+    info.appendChild(t);
+    var s = document.createElement('div');
+    s.className = 's';
+    s.textContent = [item.subtitle || '', fmtDur(item.duration)].filter(Boolean).join(' · ');
+    info.appendChild(s);
+    row.appendChild(info);
+    var send = document.createElement('button');
+    send.className = 'send'; send.type = 'button';
+    send.textContent = 'Open on screen';
+    send.onclick = function () {
+      post('/api/remote/command', { type: 'open', path: item.path }).then(function () {
+        send.textContent = 'Sent ✓';
+        setTimeout(function () { send.textContent = 'Open on screen'; }, 1600);
+      }).catch(function (e) {
+        if (e.status === 401) unpair('Pairing expired. Enter a new code from the screen.');
+        else send.textContent = 'Failed';
+      });
+    };
+    row.appendChild(send);
+    return row;
+  }
+
+  function search() {
+    var q = ($('searchInput').value || '').trim();
+    if (q.length < 2) { $('searchErrors').textContent = 'Enter at least 2 characters.'; return; }
+    $('searchErrors').textContent = '';
+    $('results').replaceChildren();
+    $('searchBtn').textContent = 'Searching…';
+    fetch('/api/search?q=' + encodeURIComponent(q), { cache: 'no-store' })
+      .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || 'Search failed'); return d; }); })
+      .then(function (d) {
+        $('searchBtn').textContent = 'Search & send to screen';
+        var results = $('results');
+        var sources = Object.keys(d.results || {});
+        if (!sources.length) {
+          $('searchErrors').textContent = 'No results found.';
+          return;
+        }
+        sources.forEach(function (src) {
+          var head = document.createElement('div');
+          head.className = 'reshead';
+          var dot = document.createElement('span');
+          dot.className = 'dot ' + src;
+          head.appendChild(dot);
+          var b = document.createElement('b');
+          b.textContent = sourceNames[src] || src;
+          head.appendChild(b);
+          var n = document.createElement('span');
+          n.textContent = d.results[src].length + ' results';
+          head.appendChild(n);
+          results.appendChild(head);
+          d.results[src].forEach(function (item) { results.appendChild(renderResult(item)); });
+        });
+        var errs = d.errors || {};
+        var errText = Object.keys(errs).map(function (k) { return (sourceNames[k] || k) + ': ' + errs[k]; }).join(' · ');
+        if (errText) $('searchErrors').textContent = errText;
+      }).catch(function (e) {
+        $('searchBtn').textContent = 'Search & send to screen';
+        $('searchErrors').textContent = e.message || 'Search failed.';
+      });
+  }
+  $('searchBtn').onclick = search;
+  $('searchInput').addEventListener('keydown', function (e) { if (e.key === 'Enter') search(); });
+
+  // Auto-pair from the QR code URL (?c=123456).
+  var m = /[?&]c=(\d{1,6})/.exec(location.search || '');
+  if (m) {
+    $('codeInput').value = m[1];
+    pair();
+  } else if (token) {
+    showRemote();
+  }
+})();
+</script>
+</body>
+</html>

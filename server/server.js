@@ -11,6 +11,9 @@ const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { createStreamPacer } = require('./stream-pacer');
 const createStremio = require('./stremio');
+const createRemote = require('./remote');
+const createTwitchChat = require('./twitch-chat');
+const { isSafeRemoteUrl } = require('./stremio');
 
 // Load `.env` from the repo root when present, without overriding variables
 // already set in the process environment (works on Node 18+ with `npm start`).
@@ -118,6 +121,8 @@ const iptvSearchCatalogPending = new Map();
 
 // Stremio add-on client. Environment is read after .env has been loaded above.
 const stremio = createStremio();
+const remote = createRemote();
+const twitchChat = createTwitchChat();
 
 // Fast path: no JS runtime, resolves in ~1-2s and covers H.264 up to 1080p.
 const YTDLP_YT_ARGS = ['--no-warnings', '--no-playlist'];
@@ -3069,6 +3074,275 @@ app.post('/api/iptv/play', async function (req, res) {
 });
 
 // ============================================================
+// IPTV: M3U playlists (bring your own)
+// A playlist URL is fetched server-side with the same SSRF/redirect/size
+// checks used elsewhere, parsed into channels and stored in a 0600 JSON
+// file. Channel URLs stay server-side; playback mints the same opaque
+// IPTV tokens and rides the same FFmpeg pipeline.
+// ============================================================
+const M3U_MAX_PLAYLISTS = 5;
+const M3U_MAX_CHANNELS = 10000;
+const M3U_MAX_BYTES = 12 * 1024 * 1024;
+const m3uStoreFile = process.env.IPTV_M3U_STORE || path.join(__dirname, '..', 'iptv-m3u.json');
+
+function m3uReadStore() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(m3uStoreFile, 'utf8'));
+    const list = parsed && Array.isArray(parsed.playlists) ? parsed.playlists : [];
+    return list.filter(function (p) { return p && typeof p === 'object' && Array.isArray(p.channels); });
+  } catch (e) { return []; }
+}
+
+function m3uWriteStore(playlists) {
+  const dir = path.dirname(m3uStoreFile);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = m3uStoreFile + '.' + process.pid + '.' + Date.now() + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify({ playlists: playlists }, null, 2), { mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+  fs.renameSync(tmp, m3uStoreFile);
+}
+
+async function fetchM3uText(rawUrl) {
+  let current = isSafeRemoteUrl(rawUrl, { maxLength: 2048 });
+  if (!current) {
+    const err = new Error('Only public http(s) playlist URLs are allowed (private/local hosts are blocked)');
+    err.httpStatus = 400;
+    throw err;
+  }
+  for (let hop = 0; hop <= 5; hop++) {
+    let res;
+    try {
+      res = await fetch(current.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: { Accept: '*/*', 'User-Agent': 'TeslaVideoDrive/1.0' },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (e) {
+      throw new Error('Could not download the playlist (timeout or network error)', { cause: e });
+    }
+    const status = Number(res && res.status) || 0;
+    if ([301, 302, 303, 307, 308].indexOf(status) >= 0) {
+      const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '';
+      let next;
+      try { next = new URL(location, current); } catch (e) { throw new Error('Playlist redirect has an invalid location', { cause: e }); }
+      if (!isSafeRemoteUrl(next.toString(), { maxLength: 2048 })) {
+        throw new Error('Playlist redirected to a disallowed host');
+      }
+      current = next;
+      continue;
+    }
+    if (!res || !res.ok || status >= 400) throw new Error('Playlist download failed (HTTP ' + (status || 'error') + ')');
+    const contentLength = res.headers && typeof res.headers.get === 'function' ? Number(res.headers.get('content-length')) : 0;
+    if (contentLength && contentLength > M3U_MAX_BYTES) throw new Error('Playlist is too large');
+    let text;
+    try { text = await res.text(); } catch (e) { throw new Error('Could not read the playlist', { cause: e }); }
+    text = String(text || '');
+    if (text.length > M3U_MAX_BYTES) throw new Error('Playlist is too large');
+    return text;
+  }
+  throw new Error('Playlist redirected too many times');
+}
+
+function parseM3uPlaylist(text) {
+  const channels = [];
+  const seen = new Set();
+  let skipped = 0;
+  const allowPrivate = /^(1|true|yes|on)$/i.test(String(process.env.STREMIO_ALLOW_PRIVATE_HOSTS || '').trim());
+  const lines = String(text || '').replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+  let pending = null;
+  let pendingUa = '';
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.slice(0, 8).toLowerCase() === '#extinf:') {
+      const attrText = line.slice(8);
+      const attrs = {};
+      attrText.replace(/([A-Za-z0-9\-_]+)="([^"]*)"/g, function (all, key, val) {
+        attrs[key.toLowerCase()] = val;
+        return '';
+      });
+      let name = '';
+      const attrEnd = attrText.lastIndexOf('"');
+      const commaIdx = attrEnd >= 0 ? attrText.indexOf(',', attrEnd) : attrText.indexOf(',');
+      if (commaIdx >= 0) name = attrText.slice(commaIdx + 1).trim();
+      pending = {
+        name: String(name || attrs['tvg-name'] || '').slice(0, 200).trim(),
+        logo: String(attrs['tvg-logo'] || '').slice(0, 2048),
+        group: String(attrs['group-title'] || '').slice(0, 120).trim(),
+      };
+      pendingUa = '';
+      continue;
+    }
+    if (pending && line.slice(0, 16).toLowerCase() === '#extvlcopt:http-') {
+      const uaMatch = /^#extvlcopt:http-user-agent=(.*)$/i.exec(line);
+      if (uaMatch) pendingUa = uaMatch[1].trim().slice(0, 300);
+      continue;
+    }
+    if (line.charAt(0) === '#') continue;
+    if (!pending) { skipped++; continue; }
+    // Channel URLs must pass the same public-host checks used everywhere
+    // else; unplayable entries (private hosts, odd schemes) are skipped.
+    if (!isSafeRemoteUrl(line, { maxLength: 2048, allowPrivate: allowPrivate })) {
+      pending = null; skipped++; continue;
+    }
+    const id = crypto.createHash('sha1').update(line).digest('hex').slice(0, 12);
+    if (!seen.has(id)) {
+      seen.add(id);
+      channels.push({
+        id: id,
+        name: pending.name || 'Channel ' + (channels.length + 1),
+        logo: pending.logo,
+        group: pending.group,
+        url: line,
+        userAgent: pendingUa,
+      });
+    }
+    pending = null;
+    pendingUa = '';
+  }
+  return { channels: channels, skipped: skipped };
+}
+
+function m3uPlaylistPublic(p) {
+  const groups = {};
+  p.channels.forEach(function (c) { if (c.group) groups[c.group] = (groups[c.group] || 0) + 1; });
+  return {
+    id: p.id,
+    name: p.name,
+    channels: p.channels.length,
+    groups: Object.keys(groups).sort().slice(0, 40),
+    addedAt: p.addedAt,
+    source: p.url.split('?')[0],
+  };
+}
+
+function m3uFindChannel(store, channelId) {
+  for (const p of store) {
+    const ch = p.channels.find(function (c) { return c.id === channelId; });
+    if (ch) return { playlist: p, channel: ch };
+  }
+  return null;
+}
+
+app.post('/api/iptv/m3u', express.json({ limit: '8kb' }), async function (req, res) {
+  try {
+    const rawUrl = String((req.body && req.body.url) || '').trim();
+    // eslint-disable-next-line no-control-regex -- strip control characters on purpose
+    const name = String((req.body && req.body.name) || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60) || 'My playlist';
+    if (!rawUrl) return res.status(400).json({ error: 'Enter a public http(s) URL to an M3U playlist' });
+    const store = m3uReadStore();
+    if (store.length >= M3U_MAX_PLAYLISTS) {
+      return res.status(400).json({ error: 'Playlist limit reached (' + M3U_MAX_PLAYLISTS + '); remove one first' });
+    }
+    let text;
+    try { text = await fetchM3uText(rawUrl); } catch (e) {
+      return res.status(e.httpStatus || 502).json({ error: e.message || 'Could not download the playlist' });
+    }
+    const parsed = parseM3uPlaylist(text);
+    if (!parsed.channels.length) {
+      return res.status(400).json({ error: 'No playable channels were found in that playlist' });
+    }
+    parsed.channels.length = Math.min(parsed.channels.length, M3U_MAX_CHANNELS);
+    const playlist = {
+      id: crypto.randomBytes(6).toString('hex'),
+      name: name,
+      url: isSafeRemoteUrl(rawUrl, { maxLength: 2048 }).toString(),
+      addedAt: new Date().toISOString(),
+      channels: parsed.channels,
+    };
+    store.push(playlist);
+    m3uWriteStore(store);
+    res.status(201).set('Cache-Control', 'no-store').json({
+      playlist: m3uPlaylistPublic(playlist),
+      skipped: parsed.skipped,
+    });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Could not import the playlist' });
+  }
+});
+
+app.get('/api/iptv/m3u', function (req, res) {
+  res.set('Cache-Control', 'no-store').json({ playlists: m3uReadStore().map(m3uPlaylistPublic) });
+});
+
+app.post('/api/iptv/m3u/refresh', express.json({ limit: '8kb' }), async function (req, res) {
+  try {
+    const id = String((req.body && req.body.id) || '').slice(0, 32);
+    const store = m3uReadStore();
+    const playlist = store.find(function (p) { return p.id === id; });
+    if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
+    let text;
+    try { text = await fetchM3uText(playlist.url); } catch (e) {
+      return res.status(502).json({ error: e.message || 'Could not download the playlist' });
+    }
+    const parsed = parseM3uPlaylist(text);
+    if (!parsed.channels.length) return res.status(400).json({ error: 'The refreshed playlist has no playable channels' });
+    parsed.channels.length = Math.min(parsed.channels.length, M3U_MAX_CHANNELS);
+    playlist.channels = parsed.channels;
+    m3uWriteStore(store);
+    res.set('Cache-Control', 'no-store').json({ playlist: m3uPlaylistPublic(playlist), skipped: parsed.skipped });
+  } catch (e) {
+    res.status(500).json({ error: e.message || 'Could not refresh the playlist' });
+  }
+});
+
+app.delete('/api/iptv/m3u', function (req, res) {
+  const id = String(req.query.id || '').slice(0, 32);
+  const store = m3uReadStore();
+  const next = store.filter(function (p) { return p.id !== id; });
+  if (next.length === store.length) return res.status(404).json({ error: 'Playlist not found' });
+  m3uWriteStore(next);
+  res.json({ ok: true });
+});
+
+app.get('/api/iptv/m3u/channels', function (req, res) {
+  const id = String(req.query.playlist || '').slice(0, 32);
+  const store = m3uReadStore();
+  const playlist = store.find(function (p) { return p.id === id; });
+  if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
+  const q = String(req.query.q || '').trim().toLowerCase().slice(0, 80);
+  const group = String(req.query.group || '').slice(0, 120);
+  let channels = playlist.channels;
+  if (group) channels = channels.filter(function (c) { return c.group === group; });
+  if (q) channels = channels.filter(function (c) { return c.name.toLowerCase().indexOf(q) >= 0; });
+  const offset = Math.max(0, parseInt(req.query.offset, 10) || 0);
+  const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 60));
+  const groups = {};
+  playlist.channels.forEach(function (c) { if (c.group) groups[c.group] = true; });
+  res.set('Cache-Control', 'no-store').json({
+    playlist: m3uPlaylistPublic(playlist),
+    groups: Object.keys(groups).sort().slice(0, 200),
+    total: channels.length,
+    offset: offset,
+    hasMore: offset + limit < channels.length,
+    channels: channels.slice(offset, offset + limit).map(function (c) {
+      return { id: c.id, name: c.name, logo: c.logo, group: c.group };
+    }),
+  });
+});
+
+app.post('/api/iptv/m3u/play', function (req, res) {
+  const codec = String(req.query.codec || 'h264');
+  if (codec !== 'h264' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
+  const id = String(req.query.id || '');
+  if (!/^[0-9a-f]{12}$/.test(id)) return res.status(400).json({ error: 'Invalid channel id' });
+  const found = m3uFindChannel(m3uReadStore(), id);
+  if (!found) return res.status(404).json({ error: 'Channel not found; refresh the playlist' });
+  if (!isSafeRemoteUrl(found.channel.url, { maxLength: 2048 })) {
+    return res.status(400).json({ error: 'That channel URL is not allowed' });
+  }
+  const token = iptvMintPlaybackToken({
+    url: found.channel.url,
+    type: 'live',
+    codec: codec,
+    source: 'm3u',
+    userAgent: found.channel.userAgent || '',
+  });
+  res.set('Cache-Control', 'no-store').json({ token: token, type: 'live', codec: codec, expiresIn: 8 * 60 * 60 });
+});
+
+// ============================================================
 // STREAMING: shared helpers, capacity, stream job hub
 // ============================================================
 function safeSend(ws, data) {
@@ -3559,9 +3833,9 @@ function streamIptv(ws, token, scale, codec, start) {
     try { ws.close(); } catch (e) {}
   };
   if (!session) { expired(); return; }
-  if (session.source === 'public') {
-    // The URL was validated against the cached iptv-org playlist when the
-    // playback token was minted; public channels are live-only.
+  if (session.source === 'public' || session.source === 'm3u') {
+    // The URL was validated when the playback token was minted (against the
+    // cached iptv-org playlist, or from a stored M3U channel); both are live-only.
     subscribeStream(ws, {
       type: 'iptv', url: session.url,
       live: true,
@@ -3592,6 +3866,95 @@ stremio.attach(app, {
   subscribeStream: subscribeStream,
   parseStart: parseStart,
   sendJson: sendJson,
+});
+
+// Phone remote (QR pairing + command relay) and the read-only Twitch chat
+// relay (server-side IRC join, browser polls; no embedded-player domains).
+remote.attach(app);
+twitchChat.attach(app);
+
+// ============================================================
+// GLOBAL SEARCH: one query across YouTube, Twitch, IPTV and Stremio.
+// Used by the phone remote (and any client). Each source is independent;
+// a failing source is reported without failing the whole search.
+// ============================================================
+app.get('/api/search', async function (req, res) {
+  const q = String(req.query.q || '').trim().slice(0, 120);
+  if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search' });
+  const results = {};
+  const errors = {};
+  function remember(source, promise, map) {
+    return promise.then(function (items) {
+      const list = (items || []).slice(0, 12).map(map).filter(Boolean);
+      if (list.length) results[source] = list;
+    }, function (e) {
+      errors[source] = (e && e.message) || 'Search failed';
+    });
+  }
+  await Promise.all([
+    remember('youtube', searchYouTube(q), function (v) {
+      if (!v || !isYouTubeId(v.id)) return null;
+      return {
+        source: 'youtube', kind: v.live ? 'live' : 'video',
+        id: v.id, title: v.title || v.id, subtitle: v.channel || '',
+        duration: (typeof v.duration === 'number' && isFinite(v.duration)) ? Math.round(v.duration) : null,
+        live: !!v.live, thumb: 'https://i.ytimg.com/vi/' + v.id + '/mqdefault.jpg',
+        path: '/youtube/#v=' + v.id,
+      };
+    }),
+    (async function () {
+      const token = await twitchPublicToken(req);
+      const body = await twitchHelix('search/channels', new URLSearchParams({ query: q, first: '12' }), token);
+      return (body.data || []).map(function (r) {
+        const login = String(r.broadcaster_login || '').toLowerCase();
+        if (!login) return null;
+        return {
+          source: 'twitch', kind: 'channel', id: login,
+          title: r.display_name || login, subtitle: (r.is_live ? 'LIVE · ' : '') + (r.game_name || ''),
+          live: !!r.is_live, thumb: '',
+          path: '/twitch-client/#c=' + login,
+        };
+      }).filter(Boolean);
+    })().then(function (items) {
+      if (items && items.length) results.twitch = items.slice(0, 12);
+    }, function (e) {
+      errors.twitch = (e && e.message) || 'Twitch search unavailable';
+    }),
+    (async function () {
+      const cfg = iptvConfig();
+      let items;
+      if (cfg) items = await iptvSearchCatalog(cfg, 'live');
+      else items = (await iptvPublicCatalog()).channels;
+      const needle = q.toLowerCase();
+      return items.filter(function (ch) { return ch.name && ch.name.toLowerCase().indexOf(needle) >= 0; })
+        .slice(0, 12).map(function (ch) {
+          return {
+            source: 'iptv', kind: 'channel', id: ch.id, title: ch.name,
+            subtitle: 'Live TV' + (ch.group ? ' · ' + ch.group : ''), live: true, thumb: ch.logo || '',
+            path: '/iptv/#q=' + encodeURIComponent(ch.name),
+          };
+        });
+    })().then(function (items) {
+      if (items && items.length) results.iptv = items;
+    }, function (e) {
+      errors.iptv = (e && e.message) || 'IPTV search unavailable';
+    }),
+    stremio.searchAddons(q).then(function (d) {
+      const items = (d.items || []).slice(0, 12).map(function (m) {
+        if (!m || !m.id || !m.type) return null;
+        return {
+          source: 'stremio', kind: m.type, id: m.id, title: m.name || m.id,
+          subtitle: (m.releaseInfo || '') + (m.type === 'series' ? ' · Series' : ''),
+          live: false, thumb: m.poster || '',
+          path: '/stremio/#q=' + encodeURIComponent(m.name || q),
+        };
+      }).filter(Boolean);
+      if (items.length) results.stremio = items;
+    }).catch(function (e) {
+      errors.stremio = (e && e.message) || 'Stremio search unavailable';
+    }),
+  ]);
+  res.set('Cache-Control', 'no-store').json({ query: q, results: results, errors: errors });
 });
 
 // ============================================================

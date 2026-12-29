@@ -1136,6 +1136,47 @@ function createStremio() {
     return { streams: streams, addonsQueried: streamRecords.length, truncated: truncated, errors: errors };
   }
 
+  async function searchAddons(q) {
+    const records = await getAddonRecords();
+    const tasks = [];
+    for (const record of records) {
+      if (!record.manifest) continue;
+      const seenTypes = new Set();
+      for (const catalog of record.catalogs) {
+        if (!catalog.supportsSearch || seenTypes.has(catalog.type)) continue;
+        if (catalog.extraRequired.indexOf('genre') >= 0) continue;
+        seenTypes.add(catalog.type);
+        tasks.push({ record: record, catalog: catalog });
+        if (seenTypes.size >= 4) break;
+      }
+    }
+    if (!tasks.length) {
+      return { query: q, items: [], searchAvailable: false, errors: [] };
+    }
+    const selected = tasks.slice(0, 12);
+    const settled = await Promise.allSettled(selected.map(function (task) {
+      return fetchCatalog(task.record, task.catalog, { search: q, skip: 0 });
+    }));
+    const items = [];
+    const seen = new Set();
+    const errors = [];
+    settled.forEach(function (result, i) {
+      const record = selected[i].record;
+      if (result.status === 'rejected') {
+        errors.push({ addon: record.name, message: (result.reason && result.reason.message) || 'Search failed' });
+        return;
+      }
+      for (const meta of result.value.metas) {
+        const dedupeKey = meta.type + ':' + meta.id;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        items.push(meta);
+        if (items.length >= 60) break;
+      }
+    });
+    return { query: q, items: items, searchAvailable: true, errors: errors };
+  }
+
   function attach(app, attachHooks) {
     hooks.subscribeStream = attachHooks && attachHooks.subscribeStream;
     hooks.parseStart = attachHooks && attachHooks.parseStart;
@@ -1497,44 +1538,7 @@ function createStremio() {
       try {
         const q = cleanOneLine(req.query && req.query.q, 100);
         if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search' });
-        const records = await getAddonRecords();
-        const tasks = [];
-        for (const record of records) {
-          if (!record.manifest) continue;
-          const seenTypes = new Set();
-          for (const catalog of record.catalogs) {
-            if (!catalog.supportsSearch || seenTypes.has(catalog.type)) continue;
-            if (catalog.extraRequired.indexOf('genre') >= 0) continue;
-            seenTypes.add(catalog.type);
-            tasks.push({ record: record, catalog: catalog });
-            if (seenTypes.size >= 4) break;
-          }
-        }
-        if (!tasks.length) {
-          return res.json({ query: q, items: [], searchAvailable: false, errors: [] });
-        }
-        const selected = tasks.slice(0, 12);
-        const settled = await Promise.allSettled(selected.map(function (task) {
-          return fetchCatalog(task.record, task.catalog, { search: q, skip: 0 });
-        }));
-        const items = [];
-        const seen = new Set();
-        const errors = [];
-        settled.forEach(function (result, i) {
-          const record = selected[i].record;
-          if (result.status === 'rejected') {
-            errors.push({ addon: record.name, message: (result.reason && result.reason.message) || 'Search failed' });
-            return;
-          }
-          for (const meta of result.value.metas) {
-            const dedupeKey = meta.type + ':' + meta.id;
-            if (seen.has(dedupeKey)) continue;
-            seen.add(dedupeKey);
-            items.push(meta);
-            if (items.length >= 60) break;
-          }
-        });
-        res.set('Cache-Control', 'no-store').json({ query: q, items: items, searchAvailable: true, errors: errors });
+        res.set('Cache-Control', 'no-store').json(await searchAddons(q));
       } catch (e) {
         res.status(e.httpStatus || 502).json({ error: e.message || 'Search failed' });
       }
@@ -1681,6 +1685,7 @@ function createStremio() {
   return {
     attach: attach,
     streamOverWebSocket: streamOverWebSocket,
+    searchAddons: function (q) { return searchAddons(q); },
   };
 }
 

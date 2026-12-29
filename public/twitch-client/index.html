@@ -194,6 +194,12 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 .watch-side{min-width:0}
 .uphead{font-size:16px;font-weight:700;margin:2px 0 12px;color:#efeff1}
 .uplist{display:flex;flex-direction:column;gap:8px}
+.chathead{display:flex;align-items:center;gap:8px;margin-top:16px}
+.chat-toggle{margin-left:auto;height:26px;padding:0 10px;border-radius:13px;border:1px solid #3a3a48;background:#1c1c28;color:#e8e8f2;font-size:11px;font-weight:700;cursor:pointer}
+.chatbox{max-height:300px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;padding:8px;border:1px solid #2a2a33;border-radius:12px;background:#101014;font-size:12.5px;line-height:1.45;overflow-wrap:anywhere}
+.chatrow{padding:2px 0}
+.chatrow .cu{font-weight:800;margin-right:4px}
+.chatstatus{margin-top:6px;font-size:11px;color:#777}
 .upitem{display:flex;gap:8px;align-items:flex-start;width:100%;padding:4px;border:none;border-radius:10px;background:none;color:inherit;cursor:pointer;text-align:left;font:inherit}
 .upitem:active{background:#1c1c22}
 .upthumb{position:relative;flex:none;width:150px;aspect-ratio:16/9;border-radius:8px;overflow:hidden;background:#18181b}
@@ -290,6 +296,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   <div class="mh-left">
     <button class="iconbtn" id="hdrBack" type="button" title="Back" aria-label="Back" hidden><span class="ic" data-icon="arrowBack"></span></button>
     <button class="iconbtn" id="menuBtn" type="button" title="Menu" aria-label="Menu"><span class="ic" data-icon="menu"></span></button>
+    <button class="iconbtn" id="remoteBtn" type="button" title="Phone remote" aria-label="Pair the phone remote" onclick="TVDRemote.openDialog()">&#128241;</button>
     <a class="brand" id="brandLink" href="/twitch-client/"><span class="twmark"><span class="ic" data-icon="twitch"></span></span><span class="twword">Twitch</span><small>Tesla Video Drive</small></a>
   </div>
   <div class="searchwrap">
@@ -417,6 +424,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
           </div>
           <div class="uphead">Up next</div>
           <div class="uplist" id="upList"></div>
+          <div class="uphead chathead">Chat <button class="chat-toggle" id="chatToggleBtn" type="button" aria-label="Toggle chat">Hide</button></div>
+          <div class="chatbox" id="chatBox" aria-live="polite"></div>
+          <div class="chatstatus" id="chatStatus" hidden></div>
         </aside>
       </div>
     </section>
@@ -425,6 +435,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261230"></script>
+<script src="/shared/remote-screen.js?v=1"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -1555,6 +1566,72 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   }
   window.addEventListener('hashchange', handleRoute);
 
+  // ---------- chat (read-only relay through the server) ----------
+  var chat = { on: false, login: '', after: 0, timer: null, rows: 0, stick: true };
+  function chatColor(name) {
+    var h = 0;
+    for (var i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
+    return 'hsl(' + h + ',70%,66%)';
+  }
+  function chatAppend(msg) {
+    var box = $('chatBox');
+    var row = el('div', 'chatrow');
+    var u = el('span', 'cu', msg.user || '?');
+    u.style.color = chatColor(msg.user || '?');
+    row.appendChild(u);
+    row.appendChild(document.createTextNode(msg.text || ''));
+    box.appendChild(row);
+    chat.rows++;
+    while (chat.rows > 200 && box.firstChild) { box.removeChild(box.firstChild); chat.rows--; }
+    if (chat.stick) box.scrollTop = box.scrollHeight;
+  }
+  function chatPoll() {
+    if (!chat.on || !chat.login) return;
+    getJSON('/api/twitch/chat?channel=' + encodeURIComponent(chat.login) + '&after=' + chat.after).then(function (d) {
+      if (!chat.on) return;
+      chat.after = d.seq || chat.after;
+      (d.messages || []).forEach(chatAppend);
+      var st = $('chatStatus');
+      if (d.connected) { st.hidden = true; }
+      else {
+        st.hidden = false;
+        st.textContent = d.connecting ? 'Connecting to chat…' : (d.failed ? 'Chat unavailable right now.' : '');
+      }
+      if (chat.stick) { var box = $('chatBox'); box.scrollTop = box.scrollHeight; }
+    }).catch(function () { /* transient; keep polling */ });
+  }
+  function chatStart(login) {
+    chatStop();
+    if (!login) return;
+    chat.on = true;
+    chat.login = login;
+    chat.after = 0;
+    chat.rows = 0;
+    chat.stick = true;
+    $('chatBox').innerHTML = '';
+    $('chatStatus').hidden = false;
+    $('chatStatus').textContent = 'Connecting to chat…';
+    chatPoll();
+    chat.timer = setInterval(chatPoll, 2500);
+  }
+  function chatStop() {
+    chat.on = false;
+    chat.login = '';
+    if (chat.timer) { clearInterval(chat.timer); chat.timer = null; }
+    $('chatStatus').hidden = true;
+  }
+  $('chatToggleBtn').onclick = function () {
+    var box = $('chatBox');
+    var hide = !box.hidden;
+    box.hidden = hide;
+    $('chatStatus').hidden = hide || !chat.on;
+    this.textContent = hide ? 'Show' : 'Hide';
+  };
+  $('chatBox').addEventListener('scroll', function () {
+    var box = $('chatBox');
+    chat.stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+  });
+
   // ---------- playback session ----------
   var savedVol = parseInt(lsGet('tc_vol', '100'), 10);
   if (!(savedVol >= 0 && savedVol <= 100)) savedVol = 100;
@@ -1594,6 +1671,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
       teardownSession(session);
       session = null;
     }
+    chatStop();
     fpsEl.textContent = '0 FPS';
     hudState.textContent = '';
     updatePlayPauseUi();
@@ -1749,6 +1827,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     stopPlayback();
     var c = normalizeChannelObj(ch);
     if (!c || !c.login) return;
+    chatStart(c.login);
     var s = {
       channel: c, player: null, launched: false, videoStarted: false,
       frames: 0, fpsCount: 0, lastFps: 0, fpsEl: fpsEl,

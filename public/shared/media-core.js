@@ -628,7 +628,18 @@
   function createStreamPlayer(opts) {
     opts = opts || {};
     opts.codec = opts.codec === 'h265' ? 'h265' : 'h264';
-    return createWebCodecsPlayer(opts);
+    var player = createWebCodecsPlayer(opts);
+    // The phone remote uses the most recently created live player to send
+    // pause/resume from a paired phone; destroyed players deregister here.
+    try {
+      root.TVDLastPlayer = player;
+      var origDestroy = player.destroy.bind(player);
+      player.destroy = function () {
+        try { if (root.TVDLastPlayer === player) root.TVDLastPlayer = null; } catch (e) {}
+        return origDestroy();
+      };
+    } catch (e) {}
+    return player;
   }
 
   root.TVDMedia = {

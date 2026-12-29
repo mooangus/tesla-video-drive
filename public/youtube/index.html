@@ -191,6 +191,14 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 /* up next */
 .watch-side{min-width:0}
 .uphead{font-size:16px;font-weight:700;margin:2px 0 12px;color:#f1f1f1}
+.chargebreak-btn{margin-left:auto;height:28px;padding:0 12px;border-radius:14px;border:1px solid #3a3a48;background:#1c1c28;color:#e8e8f2;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap}
+.chargebreak-btn:active{background:#28283a}
+.uphead{display:flex;align-items:center;gap:8px}
+.chargebreak{margin:-4px 0 12px;padding:10px;border:1px solid #3a3a48;border-radius:12px;background:#171720}
+.cbrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px;color:#cfcfdd}
+.cbrow input{width:76px;height:34px;padding:0 8px;border-radius:8px;border:1px solid #3a3a48;background:#101018;color:#fff;font-size:14px;text-align:center;outline:none}
+.cbrow .btn{height:34px;padding:0 12px;border-radius:8px;background:#6b5ce7;color:#fff;border:none;font-size:12px;font-weight:700;cursor:pointer}
+.cbinfo{margin-top:8px;font-size:12px;color:#9a9ab0;line-height:1.4}
 .uplist{display:flex;flex-direction:column;gap:8px}
 .upitem{display:flex;gap:8px;align-items:flex-start;width:100%;padding:4px;border:none;border-radius:10px;background:none;color:inherit;cursor:pointer;text-align:left;font:inherit}
 .upitem:active{background:#1f1f1f}
@@ -287,6 +295,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
   <div class="mh-left">
     <button class="iconbtn" id="hdrBack" type="button" title="Back" aria-label="Back" hidden><span class="ic" data-icon="arrowBack"></span></button>
     <button class="iconbtn" id="menuBtn" type="button" title="Menu" aria-label="Menu"><span class="ic" data-icon="menu"></span></button>
+    <button class="iconbtn" id="remoteBtn" type="button" title="Phone remote" aria-label="Pair the phone remote" onclick="TVDRemote.openDialog()">&#128241;</button>
     <a class="brand" id="brandLink" href="/youtube/"><span class="ytmark"><span class="ic" data-icon="play"></span></span><span class="ytword">YouTube</span><small>Tesla Video Drive</small></a>
   </div>
   <div class="searchwrap">
@@ -399,7 +408,16 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
         </div>
         <aside class="watch-side" id="watchSide">
           <div id="queueWrap" hidden>
-            <div class="uphead">Queue <span id="queueCount"></span></div>
+            <div class="uphead">Queue <span id="queueCount"></span> <button class="chargebreak-btn" id="chargeBreakBtn" type="button" title="Build a queue that fits your charging time">⚡ Charge break</button></div>
+            <div class="chargebreak" id="chargeBreakBox" hidden>
+              <div class="cbrow">
+                <label for="chargeMinutes">Charging for</label>
+                <input id="chargeMinutes" type="number" min="5" max="480" step="5" inputmode="numeric" aria-label="Minutes available">
+                <span>minutes</span>
+                <button class="btn" id="chargeGoBtn" type="button">Trim & play</button>
+              </div>
+              <div class="cbinfo" id="chargeBreakInfo"></div>
+            </div>
             <div class="qlist" id="qList"></div>
           </div>
           <div class="uphead">Up next</div>
@@ -412,6 +430,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261230"></script>
+<script src="/shared/remote-screen.js?v=1"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -1207,6 +1226,42 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     syncQueueUi();
     playItem(item);
   }
+
+  // ---------- charge break: trim the queue to the charge time and play ----------
+  var chargeBreakOpen = false;
+  $('chargeBreakBtn').onclick = function () {
+    chargeBreakOpen = !chargeBreakOpen;
+    $('chargeBreakBox').hidden = !chargeBreakOpen;
+    if (chargeBreakOpen) {
+      if (!$('chargeMinutes').value) $('chargeMinutes').value = '45';
+      $('chargeBreakInfo').textContent = 'Keeps the first queued videos whose combined duration fits, then plays them back to back. Live videos and unknown durations are skipped.';
+    }
+  };
+  $('chargeGoBtn').onclick = function () {
+    var minutes = parseInt($('chargeMinutes').value, 10);
+    if (!(minutes >= 5 && minutes <= 480)) { $('chargeBreakInfo').textContent = 'Enter minutes between 5 and 480.'; return; }
+    var q = getQueue();
+    if (!q.length) { $('chargeBreakInfo').textContent = 'The queue is empty — add videos with the + queue button first.'; return; }
+    var total = 0;
+    var fitting = [];
+    for (var i = 0; i < q.length; i++) {
+      var it = q[i];
+      if (it.live || !it.duration) continue;
+      if (total + it.duration > minutes * 60) continue;
+      fitting.push(it);
+      total += it.duration;
+    }
+    if (!fitting.length) {
+      $('chargeBreakInfo').textContent = 'No queued videos fit in ' + minutes + ' minutes (live videos and unknown durations are skipped).';
+      return;
+    }
+    $('chargeBreakInfo').textContent = 'Playing ' + fitting.length + ' of ' + q.length + ' queued videos \u2014 ' + fmtDur(total) + ' of content, auto-advancing.';
+    saveQueue(fitting);
+    syncQueueUi();
+    playFromQueue(fitting[0].id);
+    chargeBreakOpen = false;
+    $('chargeBreakBox').hidden = true;
+  };
   function syncQueueUi() {
     renderQueue();
     syncQueueButtons();

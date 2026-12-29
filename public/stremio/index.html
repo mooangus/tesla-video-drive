@@ -263,6 +263,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 <header class="masthead" id="masthead">
   <div class="mh-left">
     <button class="iconbtn" id="menuBtn" type="button" title="Menu" aria-label="Menu"><span class="ic" data-icon="menu"></span></button>
+    <button class="iconbtn" id="remoteBtn" type="button" title="Phone remote" aria-label="Pair the phone remote" onclick="TVDRemote.openDialog()">&#128241;</button>
     <a class="brand" id="brandLink" href="/stremio/"><span class="tvmark"><span class="ic" data-icon="movies"></span></span><span class="brandword">STREMIO</span><small>Tesla Video Drive</small></a>
   </div>
   <div class="searchwrap">
@@ -446,6 +447,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261231"></script>
+<script src="/shared/remote-screen.js?v=1"></script>
 <script>
 (function () {
   'use strict';
@@ -2050,6 +2052,14 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
   // ---------- init ----------
   renderIcons();
+  // Deep link from the phone remote / global search: /stremio/#q=<text>
+  (function () {
+    var m = /(?:^|[#&])q=([^&]+)/i.exec(location.hash || '');
+    if (!m) return;
+    var q = '';
+    try { q = decodeURIComponent(m[1]).trim().slice(0, 80); } catch (e) { q = ''; }
+    if (q.length >= 2) setTimeout(function () { $('search').value = q; $('clearBtn').hidden = false; loadSearch(q); }, 600);
+  })();
   var savedVol = parseInt(lsGet('stremio_vol', '90'), 10);
   if (!(savedVol >= 0 && savedVol <= 100)) savedVol = 90;
   vol.value = String(savedVol);

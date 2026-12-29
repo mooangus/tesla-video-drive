@@ -257,6 +257,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 <header class="masthead" id="masthead">
   <div class="mh-left">
     <button class="iconbtn" id="menuBtn" type="button" title="Menu" aria-label="Menu"><span class="ic" data-icon="menu"></span></button>
+    <button class="iconbtn" id="remoteBtn" type="button" title="Phone remote" aria-label="Pair the phone remote" onclick="TVDRemote.openDialog()">&#128241;</button>
     <a class="brand" id="brandLink" href="/iptv/"><span class="tvmark"><span class="ic" data-icon="tv"></span></span><span class="brandword">IPTV</span><small>Tesla Video Drive</small></a>
   </div>
   <div class="searchwrap">
@@ -281,6 +282,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       <button class="navitem" id="navGuide" type="button"><span class="ic" data-icon="guide"></span><span class="lbl">Program Guide</span></button>
       <button class="navitem" id="navVod" type="button"><span class="ic" data-icon="movies"></span><span class="lbl">Movies</span></button>
       <button class="navitem" id="navSeries" type="button"><span class="ic" data-icon="subscriptions"></span><span class="lbl">Series</span></button>
+      <button class="navitem" id="navM3u" type="button"><span class="ic" data-icon="home"></span><span class="lbl">My playlists</span></button>
       <hr class="navhr">
       <div class="navsec">Library</div>
       <button class="navitem" id="navFav" type="button"><span class="ic" data-icon="bookmark"></span><span class="lbl">Favorites</span></button>
@@ -318,6 +320,36 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       <div class="epgScroll"><div class="epgGrid" id="epgGrid"></div></div>
       <div class="more"><button class="btn" id="guideMore" type="button" hidden>Load more channels</button></div>
       <div class="footer">Schedule data comes from your Xtream provider, with a public XMLTV guide filling in channels the provider does not cover.</div>
+    </section>
+
+    <section id="m3uView" hidden>
+      <div class="chips"></div>
+      <div class="listhead">
+        <h2>My playlists</h2>
+        <span class="meta" id="m3uMeta"></span>
+      </div>
+      <div class="msg" id="m3uNotice" hidden></div>
+      <section class="panel" id="m3uImportPanel">
+        <h2>Import an M3U playlist</h2>
+        <div class="sub">Paste a public http(s) URL to an <code>.m3u</code> / <code>.m3u8</code> playlist from your provider. It is downloaded and validated server-side; channel URLs stay on the server. Up to 5 playlists, 10,000 channels each.</div>
+        <form class="addonform" id="m3uImportForm">
+          <input id="m3uUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/playlist.m3u" aria-label="Playlist URL">
+          <input id="m3uName" type="text" autocomplete="off" maxlength="60" placeholder="Name (optional)" aria-label="Playlist name" style="min-width:140px;max-width:200px">
+          <button class="btn accent" id="m3uImportBtn" type="submit">Import</button>
+        </form>
+      </section>
+      <div class="panel" id="m3uListPanel" hidden>
+        <div class="chips" id="m3uPlaylistChips"></div>
+        <div class="listhead" style="margin-top:10px">
+          <h2 id="m3uChannelTitle" style="font-size:16px"></h2>
+          <select id="m3uGroup" aria-label="Playlist groups" hidden><option value="">All groups</option></select>
+          <button class="btn" id="m3uRefreshBtn" type="button">Refresh</button>
+          <button class="btn" id="m3uDeleteBtn" type="button">Remove playlist</button>
+        </div>
+        <div id="m3uChannels"></div>
+        <div class="more"><button class="btn" id="m3uMoreBtn" type="button" hidden>Show more channels</button></div>
+      </div>
+      <div class="footer">Playlists are stored on the server only (iptv-m3u.json). Channels play through the same canvas pipeline with opaque tokens.</div>
     </section>
 
     <section id="playerView" hidden>
@@ -385,6 +417,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261230"></script>
+<script src="/shared/remote-screen.js?v=1"></script>
 <script>
 (function () {
   'use strict';
@@ -524,8 +557,8 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
   // ---------- navigation ----------
   function setActiveNav() {
-    ['navLive', 'navGuide', 'navVod', 'navSeries', 'navFav', 'navRecent'].forEach(function (id) { $(id).classList.remove('active'); });
-    var id = state.view === 'guide' ? 'navGuide' : (state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : '')));
+    ['navLive', 'navGuide', 'navVod', 'navSeries', 'navFav', 'navRecent', 'navM3u'].forEach(function (id) { $(id).classList.remove('active'); });
+    var id = state.view === 'guide' ? 'navGuide' : (state.view === 'm3u' ? 'navM3u' : (state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : ''))));
     if (id) $(id).classList.add('active');
   }
   function closeDrawer() { document.body.classList.remove('nav-open'); }
@@ -616,7 +649,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var req = ++state.req;
     state.view = 'search'; state.q = q; state.category = '';
     state.items = []; state.offset = 0; state.hasMore = false;
-    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('categories').hidden = true;
+    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('categories').hidden = true;
     $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true;
     $('listTitle').textContent = 'Searching Live TV, Movies and Series\u2026'; $('listMeta').textContent = '';
     setNotice(''); $('grid').innerHTML = '<div class="empty">Searching all sections\u2026</div>';
@@ -669,13 +702,13 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     stopPlayer();
     state.view = 'list'; state.type = publicMode ? 'live' : type; state.category = ''; state.q = '';
     $('search').value = ''; $('clearBtn').hidden = true;
-    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false;
+    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true;
     setActiveNav();
     loadCategories().then(function () { loadList(false); });
   }
   function showLocal(view) {
     stopPlayer(); state.view = view; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
-    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('categories').hidden = true;
+    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('categories').hidden = true;
     $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true; setNotice(''); setActiveNav();
     var items = view === 'favorites' ? favorites() : readList(LS_RECENT);
     $('listTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
@@ -847,11 +880,189 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   function showGuide() {
     stopPlayer(); current = null;
     state.view = 'guide'; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
-    $('catalogView').hidden = true; $('playerView').hidden = true; $('guideView').hidden = false;
+    $('catalogView').hidden = true; $('playerView').hidden = true; $('guideView').hidden = false; $('m3uView').hidden = true;
     setActiveNav();
     loadGuideCategories();
     loadGuide(false);
   }
+
+  // ---------- M3U playlists (bring your own) ----------
+  var m3uState = { playlists: [], current: null, channels: [], groups: [], group: '', offset: 0, hasMore: false, req: 0 };
+  function m3uSetNotice(msg, isErr) { setNoticeById('m3uNotice', msg, isErr); }
+  function setNoticeById(id, msg, isErr) {
+    var n = $(id);
+    n.textContent = msg || '';
+    n.hidden = !msg;
+    n.className = 'msg' + (isErr ? ' error' : '');
+  }
+  function showM3u() {
+    stopPlayer(); current = null;
+    state.view = 'm3u'; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = true;
+    $('m3uView').hidden = false;
+    closeDrawer(); setActiveNav();
+    m3uSetNotice('', false);
+    loadM3uPlaylists();
+  }
+  function loadM3uPlaylists() {
+    json('/api/iptv/m3u').then(function (d) {
+      m3uState.playlists = d.playlists || [];
+      m3uState.current = m3uState.playlists[0] || null;
+      renderM3uPlaylistChips();
+      if (m3uState.current) { m3uState.group = ''; loadM3uChannels(false); }
+      else {
+        $('m3uListPanel').hidden = true;
+        $('m3uMeta').textContent = m3uState.playlists.length + ' playlists';
+      }
+    }).catch(function (e) { m3uSetNotice(e.message, true); });
+  }
+  function renderM3uPlaylistChips() {
+    var chips = $('m3uPlaylistChips');
+    chips.innerHTML = '';
+    m3uState.playlists.forEach(function (p) {
+      var chip = el('button', 'chip' + (m3uState.current && m3uState.current.id === p.id ? ' on' : ''));
+      chip.type = 'button';
+      chip.textContent = p.name + ' (' + p.channels + ')';
+      chip.onclick = function () { m3uState.current = p; m3uState.group = ''; renderM3uPlaylistChips(); loadM3uChannels(false); };
+      chips.appendChild(chip);
+    });
+    $('m3uListPanel').hidden = !m3uState.playlists.length;
+  }
+  function loadM3uChannels(append) {
+    var cur = m3uState.current;
+    if (!cur) return;
+    if (!append) { m3uState.offset = 0; m3uState.channels = []; }
+    var req = ++m3uState.req;
+    var search = $('search').value.trim();
+    var url = '/api/iptv/m3u/channels?playlist=' + encodeURIComponent(cur.id)
+      + '&offset=' + m3uState.offset + '&limit=60'
+      + (m3uState.group ? '&group=' + encodeURIComponent(m3uState.group) : '')
+      + (search.length >= 2 ? '&q=' + encodeURIComponent(search) : '');
+    json(url).then(function (d) {
+      if (req !== m3uState.req) return;
+      m3uState.channels = append ? m3uState.channels.concat(d.channels || []) : (d.channels || []);
+      m3uState.groups = d.groups || [];
+      m3uState.hasMore = !!d.hasMore;
+      m3uState.offset += (d.channels || []).length;
+      $('m3uMeta').textContent = (d.playlist ? d.playlist.name + ' · ' : '') + d.total + ' channels';
+      $('m3uChannelTitle').textContent = d.total + ' channel' + (d.total === 1 ? '' : 's');
+      renderM3uGroups();
+      renderM3uChannels();
+    }).catch(function (e) { if (req === m3uState.req) m3uSetNotice(e.message, true); });
+  }
+  function renderM3uGroups() {
+    var sel = $('m3uGroup');
+    var cur = m3uState.group;
+    sel.innerHTML = '';
+    var optAll = document.createElement('option');
+    optAll.value = ''; optAll.textContent = 'All groups';
+    sel.appendChild(optAll);
+    m3uState.groups.forEach(function (g) {
+      var o = document.createElement('option');
+      o.value = g; o.textContent = g;
+      sel.appendChild(o);
+    });
+    sel.value = cur || '';
+    sel.hidden = !m3uState.groups.length;
+  }
+  function renderM3uChannels() {
+    var list = $('m3uChannels');
+    list.innerHTML = '';
+    $('m3uMoreBtn').hidden = !m3uState.hasMore;
+    if (!m3uState.channels.length) {
+      list.appendChild(el('div', 'empty', 'No channels found in this playlist' + (m3uState.group ? ' for this group' : '') + '.'));
+      return;
+    }
+    m3uState.channels.forEach(function (ch) {
+      var row = el('button', 'localrow');
+      row.type = 'button';
+      var th = el('div', 'localthumb');
+      if (ch.logo) {
+        var img = document.createElement('img');
+        img.alt = ''; img.loading = 'lazy'; img.referrerPolicy = 'no-referrer'; img.src = ch.logo;
+        img.onerror = function () { img.style.display = 'none'; };
+        th.appendChild(img);
+      }
+      row.appendChild(th);
+      var info = el('div', 'localinfo');
+      info.appendChild(el('b', null, ch.name || 'Channel'));
+      info.appendChild(el('small', null, ch.group || 'Live channel'));
+      row.appendChild(info);
+      row.appendChild(el('span', 'btn', 'Watch'));
+      row.onclick = function () { playM3uChannel(ch); };
+      list.appendChild(row);
+    });
+  }
+  function playM3uChannel(ch) {
+    var item = { type: 'live', id: ch.id, name: ch.name || 'Playlist channel', logo: ch.logo || '', year: '', extension: '', _m3u: true };
+    var keepAttempt = false;
+    stopPlayer(); current = item;
+    if (!keepAttempt) reconnectAttempt = 0;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('playerView').hidden = false;
+    $('playerTitle').textContent = item.name;
+    $('playerChannel').textContent = 'LIVE TV · Playlist';
+    $('playerMeta').textContent = 'M3U channel';
+    $('playerStatus').textContent = '';
+    $('playerGuide').hidden = true;
+    $('playerEpg').hidden = true;
+    $('hud').textContent = 'LIVE';
+    setAvatar(item);
+    renderPlayerFavorite();
+    renderRecentSide();
+    setOverlay('Requesting secure stream\u2026', true, null);
+    playOffset = 0;
+    updatePlayUi();
+    var seq = playSeq;
+    json('/api/iptv/m3u/play?id=' + encodeURIComponent(ch.id) + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264'), { method: 'POST' }).then(function (d) {
+      if (current !== item || seq !== playSeq) return;
+      mediaToken = d.token;
+      startPipes(d.token, item, seq, 0);
+    }).catch(function (e) { if (current === item && seq === playSeq) setOverlay(e.message, false, function () { playM3uChannel(ch); }); });
+  }
+  $('navM3u').onclick = showM3u;
+  $('m3uImportForm').onsubmit = function (e) {
+    e.preventDefault();
+    var url = $('m3uUrl').value.trim();
+    var name = $('m3uName').value.trim();
+    if (!url) { m3uSetNotice('Enter a public http(s) playlist URL.', true); return; }
+    m3uSetNotice('', false);
+    var btn = $('m3uImportBtn');
+    btn.disabled = true; btn.textContent = 'Importing\u2026';
+    json('/api/iptv/m3u', { method: 'POST', body: JSON.stringify({ url: url, name: name }) }).then(function (d) {
+      btn.disabled = false; btn.textContent = 'Import';
+      $('m3uUrl').value = ''; $('m3uName').value = '';
+      m3uSetNotice('Imported "' + (d.playlist && d.playlist.name) + '" with ' + (d.playlist && d.playlist.channels) + ' channels.', false);
+      loadM3uPlaylists();
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Import';
+      m3uSetNotice(err.message, true);
+    });
+  };
+  $('m3uGroup').onchange = function () { m3uState.group = $('m3uGroup').value; loadM3uChannels(false); };
+  $('m3uMoreBtn').onclick = function () { loadM3uChannels(true); };
+  $('m3uRefreshBtn').onclick = function () {
+    var cur = m3uState.current;
+    if (!cur) return;
+    var btn = $('m3uRefreshBtn');
+    btn.disabled = true; btn.textContent = 'Refreshing\u2026';
+    json('/api/iptv/m3u/refresh', { method: 'POST', body: JSON.stringify({ id: cur.id }) }).then(function (d) {
+      btn.disabled = false; btn.textContent = 'Refresh';
+      m3uSetNotice('Refreshed "' + (d.playlist && d.playlist.name) + '" \u2014 now ' + (d.playlist && d.playlist.channels) + ' channels.', false);
+      loadM3uPlaylists();
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Refresh';
+      m3uSetNotice(err.message, true);
+    });
+  };
+  $('m3uDeleteBtn').onclick = function () {
+    var cur = m3uState.current;
+    if (!cur) return;
+    if (!window.confirm('Remove playlist "' + cur.name + '"?')) return;
+    json('/api/iptv/m3u?id=' + encodeURIComponent(cur.id), { method: 'DELETE' }).then(function () {
+      m3uSetNotice('Playlist removed.', false);
+      loadM3uPlaylists();
+    }).catch(function (err) { m3uSetNotice(err.message, true); });
+  };
 
   // ---------- player state ----------
   function renderPlayerFavorite() {
@@ -1117,7 +1328,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   // ---------- playback ----------
   function showCatalog() {
     stopPlayer(); current = null;
-    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false;
+    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true;
     setOverlay('', false, null); setActiveNav();
     renderRecentSide();
     if (state.view === 'list') { loadCategories().then(function () { loadList(false); }); }
@@ -1145,7 +1356,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var start = (item.type !== 'live' && opts.start > 0) ? Math.floor(opts.start) : 0;
     stopPlayer(); current = item; addRecent(item);
     if (!keepAttempt) reconnectAttempt = 0;
-    $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = false;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('playerView').hidden = false;
     $('playerTitle').textContent = item.name || 'IPTV stream';
     $('playerChannel').textContent = item.type === 'live' ? 'LIVE TV' : (item.type === 'vod' ? 'Movie' : 'Series episode');
     $('playerMeta').textContent = item.year || item.extension || '';
@@ -1321,12 +1532,21 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   $('brandLink').onclick = function (e) {
     e.preventDefault();
     closeDrawer();
+    if (state.view === 'm3u') { showCatalog(); return; }
     if (current || !$('playerView').hidden || !$('guideView').hidden) { showCatalog(); return; }
     if (state.view !== 'list' || state.category || state.q) switchType(state.type);
   };
 
   // ---------- init ----------
   renderIcons();
+  // Deep link from the phone remote / global search: /iptv/#q=<text>
+  (function () {
+    var m = /(?:^|[#&])q=([^&]+)/i.exec(location.hash || '');
+    if (!m) return;
+    var q = '';
+    try { q = decodeURIComponent(m[1]).trim().slice(0, 80); } catch (e) { q = ''; }
+    if (q.length >= 2) setTimeout(function () { $('search').value = q; $('clearBtn').hidden = false; loadGlobalSearch(q); }, 600);
+  })();
   var savedVol = parseInt(lsGet('iptv_vol', '90'), 10);
   if (!(savedVol >= 0 && savedVol <= 100)) savedVol = 90;
   vol.value = String(savedVol);
