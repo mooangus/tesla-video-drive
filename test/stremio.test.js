@@ -66,6 +66,15 @@ function redirectResponse(location) {
     headers: { get: function (name) { return String(name).toLowerCase() === 'location' ? location : null; } },
   };
 }
+function textResponse(text, status) {
+  const code = status || 200;
+  return {
+    ok: code >= 200 && code < 300,
+    status: code,
+    headers: { get: function () { return null; } },
+    text: async function () { return text; },
+  };
+}
 
 const cinemetaManifest = {
   id: 'com.linvo.cinemeta',
@@ -148,6 +157,39 @@ global.fetch = async function (input, init) {
   if (host === 'cinemeta.test' && url.pathname === '/manifest.json') return jsonResponse(cinemetaManifest);
   if (host === 'streams.test' && url.pathname === '/manifest.json') return jsonResponse(streamsManifest);
   if (host === 'extra.test' && url.pathname === '/addon/manifest.json') return jsonResponse(extraManifest);
+  if (host === 'imported.test' && url.pathname === '/addon/manifest.json') {
+    return jsonResponse({ id: 'org.test.imported', version: '1.0.0', name: 'Imported Add-on', description: 'Imported from list', resources: ['meta'], types: ['movie'] });
+  }
+  if (host === 'imported2.test' && url.pathname === '/manifest.json') {
+    return jsonResponse({ id: 'org.test.imported2', version: '1.0.1', name: 'Imported Add-on Two', description: 'Imported from list', resources: ['catalog'], types: ['movie'], catalogs: [] });
+  }
+  if (host === 'limit-new1.test' && url.pathname === '/manifest.json') {
+    return jsonResponse({ id: 'org.test.limit1', version: '1.0.0', name: 'Limit New One', resources: ['meta'], types: ['movie'] });
+  }
+  if (host === 'limit-new2.test' && url.pathname === '/manifest.json') {
+    return jsonResponse({ id: 'org.test.limit2', version: '1.0.0', name: 'Limit New Two', resources: ['meta'], types: ['movie'] });
+  }
+  if (host === 'missing.test' && url.pathname === '/manifest.json') return jsonResponse({ error: 'nope' }, 500);
+  if (host === 'lists.test' && url.pathname === '/addons.txt') return redirectResponse('https://lists-cdn.test/addons.txt');
+  if (host === 'lists-cdn.test' && url.pathname === '/addons.txt') {
+    return textResponse([
+      '# Example add-on list',
+      '',
+      'https://streams.test/manifest.json',
+      'stremio://imported.test/addon',
+      'https://imported2.test/manifest.json # inline comment',
+      'stremio://imported.test/addon',
+      'http://127.0.0.1:8080/manifest.json',
+      'https://missing.test/manifest.json',
+      '',
+    ].join('\n'));
+  }
+  if (host === 'lists.test' && url.pathname === '/private-redirect.txt') return redirectResponse('http://127.0.0.1/secret.txt');
+  if (host === 'lists.test' && url.pathname === '/empty.txt') return textResponse('# no add-ons here\n\n');
+  if (host === 'lists.test' && url.pathname === '/large.txt') return textResponse('x'.repeat(256 * 1024 + 1));
+  if (host === 'lists.test' && url.pathname === '/limit.txt') {
+    return textResponse('https://limit-new1.test/manifest.json\nhttps://limit-new2.test/manifest.json\n');
+  }
   if (host === 'cinemeta-catalogs.test' && url.pathname === '/top/catalog/movie/top.json') {
     return jsonResponse({ metas: [secondMeta], hasMore: false });
   }
@@ -283,6 +325,8 @@ test('Stremio client page is served and contains the canvas player and add-on co
   assert.match(html, /TVDMedia\.createStreamPlayer/);
   assert.match(html, /\/shared\/media-core\.js/);
   assert.match(html, /Manage add-ons/);
+  assert.match(html, /Import add-ons from a list/);
+  assert.match(html, /id="addonImportForm"/);
   assert.match(html, /stremio=/);
   assert.match(html, /Torrent streams need a debrid\/proxy add-on/);
   assert.ok(!html.includes(secretStreamUrl));
@@ -347,6 +391,99 @@ test('Stremio add-ons are fetched server-side, persisted, and never leak manifes
   assert.equal(r.status, 400, 'built-in add-ons cannot be removed');
   r = await fetch(base + '/api/stremio/addons?key=not-a-key', { method: 'DELETE' });
   assert.equal(r.status, 400);
+});
+
+test('Stremio imports add-ons from a remote plain-text URL list safely', async () => {
+  // Private/list URLs are rejected before any fetch.
+  let r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'http://127.0.0.1:8080/addons.txt' }),
+  });
+  assert.equal(r.status, 400);
+  r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: '' }),
+  });
+  assert.equal(r.status, 400);
+
+  // Redirects in the list URL are followed only after re-validating the host.
+  r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://lists.test/private-redirect.txt' }),
+  });
+  assert.equal(r.status, 502);
+  assert.match((await r.json()).error, /disallowed host/);
+
+  r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://lists.test/empty.txt' }),
+  });
+  assert.equal(r.status, 400);
+  assert.match((await r.json()).error, /No add-on URLs/);
+
+  r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://lists.test/large.txt' }),
+  });
+  assert.equal(r.status, 502);
+  assert.match((await r.json()).error, /too large/);
+
+  r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://lists.test/addons.txt' }),
+  });
+  assert.equal(r.status, 200);
+  const d = await r.json();
+  assert.equal(d.total, 6);
+  assert.equal(d.added.length, 2);
+  assert.deepEqual(d.added.map(function (a) { return a.name; }), ['Imported Add-on', 'Imported Add-on Two']);
+  assert.ok(d.added.every(function (a) { return a.source === 'user' && a.removable === true; }));
+  assert.equal(d.alreadyConfigured, 2);
+  assert.equal(d.invalid, 1);
+  assert.equal(d.failed, 1);
+  assert.equal(d.limitSkipped, 0);
+  assert.equal(d.errors.length, 2);
+  assert.deepEqual(d.errors.map(function (e) { return e.entry; }), [5, 6]);
+  const raw = JSON.stringify(d);
+  assert.ok(!raw.includes('lists.test'), 'list source URL must stay server-side');
+  assert.ok(!raw.includes('imported.test'), 'imported manifest URLs must stay server-side');
+  assert.ok(!raw.includes('manifest.json'));
+
+  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, [
+    'https://imported.test/addon/manifest.json',
+    'https://imported2.test/manifest.json',
+  ]);
+  const configured = (await (await fetch(base + '/api/stremio/addons')).json()).addons;
+  assert.ok(configured.some(function (a) { return a.name === 'Imported Add-on' && a.removable; }));
+  assert.ok(configured.some(function (a) { return a.name === 'Imported Add-on Two' && a.removable; }));
+
+  for (const addon of d.added) {
+    const del = await fetch(base + '/api/stremio/addons?key=' + encodeURIComponent(addon.key), { method: 'DELETE' });
+    assert.equal(del.status, 200);
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, []);
+
+  // User add-on limit still applies to imports.
+  fs.writeFileSync(storeFile, JSON.stringify({
+    addons: [
+      'https://existing1.test/manifest.json',
+      'https://existing2.test/manifest.json',
+      'https://existing3.test/manifest.json',
+      'https://existing4.test/manifest.json',
+    ],
+  }, null, 2));
+  r = await fetch(base + '/api/stremio/addons/import', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://lists.test/limit.txt' }),
+  });
+  assert.equal(r.status, 200);
+  const limited = await r.json();
+  assert.equal(limited.added.length, 1);
+  assert.equal(limited.added[0].name, 'Limit New One');
+  assert.equal(limited.limitSkipped, 1);
+  assert.equal(limited.limit, 5);
+  assert.equal(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons.length, 5);
+  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
 });
 
 test('Stremio catalogs follow safe redirects, normalize metadata and support search/paging/genres', async () => {

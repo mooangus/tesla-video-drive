@@ -15,6 +15,8 @@ const MAX_ADDON_URL = 2048;
 const MAX_STREAM_URL = 8192;
 const MAX_MANIFEST_BYTES = 512 * 1024;
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_ADDON_IMPORT_BYTES = 256 * 1024;
+const MAX_ADDON_IMPORT_ENTRIES = 200;
 const MANIFEST_TTL_MS = 10 * 60 * 1000;
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const SEARCH_TTL_MS = 2 * 60 * 1000;
@@ -28,6 +30,24 @@ function envFlag(value) {
 
 function parseAddonList(value) {
   return String(value || '').split(/[\s,]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+}
+
+function parseAddonImportText(value) {
+  const entries = [];
+  const lines = String(value || '').replace(/^\uFEFF/, '').split(/\r\n?|\n/);
+  for (const rawLine of lines) {
+    let line = rawLine;
+    const hash = line.indexOf('#');
+    if (hash >= 0) line = line.slice(0, hash);
+    line = line.trim();
+    if (!line) continue;
+    for (const token of line.split(/[\s,]+/)) {
+      if (!token) continue;
+      entries.push(token);
+      if (entries.length > MAX_ADDON_IMPORT_ENTRIES) return null;
+    }
+  }
+  return entries;
 }
 
 function cleanOneLine(value, max) {
@@ -421,26 +441,28 @@ function createStremio() {
     return entries;
   }
 
-  async function fetchJsonRemote(rawUrl, opts) {
+  async function fetchRemoteText(rawUrl, opts) {
     opts = opts || {};
-    let current = safeUrl(rawUrl, { maxLength: MAX_ADDON_URL });
+    const label = opts.label || 'Stremio add-on';
+    let current = safeUrl(rawUrl, { maxLength: opts.maxLength || MAX_ADDON_URL });
     if (!current) {
-      const e = new Error('Add-on URL is not allowed');
+      const e = new Error(label + ' URL is not allowed');
       e.httpStatus = 400;
       throw e;
     }
     const maxBytes = opts.maxBytes || MAX_JSON_BYTES;
+    const accept = opts.accept || 'application/json';
     for (let hop = 0; hop <= 5; hop++) {
       let res;
       try {
         res = await fetch(current.toString(), {
           method: 'GET',
           redirect: 'manual',
-          headers: { Accept: 'application/json', 'User-Agent': 'TeslaVideoDrive/1.0' },
+          headers: { Accept: accept, 'User-Agent': 'TeslaVideoDrive/1.0' },
           signal: AbortSignal.timeout(opts.timeout || 15000),
         });
       } catch (e) {
-        const err = new Error('Could not reach the Stremio add-on');
+        const err = new Error('Could not reach the ' + label);
         err.httpStatus = 502;
         throw err;
       }
@@ -448,18 +470,18 @@ function createStremio() {
       if ([301, 302, 303, 307, 308].indexOf(status) >= 0) {
         const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '';
         if (!location) {
-          const err = new Error('Stremio add-on redirect is missing a location');
+          const err = new Error(label + ' redirect is missing a location');
           err.httpStatus = 502;
           throw err;
         }
         let next;
         try { next = new URL(location, current); } catch (e) {
-          const err = new Error('Stremio add-on redirected to an invalid URL');
+          const err = new Error(label + ' redirected to an invalid URL');
           err.httpStatus = 502;
           throw err;
         }
-        if (!safeUrl(next.toString(), { maxLength: MAX_ADDON_URL })) {
-          const err = new Error('Stremio add-on redirected to a disallowed host');
+        if (!safeUrl(next.toString(), { maxLength: opts.maxLength || MAX_ADDON_URL })) {
+          const err = new Error(label + ' redirected to a disallowed host');
           err.httpStatus = 502;
           throw err;
         }
@@ -467,7 +489,7 @@ function createStremio() {
         continue;
       }
       if (res && res.ok === false || status >= 400 || (!status && !(res && res.ok === true))) {
-        const err = new Error('Stremio add-on returned HTTP ' + (status || 'error'));
+        const err = new Error(label + ' returned HTTP ' + (status || 'error'));
         err.httpStatus = status === 404 ? 404 : 502;
         err.upstreamStatus = status;
         throw err;
@@ -475,45 +497,45 @@ function createStremio() {
       const contentLength = res && res.headers && typeof res.headers.get === 'function'
         ? Number(res.headers.get('content-length')) : 0;
       if (contentLength && contentLength > maxBytes) {
-        const err = new Error('Stremio add-on response is too large');
+        const err = new Error(label + ' response is too large');
         err.httpStatus = 502;
         throw err;
       }
       if (res && typeof res.text === 'function') {
         let text;
         try { text = await res.text(); } catch (e) {
-          const err = new Error('Could not read the Stremio add-on response');
+          const err = new Error('Could not read the ' + label + ' response');
           err.httpStatus = 502;
           throw err;
         }
         text = String(text || '');
         if (text.length > maxBytes) {
-          const err = new Error('Stremio add-on response is too large');
+          const err = new Error(label + ' response is too large');
           err.httpStatus = 502;
           throw err;
         }
-        try {
-          return JSON.parse(text.replace(/^\uFEFF/, ''));
-        } catch (e) {
-          const err = new Error('Stremio add-on returned invalid JSON');
-          err.httpStatus = 502;
-          throw err;
-        }
+        return text;
       }
-      if (res && typeof res.json === 'function') {
-        try { return await res.json(); } catch (e) {
-          const err = new Error('Stremio add-on returned invalid JSON');
-          err.httpStatus = 502;
-          throw err;
-        }
-      }
-      const err = new Error('Stremio add-on returned an empty response');
+      const err = new Error(label + ' returned an empty response');
       err.httpStatus = 502;
       throw err;
     }
-    const err = new Error('Stremio add-on redirected too many times');
+    const err = new Error(label + ' redirected too many times');
     err.httpStatus = 502;
     throw err;
+  }
+
+  async function fetchJsonRemote(rawUrl, opts) {
+    opts = opts || {};
+    const label = opts.label || 'Stremio add-on';
+    const text = await fetchRemoteText(rawUrl, Object.assign({}, opts, { label: label, accept: 'application/json' }));
+    try {
+      return JSON.parse(text.replace(/^\uFEFF/, ''));
+    } catch (e) {
+      const err = new Error(label + ' returned invalid JSON');
+      err.httpStatus = 502;
+      throw err;
+    }
   }
 
   function loadManifest(manifestUrl) {
@@ -874,6 +896,117 @@ function createStremio() {
         res.status(201).set('Cache-Control', 'no-store').json({ addon: publicAddon(record) });
       } catch (e) {
         res.status(500).json({ error: 'Could not save the add-on' });
+      }
+    });
+
+    app.post('/api/stremio/addons/import', express.json({ limit: '16kb' }), async function (req, res) {
+      try {
+        const raw = req.body && typeof req.body.url === 'string' ? req.body.url.trim() : '';
+        if (!raw) {
+          return res.status(400).json({ error: 'Enter a public http(s) URL for the add-on list text file' });
+        }
+        const listUrl = safeUrl(raw, { maxLength: MAX_ADDON_URL });
+        if (!listUrl) {
+          return res.status(400).json({ error: 'Enter a valid public http(s) URL for the add-on list (private/local hosts are blocked)' });
+        }
+        let text;
+        try {
+          text = await fetchRemoteText(listUrl.toString(), {
+            label: 'Add-on list',
+            accept: 'text/plain, */*',
+            maxBytes: MAX_ADDON_IMPORT_BYTES,
+            timeout: 15000,
+          });
+        } catch (e) {
+          return res.status(e.httpStatus || 502).json({ error: e.message || 'Could not fetch the add-on list' });
+        }
+        const entries = parseAddonImportText(text);
+        if (!entries) {
+          return res.status(400).json({ error: 'Add-on list has too many entries (limit ' + MAX_ADDON_IMPORT_ENTRIES + ')' });
+        }
+        if (!entries.length) {
+          return res.status(400).json({ error: 'No add-on URLs were found in that text file' });
+        }
+
+        const configured = new Set(configuredEntries().map(function (e) { return e.manifestUrl; }));
+        const seen = new Set();
+        const errors = [];
+        const pending = [];
+        let alreadyConfigured = 0;
+        let invalid = 0;
+        let limitSkipped = 0;
+        let failed = 0;
+
+        for (let i = 0; i < entries.length; i++) {
+          const manifestUrl = normalizeAddon(entries[i]);
+          if (!manifestUrl) {
+            invalid++;
+            errors.push({ entry: i + 1, error: 'Invalid add-on URL' });
+            continue;
+          }
+          if (configured.has(manifestUrl) || seen.has(manifestUrl)) {
+            alreadyConfigured++;
+            continue;
+          }
+          seen.add(manifestUrl);
+          if (pending.length >= maxUserAddons) {
+            limitSkipped++;
+            continue;
+          }
+          pending.push({ entry: i + 1, manifestUrl: manifestUrl });
+        }
+
+        const results = [];
+        let cursor = 0;
+        async function worker() {
+          while (cursor < pending.length) {
+            const item = pending[cursor++];
+            try {
+              const manifest = await loadManifest(item.manifestUrl);
+              results.push({ entry: item.entry, manifestUrl: item.manifestUrl, manifest: manifest });
+            } catch (e) {
+              failed++;
+              errors.push({ entry: item.entry, error: e.message || 'Could not load the add-on manifest' });
+            }
+          }
+        }
+        const workers = [];
+        for (let w = 0; w < Math.min(4, pending.length); w++) workers.push(worker());
+        await Promise.all(workers);
+        results.sort(function (a, b) { return a.entry - b.entry; });
+        errors.sort(function (a, b) { return a.entry - b.entry; });
+
+        const addedRecords = [];
+        if (results.length) {
+          const latest = readUserAddonUrls();
+          let changed = false;
+          for (const item of results) {
+            if (latest.indexOf(item.manifestUrl) >= 0) {
+              alreadyConfigured++;
+              continue;
+            }
+            if (latest.length >= maxUserAddons) {
+              limitSkipped++;
+              continue;
+            }
+            latest.push(item.manifestUrl);
+            addedRecords.push(makeRecord({ manifestUrl: item.manifestUrl, source: 'user' }, item.manifest));
+            changed = true;
+          }
+          if (changed) writeUserAddonUrls(latest);
+        }
+        res.set('Cache-Control', 'no-store').json({
+          total: entries.length,
+          added: addedRecords.map(publicAddon),
+          alreadyConfigured: alreadyConfigured,
+          invalid: invalid,
+          failed: failed,
+          limitSkipped: limitSkipped,
+          limit: maxUserAddons,
+          errors: errors,
+        });
+      } catch (e) {
+        res.status(500).json({ error: 'Could not import add-ons' });
       }
     });
 

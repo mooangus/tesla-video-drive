@@ -338,6 +338,14 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
         </form>
         <div class="sub" style="margin-top:10px">Cinemeta is built in for catalogs and metadata. To play debrid or other sources, configure an add-on that returns direct HTTP(S) stream URLs. Torrent-only add-ons will list streams as unavailable because this hub does not implement peer-to-peer streaming.</div>
       </div>
+      <div class="panel">
+        <h2>Import add-ons from a list</h2>
+        <div class="sub">Paste a URL to a plain-text file containing add-on manifest URLs or <code>stremio://</code> install links, one per line. Blank lines and <code>#</code> comments are ignored. The file is fetched and validated server-side with the same public-host, redirect and size checks as individual add-ons; duplicates are skipped and the user add-on limit still applies.</div>
+        <form class="addonform" id="addonImportForm">
+          <input id="addonImportUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/addons.txt" aria-label="Add-on list URL">
+          <button class="btn accent" id="addonImportBtn" type="submit">Import add-ons</button>
+        </form>
+      </div>
       <div class="panel" id="addonListPanel">
         <h2>Configured add-ons</h2>
         <div id="addonList"></div>
@@ -1827,6 +1835,50 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       renderAddons();
     }).catch(function (err) {
       btn.disabled = false; btn.textContent = 'Add add-on';
+      setNotice('addonsNotice', err.message, true);
+    });
+  };
+  function summarizeAddonImport(d) {
+    var added = Array.isArray(d.added) ? d.added.length : 0;
+    var parts = ['Imported ' + added + ' add-on' + (added === 1 ? '' : 's')];
+    if (d.alreadyConfigured) parts.push(d.alreadyConfigured + ' already configured');
+    if (d.invalid) parts.push(d.invalid + ' invalid URL' + (d.invalid === 1 ? '' : 's'));
+    if (d.failed) parts.push(d.failed + ' failed');
+    if (d.limitSkipped) parts.push(d.limitSkipped + ' skipped (limit ' + (d.limit || '') + ')');
+    var text = parts.join(', ');
+    if (Array.isArray(d.errors) && d.errors.length) {
+      var details = d.errors.slice(0, 4).map(function (x) {
+        return 'Entry ' + x.entry + ': ' + x.error;
+      });
+      if (d.errors.length > 4) details.push('+' + (d.errors.length - 4) + ' more');
+      text += ' \u2014 ' + details.join('; ');
+    }
+    return { text: text, added: added };
+  }
+  $('addonImportForm').onsubmit = function (e) {
+    e.preventDefault();
+    var input = $('addonImportUrl'), btn = $('addonImportBtn');
+    var url = input.value.trim();
+    if (!url) { setNotice('addonsNotice', 'Enter a URL to a plain-text add-on list.', true); input.focus(); return; }
+    setNotice('addonsNotice', '', false);
+    btn.disabled = true; btn.textContent = 'Importing\u2026';
+    var summaryText = '';
+    json('/api/stremio/addons/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: url })
+    }).then(function (d) {
+      input.value = '';
+      var summary = summarizeAddonImport(d);
+      summaryText = summary.text;
+      toast(summary.added ? 'Imported ' + summary.added + ' add-on' + (summary.added === 1 ? '' : 's') : 'No new add-ons imported');
+      return loadAddons();
+    }).then(function () {
+      btn.disabled = false; btn.textContent = 'Import add-ons';
+      renderAddons();
+      if (summaryText) setNotice('addonsNotice', summaryText, false);
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Import add-ons';
       setNotice('addonsNotice', err.message, true);
     });
   };
