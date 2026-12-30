@@ -4361,6 +4361,25 @@ function liveInputArgs() {
 // the static-ffmpeg 7.1 release, which rejects it as an unknown option.)
 const FFMPEG_INPUT_SAFETY = ['-protocol_whitelist', 'http,https,tcp,tls,crypto'];
 
+// Optional hardware-accelerated encoding for AMD GPUs.
+//   FFMPEG_HWACCEL=vaapi   -> use h264_vaapi / hevc_vaapi (Linux, mesa VA-API)
+//   FFMPEG_HW_DEVICE=/dev/dri/renderD128   -> the DRM render node to use
+// When FFMPEG_HWACCEL is unset (default), CPU encoding (libx264/libx265) is
+// used exactly as before, so nothing changes on systems without an AMD GPU.
+const FFMPEG_HWACCEL = String(process.env.FFMPEG_HWACCEL || '').toLowerCase();
+const FFMPEG_HW_DEVICE = String(process.env.FFMPEG_HW_DEVICE || '');
+
+function hwaccelInputArgs() {
+  // Input-side options (placed before -i) ask ffmpeg to decode/upload into
+  // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi.
+  if (FFMPEG_HWACCEL !== 'vaapi') return [];
+  const out = ['-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi'];
+  if (FFMPEG_HW_DEVICE) {
+    out.push('-hwaccel_device', FFMPEG_HW_DEVICE, '-filter_hw_device', FFMPEG_HW_DEVICE);
+  }
+  return out;
+}
+
 // Xtream live endpoints restart the stream from the beginning on HTTP
 // reconnects, which loops content (echo/repeat). Let ffmpeg exit on
 // disconnection instead; the client-side reconnect opens a fresh live edge.
@@ -4527,6 +4546,29 @@ function probeHdrInfo(source, url, procs) {
 
 function h265VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
+  if (FFMPEG_HWACCEL === 'vaapi') {
+    // hevc_vaapi encodes from VA-API surfaces. Software-decoded frames are
+    // scaled and uploaded to the GPU via the hwupload filter below.
+    return [
+      '-map', '0:v:0',
+      '-map', audioInput + ':a:0?',
+      '-c:v', 'hevc_vaapi',
+      ...(FFMPEG_HW_DEVICE ? ['-vaapi_device', FFMPEG_HW_DEVICE] : []),
+      '-usage', '2',
+      '-low_power', '0',
+      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12|vaapi,hwupload',
+      '-b:v', rate.bitrate,
+      '-maxrate', rate.maxrate,
+      '-bufsize', rate.bufsize,
+      '-g', '60',
+      '-keyint_min', '60',
+      '-sc_threshold', '0',
+      '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+      '-f', 'mpegts',
+      '-muxdelay', '0.1', '-muxpreload', '0',
+      '-',
+    ];
+  }
   return [
     '-map', '0:v:0',
     '-map', audioInput + ':a:0?',
@@ -4562,6 +4604,30 @@ function videoEncodeArgs(rate, scale, codec, audioInput, videoFilter) {
 
 function h264VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
+  if (FFMPEG_HWACCEL === 'vaapi') {
+    // h264_vaapi encodes from VA-API surfaces. Software-decoded frames are
+    // scaled and uploaded to the GPU via the hwupload filter below.
+    return [
+      '-map', '0:v:0',
+      '-map', audioInput + ':a:0?',
+      '-c:v', 'h264_vaapi',
+      ...(FFMPEG_HW_DEVICE ? ['-vaapi_device', FFMPEG_HW_DEVICE] : []),
+      '-usage', '2', // low-latency / constant quality target-usage
+      '-low_power', '0',
+      '-bf', '0',
+      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12|vaapi,hwupload',
+      '-b:v', rate.bitrate,
+      '-maxrate', rate.maxrate,
+      '-bufsize', rate.bufsize,
+      '-g', '60',
+      '-keyint_min', '60',
+      '-sc_threshold', '0',
+      '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
+      '-f', 'mpegts',
+      '-muxdelay', '0.1', '-muxpreload', '0',
+      '-',
+    ];
+  }
   return [
     '-map', '0:v:0',
     '-map', audioInput + ':a:0?',
@@ -4632,6 +4698,8 @@ function createStreamJob(key, source, scale) {
     const hdr = await probeHdrInfo(source, streamUrl, procs);
     if (stopped) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
+    // Hardware decode/upload (VA-API) happens on the input side, before -i.
+    args.push.apply(args, hwaccelInputArgs());
     // Live provider streams keep input pacing. Other hub sources (Twitch HLS,
     // IPTV VOD/series) are paced by the output pacer below: input `-re` stalls
     // when the remote/HLS connection hiccups, while the pacer can read ahead
@@ -5441,6 +5509,8 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
     const hdr = await probeHdrInfo(null, info.video.url, procs);
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
+    // Hardware decode/upload (VA-API) happens on the input side, before -i.
+    args.push.apply(args, hwaccelInputArgs());
     function addInput(url) {
       if (live) args.push.apply(args, liveInputArgs());
       else {
