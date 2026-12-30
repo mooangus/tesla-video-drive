@@ -174,9 +174,12 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 | `TWITCH_CLIENT_ID` | Twitch app client ID |
 | `TWITCH_CLIENT_SECRET` | Twitch app client secret |
 | `TWITCH_REDIRECT_URI` | OAuth redirect URI (default: `http://localhost:8742/api/twitch/callback`) |
-| `GOOGLE_CLIENT_ID` | Optional Google OAuth Web client ID — enables YouTube account sign-in (subscriptions, playlists, liked videos) |
-| `GOOGLE_CLIENT_SECRET` | Google OAuth Web client secret (server-side only) |
-| `YOUTUBE_REDIRECT_URI` | Google OAuth redirect URI (default: `http://localhost:8742/api/youtube/callback`; must match the Google Cloud client exactly) |
+| `GOOGLE_CLIENT_ID` | Optional Google OAuth Web client ID — enables YouTube account sign-in (subscriptions, playlists, liked videos) and Google account login for the app |
+| `GOOGLE_CLIENT_SECRET` | Google OAuth Web client secret (server-side only); also signs the app login cookie unless `AUTH_SESSION_SECRET` is set |
+| `YOUTUBE_REDIRECT_URI` | Google OAuth redirect URI (default: `http://localhost:8742/api/youtube/callback`; must match the Google Cloud client exactly). Also used by app login |
+| `GOOGLE_ALLOWED_EMAILS` | Comma/space-separated Google accounts allowed to sign in to the app (e.g. `you@gmail.com,partner@gmail.com`), or `*` to allow any verified Google account. Enables Google login when `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` are also set |
+| `GOOGLE_ALLOWED_DOMAINS` | Optional comma/space-separated email domains allowed to sign in (e.g. `example.com`). Alias: `GOOGLE_ALLOWED_DOMAIN` |
+| `AUTH_SESSION_SECRET` | Optional secret used to sign Google login session cookies. Defaults to `GOOGLE_CLIENT_SECRET`; set a separate random value to invalidate sessions independently |
 | `YOUTUBE_OAUTH_STORE` | Path for the server-side YouTube OAuth token store (default: `./youtube-oauth.json`; Docker: `/app/data/youtube-oauth.json`) |
 | `YOUTUBE_FEED_CHANNELS` | Max subscribed channels checked for the latest-uploads feed, 1–200 (default: `50`) |
 | `YT_DLP` | yt-dlp binary path (default: `yt-dlp`) |
@@ -192,7 +195,7 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 | `STREMIO_ADDONS_STORE` | Persistent JSON store for add-ons added in the `/stremio/` UI (default: `./stremio-addons.json`, mode `0600`; Docker: `/app/data/stremio-addons.json`, git-ignored) |
 | `STREMIO_MAX_ADDONS` | Max user-added Stremio add-ons from the UI, 1–100 (default: `20`) |
 | `STREMIO_ALLOW_PRIVATE_HOSTS` | Set to `1`/`true` only on a trusted network to allow add-ons/streams on localhost or private LAN hosts. Default off — public HTTP(S) hosts only |
-| `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Strongly recommended for any non-localhost deployment |
+| `AUTH_TOKEN` | Optional shared secret that protects every page, API and WebSocket. When set, sign in at `/auth` (or open `/?auth=TOKEN` once). Can be combined with Google login. Strongly recommended for any non-localhost deployment |
 | `ALLOWED_ORIGINS` | Optional comma-separated extra browser origins allowed to open WebSocket streams (e.g. `https://tesla.moo.pics`). Only needed when a reverse proxy rewrites the `Host` header and does not forward `X-Forwarded-Host`/`Forwarded` and the browser does not send `Sec-Fetch-Site: same-origin` |
 | `TRUST_PROXY` | Set to `1`/`true` only when behind a trusted reverse proxy that sets `X-Forwarded-For`; makes per-IP rate limits key on the client address instead of the proxy's |
 | `MAX_STREAMS` | Max concurrent transcode pipelines (shared Twitch/IP-TV jobs and YouTube streams). Default `8` |
@@ -202,21 +205,40 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 ### Hardening notes
 
 - Responses carry `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a restrictive Content-Security-Policy and (over HTTPS) HSTS; `X-Powered-By` is disabled.
-- Built-in per-IP limits: API requests 600/min, probe reports 30/min, `/auth` POSTs 20 per 15 min, WebSocket upgrades 120/min. Without `TRUST_PROXY=1` (only for a trusted reverse proxy that sets `X-Forwarded-For`) clients behind a proxy share its address; the limits are intentionally generous for normal use.
+- Built-in per-IP limits: API requests 600/min, probe reports 30/min, `/auth` POSTs and `/auth/google` starts 20 per 15 min, WebSocket upgrades 120/min. Without `TRUST_PROXY=1` (only for a trusted reverse proxy that sets `X-Forwarded-For`) clients behind a proxy share its address; the limits are intentionally generous for normal use.
 - WebSocket upgrades with an `Origin` header must be same-origin with `Host` (or `X-Forwarded-Host`/`Forwarded`, an entry in `ALLOWED_ORIGINS`, or carry `Sec-Fetch-Site: same-origin` when a proxy rewrites `Host`); non-browser clients that omit `Origin` are allowed. This prevents cross-site WebSocket hijacking.
 - FFmpeg inputs are restricted to `http,https,tcp,tls,crypto` protocols so upstream playlists cannot reference local files. ffmpeg/yt-dlp error messages shown to the browser have URLs (which may include signed tokens or IPTV credentials) redacted.
 - Stremio add-on manifests, catalogs and stream URLs are fetched and validated server-side. Add-on URLs and direct stream URLs/headers never reach the browser; streams are identified by opaque, expiring tokens. Outbound add-on and stream URLs must be HTTP(S) without embedded credentials, and localhost/private/link-local/metadata-style hosts are blocked unless `STREMIO_ALLOW_PRIVATE_HOSTS=1` is explicitly set. Redirects are re-validated at every hop. Add-on `externalUrl` links are surfaced for opening in a separate browser tab, not proxied or played by this server. Torrent `infoHash` streams are listed as unavailable unless a debrid/proxy add-on returns a direct URL; peer-to-peer streaming is not implemented.
 - Probe reports are accepted only from authenticated clients when `AUTH_TOKEN` is set, rate-limited, capped at 256 KB and pruned to `PROBE_REPORT_MAX_FILES` (default 200). Still keep `AUTH_TOKEN` set whenever the port is reachable beyond localhost and prefer binding `127.0.0.1` (`TVD_BIND=127.0.0.1` in Compose) when a reverse proxy/tunnel is in front.
 - Docker builds pin the Node base image, static ffmpeg image and yt-dlp version; bump the `yt-dlp==...` pin in the `Dockerfile` when YouTube extraction changes.
 
-### Access control (`AUTH_TOKEN`)
+### Access control (`AUTH_TOKEN` and Google login)
 
-By default the server trusts everyone who can reach it. Set `AUTH_TOKEN` in `.env` (or pass `-e AUTH_TOKEN=...`) to require a login:
+By default the server trusts everyone who can reach it. To require a login, configure either `AUTH_TOKEN`, Google login, or both. The same branded sign-in page (`/auth`) is shown for every protected page and API.
 
-- Visiting any page without a session shows a small sign-in form (`/auth`); the submitted token is exchanged for an `HttpOnly`, `SameSite=Lax` cookie (marked `Secure` over HTTPS).
+**Google account login**
+
+1. Reuse the Google OAuth Web client from [Setting up Google OAuth](#setting-up-google-oauth-youtube-account) (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `YOUTUBE_REDIRECT_URI`). No extra redirect URI is needed — app login uses the existing `…/api/youtube/callback` URI with only the `openid email profile` scopes, and never requests YouTube access.
+2. Add the accounts that may sign in to `.env`:
+   ```bash
+   GOOGLE_ALLOWED_EMAILS=you@gmail.com,partner@gmail.com
+   # or allow an entire Workspace domain:
+   GOOGLE_ALLOWED_DOMAINS=yourcompany.com
+   # or, to allow any verified Google account:
+   # GOOGLE_ALLOWED_EMAILS=*
+   ```
+3. Restart. Visiting any page now redirects to `/auth`, which shows **Continue with Google**. After Google approval the server checks that the email is verified and allowlisted, then sets a signed `HttpOnly`, `SameSite=Lax` session cookie (`tvd_auth_google`, 30 days, `Secure` over HTTPS). No tokens are stored server-side for app login.
+4. Sessions are signed with `AUTH_SESSION_SECRET` (defaults to `GOOGLE_CLIENT_SECRET`). Changing the secret signs everyone out. Removing an account or domain from the allowlist also invalidates existing sessions for that account on the next request. **Sign out** (`/auth/logout`) clears the cookie.
+
+Google login is enabled only when both the Google client credentials **and** an allowlist (`GOOGLE_ALLOWED_EMAILS` or `GOOGLE_ALLOWED_DOMAINS`) are configured; otherwise `/auth/google` returns to the sign-in page with a setup hint, so a misconfigured server never opens itself up.
+
+**Access token**
+
+- Set `AUTH_TOKEN` in `.env` (or pass `-e AUTH_TOKEN=...`) to also enable the token form on `/auth`; the submitted token is exchanged for an `HttpOnly`, `SameSite=Lax` cookie (marked `Secure` over HTTPS).
 - Opening `https://your-server/?auth=TOKEN` once sets the cookie and redirects to the same URL with the token removed, so you can bookmark a one-click link on the Tesla browser.
-- APIs return `401 {"error":"Unauthorized"}` without a valid cookie, `X-Auth-Token` header or `?auth=TOKEN`; WebSocket upgrades are rejected with `401` unless the cookie or `?auth=TOKEN` is present.
+- APIs return `401 {"error":"Unauthorized"}` without a valid cookie, `X-Auth-Token` header or `?auth=TOKEN`; WebSocket upgrades are rejected with `401` unless the cookie or `?auth=TOKEN` is present. Google sessions also authenticate WebSocket upgrades via the same-origin cookie.
 - WebSocket clients on the Tesla browser send the same-origin cookie automatically, so playback keeps working with no URL changes.
+- The hub header shows the signed-in Google account and a **Sign out** link when login is enabled.
 
 ### Stream security notes
 
@@ -320,7 +342,10 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `GET`/`POST` | `/auth` | Sign-in form / token exchange when `AUTH_TOKEN` is set |
+| `GET`/`POST` | `/auth` | Branded sign-in page (Google button and/or `AUTH_TOKEN` form) / token exchange |
+| `GET` | `/auth/google?next=/local/path` | Starts Google account login (`openid email profile`); `next` is restricted to local paths |
+| `GET`/`POST` | `/auth/logout` | Clears the app login cookie (Google and/or token) and returns to `/auth` |
+| `GET` | `/api/auth/me` | Current app login state: `{loginRequired, googleLogin, method, user}` (never exposes tokens) |
 | `POST` | `/api/probe-report` | Receive browser diagnostic data (JSON object body, max 256 KB; responds `{ok:true}`, never returns a file path) |
 
 ### Twitch
@@ -585,6 +610,7 @@ npm test
 - `test/helpers.test.js` — URL allowlist (SSRF/private-host rejection), YouTube ID validation, channel sanitizing, resume-offset parsing, bitrate mapping.
 - `test/api.test.js` — boots the server on an ephemeral port and checks static serving, probe-report validation/persistence (no path leak), input validation, and WebSocket rejection of missing/invalid/SSRF URL parameters.
 - `test/auth.test.js` — with `AUTH_TOKEN` set: page/API `401`s, login form, HttpOnly cookie, `?auth=` one-time login, open-redirect protection, and WebSocket auth via cookie/query.
+- `test/google-login.test.js` — with mocked Google token/userinfo endpoints: branded login page, Google redirect using the existing OAuth client/redirect URI, allowlisted email/domain sign-in and signed HttpOnly session cookie, rejection of disallowed/unverified/cancelled/forged callbacks, local-only `next` redirects, `/api/auth/me`, and logout.
 - `test/streams.test.js` — with stub `yt-dlp`/`ffmpeg` binaries: single-stream video+audio muxing, direct URL resolution caching for video (per quality) and audio, VOD `-ss` seeking, live-mode reconnect flags, offset JSON frames, expired/403 URL invalidation + re-resolve retry, and rejected resolutions (unavailable video, non-allowlisted URL).
 - `test/youtube-live.test.js` and `test/youtube-live-api.test.js` — keyless live-result filtering and channel `/live` URL resolution, plus mocked Data API top-live ranking and viewer counts.
 - `test/iptv.test.js` — mocked Xtream account/categories/Live/VOD/Series/EPG responses, secret-free API objects, opaque playback grants, and single-stream muxed WebSocket playback through the shared FFmpeg paths.

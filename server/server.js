@@ -269,19 +269,21 @@ function tokenMatches(candidate) {
 }
 
 function isAuthed(req) {
-  if (!AUTH_TOKEN) return true;
+  if (!loginRequired()) return true;
   const cookies = parseCookies(req);
-  if (cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
+  if (AUTH_TOKEN && cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
   const headerToken = req.headers && req.headers['x-auth-token'];
-  if (typeof headerToken === 'string' && tokenMatches(headerToken)) return true;
+  if (AUTH_TOKEN && typeof headerToken === 'string' && tokenMatches(headerToken)) return true;
+  if (googleLoginEnabled() && getGoogleAuthSession(req)) return true;
   return false;
 }
 
 function isAuthedUpgrade(req, authParam) {
-  if (!AUTH_TOKEN) return true;
+  if (!loginRequired()) return true;
   const cookies = parseCookies(req);
-  if (cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
-  if (typeof authParam === 'string' && tokenMatches(authParam)) return true;
+  if (AUTH_TOKEN && cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
+  if (AUTH_TOKEN && typeof authParam === 'string' && tokenMatches(authParam)) return true;
+  if (googleLoginEnabled() && getGoogleAuthSession(req)) return true;
   return false;
 }
 
@@ -303,25 +305,238 @@ function safeNext(next) {
   return /^\/(?!\/)/.test(s) ? s : '/';
 }
 
+// ============================================================
+// GOOGLE ACCOUNT LOGIN (app access control)
+// Reuses the same Google OAuth client/redirect URI configured for YouTube
+// account access, but with the basic openid/email/profile scopes. Only
+// allowlisted Google accounts (or explicitly any verified account via "*")
+// may sign in. Sessions are signed HttpOnly cookies, so no token store is
+// needed for the app login itself.
+// ============================================================
+const APP_LOGIN_COOKIE = 'tvd_auth_google';
+const APP_LOGIN_STATE_COOKIE = 'tvd_auth_google_state';
+const APP_LOGIN_NEXT_COOKIE = 'tvd_auth_google_next';
+const APP_LOGIN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const GOOGLE_LOGIN_SCOPE = 'openid email profile';
+
+function parseEnvList(value) {
+  return String(value || '').split(/[\s,]+/).map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+}
+
+const GOOGLE_ALLOWED_EMAILS = parseEnvList(process.env.GOOGLE_ALLOWED_EMAILS);
+const GOOGLE_ALLOWED_DOMAINS = parseEnvList(process.env.GOOGLE_ALLOWED_DOMAINS || process.env.GOOGLE_ALLOWED_DOMAIN);
+const GOOGLE_ALLOW_ANY = GOOGLE_ALLOWED_EMAILS.indexOf('*') >= 0;
+
+function googleLoginConfigured() {
+  return !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET);
+}
+
+function googleLoginAllowlistConfigured() {
+  return GOOGLE_ALLOW_ANY
+    || GOOGLE_ALLOWED_EMAILS.some(function (e) { return e !== '*'; })
+    || GOOGLE_ALLOWED_DOMAINS.length > 0;
+}
+
+function googleLoginEnabled() {
+  return googleLoginConfigured() && googleLoginAllowlistConfigured();
+}
+
+function googleEmailAllowed(email) {
+  const e = String(email || '').trim().toLowerCase();
+  if (!e || e.indexOf('@') <= 0 || e.length > 254) return false;
+  if (GOOGLE_ALLOW_ANY) return true;
+  if (GOOGLE_ALLOWED_EMAILS.indexOf(e) >= 0) return true;
+  const domain = e.slice(e.indexOf('@') + 1);
+  return GOOGLE_ALLOWED_DOMAINS.indexOf(domain) >= 0;
+}
+
+function googleSessionKey() {
+  if (!GOOGLE_CLIENT_SECRET) return null;
+  const secret = process.env.AUTH_SESSION_SECRET || GOOGLE_CLIENT_SECRET;
+  return crypto.createHash('sha256').update('tvd-google-auth|' + secret).digest();
+}
+
+function signGoogleSession(user) {
+  const key = googleSessionKey();
+  if (!key) return '';
+  const now = Date.now();
+  const payload = {
+    v: 1,
+    sub: String(user.sub || '').slice(0, 128),
+    email: String(user.email || '').slice(0, 254),
+    name: String(user.name || user.email || 'Google user').slice(0, 120),
+    picture: /^https:\/\//i.test(String(user.picture || '')) ? String(user.picture).slice(0, 1000) : '',
+    iat: now,
+    exp: now + APP_LOGIN_TTL_MS,
+  };
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', key).update(body).digest('base64url');
+  return body + '.' + sig;
+}
+
+function verifyGoogleSession(value) {
+  const key = googleSessionKey();
+  if (!key || typeof value !== 'string' || value.length > 4096) return null;
+  const dot = value.indexOf('.');
+  if (dot <= 0) return null;
+  const body = value.slice(0, dot);
+  const sig = value.slice(dot + 1);
+  if (!body || !sig) return null;
+  const expected = crypto.createHmac('sha256', key).update(body).digest('base64url');
+  if (!safeEqual(sig, expected)) return null;
+  let payload;
+  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch (e) { return null; }
+  if (!payload || payload.v !== 1 || !payload.email || !payload.exp || payload.exp <= Date.now()) return null;
+  if (!googleEmailAllowed(payload.email)) return null;
+  return payload;
+}
+
+function getGoogleAuthSession(req) {
+  const raw = parseCookies(req)[APP_LOGIN_COOKIE];
+  return raw ? verifyGoogleSession(raw) : null;
+}
+
+function loginRequired() {
+  return !!AUTH_TOKEN || googleLoginEnabled();
+}
+
+function appLoginFlow(req) {
+  if (req.method !== 'GET' || req.path !== '/api/youtube/callback') return false;
+  return !!parseCookies(req)[APP_LOGIN_STATE_COOKIE];
+}
+
+async function completeGoogleAppLogin(req, res) {
+  const cookies = parseCookies(req);
+  const expected = cookies[APP_LOGIN_STATE_COOKIE] || '';
+  const state = String((req.query && req.query.state) || '');
+  const next = safeNext(cookies[APP_LOGIN_NEXT_COOKIE] || '/');
+  clearAppLoginFlowCookies(res, req);
+  if (req.query && req.query.error) {
+    return googleLoginErrorRedirect(res, req.query.error === 'access_denied' ? 'access_denied' : 'failed', next);
+  }
+  if (!googleLoginConfigured()) return googleLoginErrorRedirect(res, 'unconfigured', next);
+  if (!googleLoginEnabled()) return googleLoginErrorRedirect(res, 'disabled', next);
+  if (!expected || !state || !safeEqual(expected, state)) return googleLoginErrorRedirect(res, 'expired', next);
+  const code = String((req.query && req.query.code) || '');
+  if (!code) return googleLoginErrorRedirect(res, 'failed', next);
+  try {
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: new URLSearchParams({
+        client_id: GOOGLE_CLIENT_ID,
+        client_secret: GOOGLE_CLIENT_SECRET,
+        code: code,
+        grant_type: 'authorization_code',
+        redirect_uri: YOUTUBE_REDIRECT_URI,
+      }).toString(),
+      signal: AbortSignal.timeout(15000),
+    });
+    const token = await tokenRes.json().catch(function () { return {}; });
+    if (!tokenRes.ok || !token || !token.access_token) return googleLoginErrorRedirect(res, 'failed', next);
+    const infoRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: 'Bearer ' + token.access_token, Accept: 'application/json' },
+      signal: AbortSignal.timeout(15000),
+    });
+    const info = await infoRes.json().catch(function () { return {}; });
+    if (!infoRes.ok || !info || !info.email) return googleLoginErrorRedirect(res, 'failed', next);
+    if (!(info.email_verified === true || info.email_verified === 'true')) {
+      return googleLoginErrorRedirect(res, 'unverified', next);
+    }
+    if (!googleEmailAllowed(info.email)) return googleLoginErrorRedirect(res, 'not_allowed', next);
+    const session = signGoogleSession({
+      sub: info.sub,
+      email: info.email,
+      name: info.name || info.email,
+      picture: info.picture,
+    });
+    if (!session) return googleLoginErrorRedirect(res, 'failed', next);
+    setGoogleAuthCookie(res, req, session);
+    return res.redirect(302, next);
+  } catch (e) {
+    return googleLoginErrorRedirect(res, 'failed', next);
+  }
+}
+
+function clearAppLoginFlowCookies(res, req) {
+  appendOAuthCookie(res, APP_LOGIN_STATE_COOKIE, '', 0, req);
+  appendOAuthCookie(res, APP_LOGIN_NEXT_COOKIE, '', 0, req);
+}
+
+function setGoogleAuthCookie(res, req, token) {
+  appendOAuthCookie(res, APP_LOGIN_COOKIE, token, Math.floor(APP_LOGIN_TTL_MS / 1000), req);
+}
+
+function clearGoogleAuthCookie(res, req) {
+  appendOAuthCookie(res, APP_LOGIN_COOKIE, '', 0, req);
+}
+
+function googleLoginErrorRedirect(res, code, next) {
+  const target = safeNext(next);
+  const qs = new URLSearchParams({ error: String(code || 'failed') });
+  if (target !== '/') qs.set('next', target);
+  res.redirect(302, '/auth?' + qs.toString());
+}
+
+function loginErrorMessage(code) {
+  switch (String(code || '')) {
+    case 'access_denied': return 'Google sign-in was cancelled or access was denied.';
+    case 'not_allowed': return 'This Google account is not allowed to sign in to this server.';
+    case 'unverified': return 'Your Google account email is not verified.';
+    case 'expired': return 'Sign-in request expired or was invalid. Please try again.';
+    case 'unconfigured': return 'Google OAuth is not configured. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in .env and restart.';
+    case 'disabled': return 'Google sign-in is not enabled for any account. Add GOOGLE_ALLOWED_EMAILS to .env and restart.';
+    case 'failed': return 'Google sign-in failed. Please try again.';
+    default: return '';
+  }
+}
+
 function loginPage(next, error) {
+  const target = safeNext(next);
+  const google = googleLoginEnabled();
+  const token = !!AUTH_TOKEN;
+  const nextEnc = encodeURIComponent(target);
   return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
     + '<meta name="viewport" content="width=device-width,initial-scale=1">'
-    + '<meta name="theme-color" content="#0f0f0f"><title>Sign in — Tesla Video Drive</title>'
-    + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;'
-    + 'background:#0a0a0f;color:#e0e0e0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}'
-    + 'form{width:min(360px,90vw);background:#0f0f1a;border:1px solid #2a2a3a;border-radius:12px;padding:24px}'
-    + 'h1{font-size:18px;margin:0 0 14px;color:#00d4ff}p{margin:0 0 12px;font-size:13px;color:#888}'
-    + 'input{width:100%;box-sizing:border-box;height:44px;padding:0 12px;border-radius:8px;border:1px solid #333;'
-    + 'background:#050510;color:#e0e0e0;font-size:16px;margin-bottom:12px}'
-    + 'button{width:100%;height:44px;border:none;border-radius:8px;background:#c00;color:#fff;font-size:15px;'
-    + 'font-weight:600;cursor:pointer}.err{background:#3a0d13;border:1px solid #7a2430;color:#f0b4bf;padding:8px 10px;'
-    + 'border-radius:8px;font-size:13px;margin-bottom:12px}</style></head><body><form method="POST" action="/auth">'
-    + '<h1>Tesla Video Drive</h1>'
-    + (error ? '<div class="err">' + escapeHtml(error) + '</div>' : '')
-    + '<p>Enter the server access token (AUTH_TOKEN).</p>'
-    + '<input type="password" name="token" autocomplete="current-password" autofocus aria-label="Access token">'
-    + '<input type="hidden" name="next" value="' + escapeHtml(safeNext(next)) + '">'
-    + '<button type="submit">Sign in</button></form></body></html>';
+    + '<meta name="theme-color" content="#07070d"><title>Sign in — Tesla Video Drive</title>'
+    + '<style>'
+    + '*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:22px;'
+    + 'background:#07070d;background-image:radial-gradient(600px 300px at 25% 15%,#8b5cf62e,transparent 70%),radial-gradient(600px 300px at 80% 20%,#c26bff22,transparent 70%),radial-gradient(500px 260px at 55% 95%,#00d4ff14,transparent 70%);'
+    + 'color:#f0f0f6;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}'
+    + '.card{width:min(400px,100%);background:#101019;border:1px solid #22222e;border-radius:22px;padding:28px 24px 22px;box-shadow:0 24px 70px #0009}'
+    + '.brand{display:flex;align-items:center;gap:11px;margin-bottom:22px}.mark{width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#8b5cf6,#c26bff);display:flex;align-items:center;justify-content:center;font-size:16px;box-shadow:0 4px 18px #8b5cf655}'
+    + '.brand b{display:block;font-size:15px;letter-spacing:.3px}.brand small{display:block;font-size:9.5px;letter-spacing:1px;color:#6c6c82;font-weight:700;margin-top:2px}'
+    + 'h1{font-size:24px;line-height:1.15;margin:0 0 8px;letter-spacing:-.4px}.sub{margin:0 0 20px;color:#a8a8bc;font-size:13.5px;line-height:1.55}'
+    + '.err{background:#3a0d13;border:1px solid #7a2430;color:#f0b4bf;padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.45;margin-bottom:16px}'
+    + '.gbtn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;height:50px;border-radius:25px;background:#fff;color:#1f1f1f;font-size:14.5px;font-weight:700;text-decoration:none;margin-bottom:16px;box-shadow:0 4px 18px #0006}.gbtn:active{background:#eee}'
+    + '.gbtn svg{width:19px;height:19px;flex:none}'
+    + '.or{display:flex;align-items:center;gap:10px;color:#6c6c82;font-size:11.5px;text-transform:uppercase;letter-spacing:1.2px;margin:4px 0 16px}.or::before,.or::after{content:"";flex:1;height:1px;background:#22222e}'
+    + 'label{display:block;font-size:12px;color:#a8a8bc;font-weight:600;margin-bottom:7px}'
+    + 'input[type=password]{width:100%;height:48px;padding:0 16px;border-radius:14px;border:1px solid #2c2c3c;background:#0b0b14;color:#f0f0f6;font-size:16px;outline:none;margin-bottom:12px}'
+    + 'input[type=password]:focus{border-color:#8b5cf6}'
+    + 'button{width:100%;height:48px;border:none;border-radius:24px;background:linear-gradient(135deg,#8b5cf6,#c26bff);color:#fff;font-size:14.5px;font-weight:700;cursor:pointer;box-shadow:0 6px 24px #8b5cf644}'
+    + 'button:active{transform:scale(.98)}'
+    + '.hint{margin:12px 0 0;font-size:11.5px;color:#6c6c82;line-height:1.5;text-align:center}'
+    + '.safety{margin:22px 0 0;padding-top:16px;border-top:1px solid #22222e;font-size:11.5px;color:#6c6c82;text-align:center;line-height:1.5}'
+    + '.safety b{color:#ff6b81}'
+    + '</style></head><body><main class="card">'
+    + '<div class="brand"><span class="mark">▶</span><div><b>Tesla Video Drive</b><small>PRIVATE MEDIA HUB</small></div></div>'
+    + '<h1>Sign in to continue</h1>'
+    + '<p class="sub">Use your Google account to open the hub, the car screen, and the phone remote.</p>'
+    + (error ? '<div class="err" role="alert">' + escapeHtml(error) + '</div>' : '')
+    + (google ? '<a class="gbtn" href="/auth/google?next=' + nextEnc + '">'
+      + '<svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.1-4.1 5.5l6.2 5.2C40.9 35.6 44 30.3 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>'
+      + 'Continue with Google</a>' : '')
+    + (google && token ? '<div class="or">or use access token</div>' : '')
+    + (token ? '<form method="POST" action="/auth">'
+      + '<label for="authToken">Server access token</label>'
+      + '<input id="authToken" type="password" name="token" autocomplete="current-password"' + (google ? '' : ' autofocus') + ' aria-label="Access token" placeholder="AUTH_TOKEN">'
+      + '<input type="hidden" name="next" value="' + escapeHtml(target) + '">'
+      + '<button type="submit">Sign in with token</button></form>'
+      + '<p class="hint">Enter the server access token (AUTH_TOKEN).</p>' : '')
+    + (!google && !token ? '<p class="hint">No sign-in method is configured on this server.</p>' : '')
+    + '<p class="safety"><b>Passenger or safely parked use only.</b> Drivers must never watch or interact with video while driving.</p>'
+    + '</main></body></html>';
 }
 
 function mobilePairIsLive(id) {
@@ -368,9 +583,10 @@ function mayUseMobileAuthRoute(req) {
 }
 
 function authMiddleware(req, res, next) {
-  if (!AUTH_TOKEN) return next();
-  if (mayUseMobileAuthRoute(req)) return next();
-  if (req.path === '/auth' || req.path === '/auth/') return next();
+  if (!loginRequired()) return next();
+  if (mayUseMobileAuthRoute(req) || appLoginFlow(req)) return next();
+  if (req.path === '/auth' || req.path === '/auth/'
+      || req.path === '/auth/google' || req.path === '/auth/logout') return next();
   if (isAuthed(req)) return next();
 
   // One-time ?auth=TOKEN login: set the cookie and strip the token from the URL.
@@ -391,19 +607,52 @@ function authMiddleware(req, res, next) {
 }
 
 app.get('/auth', (req, res) => {
-  if (!AUTH_TOKEN || isAuthed(req)) return res.redirect(302, safeNext(req.query.next));
-  res.type('html').send(loginPage(req.query.next, ''));
+  const target = safeNext(req.query.next);
+  if (!loginRequired() || isAuthed(req)) return res.redirect(302, target);
+  res.type('html').send(loginPage(target, loginErrorMessage(req.query.error)));
 });
 
 app.post('/auth', rateLimitMiddleware(authRateLimit), express.urlencoded({ extended: false, limit: '16kb' }), (req, res) => {
-  if (!AUTH_TOKEN) return res.redirect(302, safeNext(req.body && req.body.next));
-  const token = req.body && typeof req.body.token === 'string' ? req.body.token : '';
   const target = safeNext(req.body && req.body.next);
+  if (!loginRequired()) return res.redirect(302, target);
+  if (!AUTH_TOKEN) return res.redirect(302, '/auth?next=' + encodeURIComponent(target));
+  const token = req.body && typeof req.body.token === 'string' ? req.body.token : '';
   if (!tokenMatches(token)) {
     return res.status(401).type('html').send(loginPage(target, 'Incorrect access token'));
   }
   setAuthCookie(res, req);
   res.redirect(302, target);
+});
+
+app.get('/auth/google', rateLimitMiddleware(authRateLimit), (req, res) => {
+  const next = safeNext(req.query.next);
+  if (isAuthed(req)) return res.redirect(302, next);
+  if (!googleLoginConfigured()) return googleLoginErrorRedirect(res, 'unconfigured', next);
+  if (!googleLoginEnabled()) return googleLoginErrorRedirect(res, 'disabled', next);
+  const state = crypto.randomBytes(24).toString('hex');
+  appendOAuthCookie(res, APP_LOGIN_STATE_COOKIE, state, 600, req);
+  appendOAuthCookie(res, APP_LOGIN_NEXT_COOKIE, encodeURIComponent(next), 600, req);
+  const qs = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: YOUTUBE_REDIRECT_URI,
+    response_type: 'code',
+    scope: GOOGLE_LOGIN_SCOPE,
+    state: state,
+    prompt: 'select_account',
+  });
+  res.redirect(302, 'https://accounts.google.com/o/oauth2/v2/auth?' + qs.toString());
+});
+
+app.get('/auth/logout', (req, res) => {
+  clearGoogleAuthCookie(res, req);
+  if (AUTH_TOKEN) appendOAuthCookie(res, AUTH_COOKIE, '', 0, req);
+  res.redirect(302, '/auth');
+});
+
+app.post('/auth/logout', (req, res) => {
+  clearGoogleAuthCookie(res, req);
+  if (AUTH_TOKEN) appendOAuthCookie(res, AUTH_COOKIE, '', 0, req);
+  res.json({ ok: true });
 });
 
 // Rate limit API traffic before auth so token guesses and probe reports are
@@ -422,6 +671,17 @@ app.get('/api/status', (req, res) => {
     commit: process.env.TVD_GIT_COMMIT || 'dev',
     node: process.version,
     startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
+  });
+});
+
+// Who is signed in (used by the hub header). Never exposes tokens or secrets.
+app.get('/api/auth/me', (req, res) => {
+  const session = googleLoginEnabled() ? getGoogleAuthSession(req) : null;
+  res.set('Cache-Control', 'no-store').json({
+    loginRequired: loginRequired(),
+    googleLogin: googleLoginEnabled(),
+    method: session ? 'google' : (AUTH_TOKEN ? 'token' : 'open'),
+    user: session ? { email: session.email, name: session.name, picture: session.picture } : null,
   });
 });
 
@@ -1297,6 +1557,7 @@ app.get('/api/youtube/login', function (req, res) {
 });
 
 app.get('/api/youtube/callback', async function (req, res) {
+  if (appLoginFlow(req)) return completeGoogleAppLogin(req, res);
   const cookies = parseCookies(req);
   const state = String(req.query.state || '');
   const mobileFlow = mobileOAuthStateFor(req);

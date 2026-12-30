@@ -26,6 +26,11 @@ a{color:inherit;text-decoration:none}
 .pillbtn{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 16px;border-radius:19px;border:1px solid var(--line2);background:var(--card2);color:var(--text);font-size:13px;font-weight:600;cursor:pointer}
 .pillbtn:active{background:#1c1c2a}
 .pillbtn.accent{background:var(--grad);border:none;box-shadow:0 4px 20px #8b5cf644}
+.who{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--dim);min-width:0}
+.who img{width:28px;height:28px;border-radius:50%;object-fit:cover;flex:none;border:1px solid var(--line2)}
+.who span{max-width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.who a{color:#b9a6ff;font-weight:700;white-space:nowrap}
+@media (max-width:720px){.who span{display:none}}
 
 /* hero */
 .hero{position:relative;padding:72px 0 58px;text-align:center;overflow:hidden;border-bottom:1px solid var(--line)}
@@ -149,6 +154,7 @@ a{color:inherit;text-decoration:none}
       <span>Tesla Video Drive<small>BROWSER RESEARCH PROJECT</small></span>
     </a>
     <span class="spacer"></span>
+    <span class="who" id="who" hidden></span>
     <a class="pillbtn" href="/probe/">🔬 Probe</a>
     <a class="pillbtn accent" href="/remote/">📱 Phone remote</a>
   </div>
@@ -167,7 +173,7 @@ a{color:inherit;text-decoration:none}
       <span class="stat"><b>4</b>integrated clients</span>
       <span class="stat"><b>360–1080p</b>H.264 / H.265</span>
       <span class="stat"><b>HDR +</b>Dolby Vision tone-mapped</span>
-      <span class="stat"><b>Self-hosted</b>no accounts, no tracking</span>
+      <span class="stat"><b>Self-hosted</b>no tracking, no ads</span>
     </div>
   </div>
 </section>
@@ -318,6 +324,24 @@ a{color:inherit;text-decoration:none}
 (function () {
   'use strict';
   function $(id) { return document.getElementById(id); }
+  // Account chip: shown only when signed in (Google account or access token).
+  fetch('/api/auth/me', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
+    if (!d || !d.loginRequired || !d.user) return;
+    var who = $('who');
+    who.replaceChildren();
+    if (d.user.picture) {
+      var img = document.createElement('img');
+      img.src = d.user.picture; img.alt = ''; img.referrerPolicy = 'no-referrer';
+      who.appendChild(img);
+    }
+    var name = document.createElement('span');
+    name.textContent = d.user.name || d.user.email || 'Signed in';
+    who.appendChild(name);
+    var out = document.createElement('a');
+    out.href = '/auth/logout'; out.textContent = 'Sign out';
+    who.appendChild(out);
+    who.hidden = false;
+  }).catch(function () {});
   var names = { youtube: 'YouTube', twitch: 'Twitch', iptv: 'Live TV', stremio: 'Stremio' };
   function fmtDur(s) {
     if (s == null) return '';
