@@ -59,6 +59,20 @@ global.fetch = async function (input, init) {
 const srv = require('../server/server');
 let server, base;
 
+const Database = require('better-sqlite3');
+const dbPath = require('../server/db').resolveDbPath();
+
+// Open-mode tests run as the built-in 'local' user.
+function storedIptvSettings() {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    const row = db.prepare("SELECT data FROM iptv_settings WHERE user_id = 'local'").get();
+    return row ? JSON.parse(row.data) : null;
+  } finally {
+    db.close();
+  }
+}
+
 test.before(async () => {
   server = await srv.start(0, '127.0.0.1', { warm: false });
   base = 'http://127.0.0.1:' + server.address().port;
@@ -111,7 +125,7 @@ test('IPTV settings validate URLs, credentials and SSRF targets', async () => {
     assert.equal(r.status, 400, JSON.stringify(body));
     assert.match((await r.json()).error, pattern);
   }
-  assert.ok(!fs.existsSync(storePath), 'invalid saves must not write the store');
+  assert.equal(storedIptvSettings(), null, 'invalid saves must not write the store');
 });
 
 test('saving IPTV settings persists them with mode 0600 and activates the provider', async () => {
@@ -134,9 +148,10 @@ test('saving IPTV settings persists them with mode 0600 and activates the provid
   assert.equal(d.hasPassword, true);
   assert.ok(!('password' in d));
 
-  const stat = fs.statSync(storePath);
-  assert.equal(stat.mode & 0o777, 0o600);
-  const stored = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+  // Settings persist in the per-user SQLite store (0600, credentials never
+  // returned to the browser).
+  assert.equal(fs.statSync(dbPath).mode & 0o777, 0o600);
+  const stored = storedIptvSettings();
   assert.equal(stored.provider.password, secret);
   assert.equal(stored.provider.username, 'alice');
 
@@ -190,8 +205,8 @@ test('updating settings keeps the saved password when left blank, and clearing r
   assert.ok(!pubRaw.includes('cdn.example.com'), 'stream URLs must not leak');
   assert.ok(calls.some(function (c) { return c.host === 'public.test' && c.action === 'public-playlist'; }));
 
-  // Clearing removes the provider and restores defaults; the store file stays
-  // present with provider:null so legacy env values are never re-imported.
+  // Clearing removes the provider and restores defaults; the per-user row
+  // stays present with provider:null so legacy env values are never re-imported.
   r = await fetch(base + '/api/iptv/settings', { method: 'DELETE' });
   assert.equal(r.status, 200);
   d = (await r.json()).settings;
@@ -201,7 +216,6 @@ test('updating settings keeps the saved password when left blank, and clearing r
   assert.equal(d.hasPassword, false);
   assert.equal(d.epgUrlTemplate, 'https://iptv-epg.org/files/epg-{cc}.xml.gz');
   assert.equal(d.publicPlaylistUrl, 'https://iptv-org.github.io/iptv/index.m3u');
-  assert.ok(fs.existsSync(storePath));
-  assert.equal(JSON.parse(fs.readFileSync(storePath, 'utf8')).provider, null);
+  assert.equal(storedIptvSettings().provider, null);
   assert.equal((await fetch(base + '/api/iptv/account')).status, 503);
 });

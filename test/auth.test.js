@@ -234,9 +234,11 @@ test('token sessions are long-lived, listed, revocable and logout revokes server
   const days = Math.round((new Date(me.session.expiresAt).getTime() - new Date(me.session.createdAt).getTime()) / (24 * 60 * 60 * 1000));
   assert.equal(days, 90);
 
-  // Store is private and holds hashes, not usable cookie secrets.
-  const rawStore = fs.readFileSync(process.env.AUTH_SESSIONS_STORE, 'utf8');
-  assert.equal(fs.statSync(process.env.AUTH_SESSIONS_STORE).mode & 0o777, 0o600);
+  // The SQLite session store is private and holds hashes, not usable cookie
+  // secrets or the access token itself.
+  const dbPath = require('../server/db').resolveDbPath();
+  assert.equal(fs.statSync(dbPath).mode & 0o777, 0o600);
+  const rawStore = fs.readFileSync(dbPath);
   assert.ok(!rawStore.includes(cookie1.split('=')[1]));
   assert.ok(!rawStore.includes(cookie2.split('=')[1]));
   assert.ok(!rawStore.includes('s3cret-token'));

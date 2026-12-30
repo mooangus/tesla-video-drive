@@ -181,13 +181,14 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 | `GOOGLE_ALLOWED_DOMAINS` | Optional comma/space-separated email domains allowed to sign in (e.g. `example.com`). Alias: `GOOGLE_ALLOWED_DOMAIN` |
 | `AUTH_SESSION_SECRET` | Optional secret used to validate Google app login sessions. Defaults to `GOOGLE_CLIENT_SECRET`; changing it invalidates existing Google app sessions |
 | `AUTH_SESSION_DAYS` | How long an app login session lasts on a device, in days (default `90`, 1–3650). Sessions renew automatically while in use and can be revoked at any time |
-| `AUTH_SESSIONS_STORE` | Persistent JSON store for revocable app login sessions (default: `./auth-sessions.json`, mode `0600`; Docker: `/app/data/auth-sessions.json`, git-ignored). Only hashed session secrets are stored |
-| `YOUTUBE_OAUTH_STORE` | Path for the server-side YouTube OAuth token store (default: `./youtube-oauth.json`; Docker: `/app/data/youtube-oauth.json`) |
+| `DATABASE_PATH` | Path to the SQLite database holding all per-user state (app login sessions, YouTube/Twitch OAuth tokens, IPTV settings/M3U playlists, Stremio add-ons/backups and page settings). Default `./data/tesla-video-drive.sqlite` (Docker: `/app/data/tesla-video-drive.sqlite`), mode `0600`. Set this to a persistent volume so users' logins and settings survive restarts |
+| `AUTH_SESSIONS_STORE` | Legacy JSON store for revocable app login sessions. Read once on first boot to migrate existing sessions into the SQLite database, then ignored |
+| `YOUTUBE_OAUTH_STORE` | Legacy JSON store for YouTube OAuth tokens. Read once on first boot to migrate existing tokens into the per-user SQLite database, then ignored |
 | `YOUTUBE_FEED_CHANNELS` | Max subscribed channels checked for the latest-uploads feed, 1–200 (default: `50`) |
 | `YT_DLP` | yt-dlp binary path (default: `yt-dlp`) |
 | `YOUTUBE_API_KEY` | Optional YouTube Data API v3 key — enables **Trending**, ranked **Top live** results and faster/cleaner search. Without it, live results and playback use yt-dlp |
 | `YOUTUBE_REGION` | Region code for the YouTube Data API (default: `US`, only used with `YOUTUBE_API_KEY`) |
-| `IPTV_SETTINGS_STORE` | Persistent JSON store for in-app IPTV provider settings (default: `./iptv-settings.json`, mode `0600`; Docker: `/app/data/iptv-settings.json`, git-ignored). Managed from **IPTV → IPTV settings** in the web app |
+| `IPTV_SETTINGS_STORE` | Legacy JSON store for in-app IPTV provider settings. Read once on first boot to migrate existing settings into the per-user SQLite database, then ignored. Managed from **IPTV → IPTV settings** in the web app |
 | `IPTV_BASE_URL` | Legacy one-time seed for the Xtream-compatible provider base URL, e.g. `https://provider.example:8080`. Migrated into the app settings store on first boot and ignored afterwards |
 | `IPTV_STREAM_BASE_URL` | Legacy one-time seed for a separate Xtream stream/CDN base URL; defaults to the provider URL |
 | `IPTV_USERNAME` / `IPTV_PASSWORD` | Legacy one-time seed for Xtream account credentials; stored server-side and never returned to the browser |
@@ -209,7 +210,7 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 
 - Responses carry `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, a restrictive Content-Security-Policy and (over HTTPS) HSTS; `X-Powered-By` is disabled.
 - Built-in per-IP limits: API requests 600/min, probe reports 30/min, `/auth` POSTs and `/auth/google` starts 20 per 15 min, WebSocket upgrades 120/min. Without `TRUST_PROXY=1` (only for a trusted reverse proxy that sets `X-Forwarded-For`) clients behind a proxy share its address; the limits are intentionally generous for normal use.
-- App login sessions are server-side and revocable (`auth-sessions.json`, mode `0600`, only SHA-256 hashes of random cookie secrets stored; max 100 sessions). The default lifetime is 90 days with sliding renewal while in use. Logout, the hub **Sessions** panel, allowlist removal and `AUTH_TOKEN`/`AUTH_SESSION_SECRET` changes revoke access server-side; deleting the store and restarting revokes everything. The browser never receives session hashes or secrets in API responses.
+- App login sessions are server-side and revocable (SQLite database, mode `0600`, only SHA-256 hashes of random cookie secrets stored; max 100 sessions). The default lifetime is 90 days with sliding renewal while in use. Logout, the hub **Sessions** panel, allowlist removal and `AUTH_TOKEN`/`AUTH_SESSION_SECRET` changes revoke access server-side; deleting the database and restarting revokes everything. The browser never receives session hashes or secrets in API responses.
 - WebSocket upgrades with an `Origin` header must be same-origin with `Host` (or `X-Forwarded-Host`/`Forwarded`, an entry in `ALLOWED_ORIGINS`, or carry `Sec-Fetch-Site: same-origin` when a proxy rewrites `Host`); non-browser clients that omit `Origin` are allowed. This prevents cross-site WebSocket hijacking.
 - FFmpeg inputs are restricted to `http,https,tcp,tls,crypto` protocols so upstream playlists cannot reference local files. ffmpeg/yt-dlp error messages shown to the browser have URLs (which may include signed tokens or IPTV credentials) redacted.
 - Stremio add-on manifests, catalogs and stream URLs are fetched and validated server-side. Add-on URLs and direct stream URLs/headers never reach the browser; streams are identified by opaque, expiring tokens. Outbound add-on and stream URLs must be HTTP(S) without embedded credentials, and localhost/private/link-local/metadata-style hosts are blocked unless `STREMIO_ALLOW_PRIVATE_HOSTS=1` is explicitly set. Redirects are re-validated at every hop. Add-on `externalUrl` links are surfaced for opening in a separate browser tab, not proxied or played by this server. Torrent `infoHash` streams are listed as unavailable unless a debrid/proxy add-on returns a direct URL; peer-to-peer streaming is not implemented.
@@ -339,6 +340,20 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 | `403` quota exceeded in the UI | The YouTube Data API v3 default quota is 10,000 units/day per project. The subscriptions feed uses roughly one unit per subscription plus playlist/video lookups (up to ~100 units per refresh, cached 30 minutes); lower `YOUTUBE_FEED_CHANNELS` if needed or request more quota in Google Cloud. |
 | API not enabled errors | Enable **YouTube Data API v3** for the same Google Cloud project that owns the OAuth client. |
 | Works on desktop but not from Tesla | Use the same hostname/port to open the app as the redirect URI; non-localhost needs HTTPS via a reverse proxy, and any `AUTH_TOKEN` login must be completed on the device first. |
+
+## Multi-user
+
+Each person who signs in (Google account or `AUTH_TOKEN`) gets their own private storage in the SQLite database, so multiple people can share one server and one browser without seeing each other's data:
+
+- **App login sessions** are per user. Each user's active sessions are listed in the hub **Sessions** panel; a user can only revoke their own sessions. Revoking a session invalidates its cookie on the next request.
+- **Provider logins** (YouTube Google-account OAuth, Twitch OAuth) are stored per user and never sent to the browser. Two people can be signed into different YouTube/Twitch accounts at the same time.
+- **Page settings** (codec, quality, volume, queues, recent/favorite lists) are per user per page, kept server-side and synced to each client. Changing settings as one user never affects another.
+- **IPTV** provider settings and imported M3U playlists are per user. Provider credentials and stream URLs always stay server-side; playback uses opaque, user-bound tokens.
+- **Stremio** add-on lists and encrypted backups/restores are per user.
+
+The database file (`tesla-video-drive.sqlite`, mode `0600`) holds everything, so set `DATABASE_PATH` to a persistent volume (Docker: `/app/data/tesla-video-drive.sqlite`) to keep users' logins and settings across restarts. Legacy JSON stores (`auth-sessions.json`, `youtube-oauth.json`, `iptv-settings.json`, `iptv-m3u.json`, `stremio-addons.json`) are read once on first boot to migrate existing data into the per-user database, then ignored.
+
+Because settings are keyed to the signed-in user, two people sharing a browser each see their own queues, codec preferences and provider accounts once they sign in — signing out clears the client-side cache for the next user.
 
 ## API Endpoints
 

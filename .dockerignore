@@ -18,3 +18,5 @@ iptv-settings.json
 iptv-settings.json.*
 auth-sessions.json
 auth-sessions.json.*
+*.sqlite
+*.sqlite-*

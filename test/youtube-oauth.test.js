@@ -197,7 +197,17 @@ test.after(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-let mainSessionCookie = '';
+// YouTube account tokens now live in the per-user SQLite store, so API calls
+// need no cookie at all (open-mode tests run as the built-in 'local' user).
+function storedYouTubeAccount() {
+  const Database = require('better-sqlite3');
+  const db = new Database(require('../server/db').resolveDbPath(), { readonly: true });
+  try {
+    return db.prepare('SELECT * FROM youtube_accounts WHERE user_id = ?').get('local') || null;
+  } finally {
+    db.close();
+  }
+}
 
 function setCookies(headers) {
   if (typeof headers.getSetCookie === 'function') return headers.getSetCookie();
@@ -234,8 +244,7 @@ async function completeLogin(code, next) {
     redirect: 'manual',
     headers: { Cookie: cookieHeader(login.stateCookies) },
   });
-  const cookies = cookieMap(setCookies(r.headers));
-  return { login, r, cookie: 'tvd_yt_session=' + cookies.tvd_yt_session, sessionId: cookies.tvd_yt_session, cookies };
+  return { login, r, cookies: cookieMap(setCookies(r.headers)) };
 }
 
 test('YouTube client loads the shared mobile sign-in flow', async () => {
@@ -263,7 +272,7 @@ test('login redirects to Google with offline read-only scope and state cookie', 
   assert.ok(login.nextCookie);
 });
 
-test('callback exchanges the code, stores tokens in a 0600 file and sets an HttpOnly session cookie', async () => {
+test('callback exchanges the code and stores the tokens per user in the private SQLite store', async () => {
   const login = await startLogin();
   const beforeTokens = stub.tokenCalls.length;
   const r = await fetch(base + '/api/youtube/callback?code=good-code&state=' + encodeURIComponent(login.state), {
@@ -272,30 +281,28 @@ test('callback exchanges the code, stores tokens in a 0600 file and sets an Http
   });
   assert.equal(r.status, 302);
   assert.equal(r.headers.get('location'), '/youtube/?youtube_login=success');
-  const cookies = cookieMap(setCookies(r.headers));
-  assert.ok(cookies.tvd_yt_session && cookies.tvd_yt_session.length >= 32);
-  assert.match(r.headers.get('set-cookie'), /tvd_yt_session=.*HttpOnly; SameSite=Lax/);
+  // No per-browser session cookie is issued anymore; the legacy one is cleared.
   const clearCookies = setCookies(r.headers).filter(function (c) { return /Max-Age=0/.test(c); }).join('\n');
+  assert.match(clearCookies, /tvd_yt_session=/);
   assert.match(clearCookies, /tvd_yt_state=/);
   assert.match(clearCookies, /tvd_yt_next=/);
+  assert.equal(cookieMap(setCookies(r.headers)).tvd_yt_session, '');
 
   const exchange = stub.tokenCalls.slice(beforeTokens).filter(function (c) { return c.grant === 'authorization_code'; })[0];
   assert.equal(exchange.code, 'good-code');
   assert.equal(exchange.redirect, 'http://localhost:8742/api/youtube/callback');
   assert.equal(exchange.clientId, 'test-google-client-id');
 
-  const stat = fs.statSync(storePath);
-  assert.equal(stat.mode & 0o777, 0o600);
-  const stored = fs.readFileSync(storePath, 'utf8');
-  assert.match(stored, /"refreshToken": "refresh-1"/);
-  assert.match(stored, /"title": "Test Channel"/);
-  assert.ok(!stored.includes(cookies.tvd_yt_session), 'raw session cookie must not be stored on disk');
-
-  mainSessionCookie = 'tvd_yt_session=' + cookies.tvd_yt_session;
+  // Tokens persist per user in the 0600 SQLite database.
+  const dbPath = require('../server/db').resolveDbPath();
+  assert.equal(fs.statSync(dbPath).mode & 0o777, 0o600);
+  const row = storedYouTubeAccount();
+  assert.equal(row.refresh_token, 'refresh-1');
+  assert.match(row.user_json, /Test Channel/);
 });
 
 test('account endpoint reports the signed-in user', async () => {
-  const r = await fetch(base + '/api/youtube/account', { headers: { Cookie: mainSessionCookie } });
+  const r = await fetch(base + '/api/youtube/account');
   assert.equal(r.status, 200);
   const d = await r.json();
   assert.equal(d.configured, true);
@@ -303,8 +310,17 @@ test('account endpoint reports the signed-in user', async () => {
   assert.equal(d.user.title, 'Test Channel');
   assert.equal(d.user.thumbnail, 'https://yt3.googleusercontent.com/avatar.jpg');
 
+  // Signing out removes the per-user tokens; signing in again restores them.
+  const out = await fetch(base + '/api/youtube/logout', { method: 'POST' });
+  assert.equal(out.status, 200);
+  assert.match(out.headers.get('set-cookie') || '', /tvd_yt_session=;.*Max-Age=0/);
+  assert.equal(storedYouTubeAccount(), null);
   const anon = await fetch(base + '/api/youtube/account');
   assert.deepEqual(await anon.json(), { configured: true, loggedIn: false });
+
+  await completeLogin('good-code');
+  const back = await (await fetch(base + '/api/youtube/account')).json();
+  assert.equal(back.loggedIn, true);
 });
 
 test('callback rejects mismatched state, denied consent and missing code', async () => {
@@ -333,7 +349,7 @@ test('callback rejects mismatched state, denied consent and missing code', async
   assert.equal(r.status, 400);
 });
 
-test('YouTube mobile QR handoff stores OAuth on the server and gives the session cookie to the screen', async () => {
+test('YouTube mobile QR handoff stores OAuth on the server for the requesting screen user', async () => {
   const start = await fetch(base + '/api/mobile-auth/start?provider=youtube', { method: 'POST' });
   assert.equal(start.status, 200);
   const pair = await start.json();
@@ -365,27 +381,35 @@ test('YouTube mobile QR handoff stores OAuth on the server and gives the session
   const poll = await fetch(base + '/api/mobile-auth/status?id=' + pair.id, { headers: { Authorization: 'Bearer ' + pair.pollToken } });
   assert.equal(poll.status, 200);
   assert.deepEqual(await poll.json(), { status: 'complete', provider: 'youtube' });
-  const tvCookie = cookieMap(setCookies(poll.headers)).tvd_yt_session;
-  assert.ok(tvCookie && tvCookie.length >= 32);
-  const account = await fetch(base + '/api/youtube/account', { headers: { Cookie: 'tvd_yt_session=' + tvCookie } });
+  assert.equal(cookieMap(setCookies(poll.headers)).tvd_yt_session, undefined, 'no session cookie is needed anymore');
+  // The screen that started the QR flow is signed in with no cookie: the
+  // tokens were stored against that user's account.
+  const account = await fetch(base + '/api/youtube/account');
   assert.equal((await account.json()).loggedIn, true);
+  const row = storedYouTubeAccount();
+  assert.equal(row.refresh_token, 'refresh-mobile');
+
+  // Re-link the main account for the remaining tests.
+  await completeLogin('good-code');
 });
 
-test('account data endpoints require login', async () => {
+test('account data endpoints require YouTube sign-in', async () => {
+  // Sign out first: the account is per-user now, not per-browser cookie.
+  await fetch(base + '/api/youtube/logout', { method: 'POST' });
   for (const p of ['/api/youtube/subscriptions', '/api/youtube/subscriptions/videos', '/api/youtube/playlists', '/api/youtube/playlist?playlistId=PLtest123', '/api/youtube/liked']) {
     const r = await fetch(base + p);
     assert.equal(r.status, 401, p);
     assert.match((await r.json()).error, /Not signed in/);
   }
-  const bad = await fetch(base + '/api/youtube/playlist?playlistId=bad id', { headers: { Cookie: mainSessionCookie } });
+  // Sign the main account back in for the rest of the suite.
+  await completeLogin('good-code');
+  const bad = await fetch(base + '/api/youtube/playlist?playlistId=bad id');
   assert.equal(bad.status, 400);
 });
 
 test('subscriptions, aggregated feed, playlists and liked videos use the OAuth token', async () => {
-  const cookie = mainSessionCookie;
-
   // Subscriptions list
-  let r = await fetch(base + '/api/youtube/subscriptions', { headers: { Cookie: cookie } });
+  let r = await fetch(base + '/api/youtube/subscriptions');
   assert.equal(r.status, 200);
   let d = await r.json();
   assert.equal(d.source, 'youtube-api');
@@ -396,7 +420,7 @@ test('subscriptions, aggregated feed, playlists and liked videos use the OAuth t
 
   // Aggregated feed (2 channels due to YOUTUBE_FEED_CHANNELS=2)
   const playlistCallsBefore = stub.playlistItemsCalls;
-  r = await fetch(base + '/api/youtube/subscriptions/videos', { headers: { Cookie: cookie } });
+  r = await fetch(base + '/api/youtube/subscriptions/videos');
   assert.equal(r.status, 200);
   d = await r.json();
   assert.equal(d.channels, 2);
@@ -410,12 +434,12 @@ test('subscriptions, aggregated feed, playlists and liked videos use the OAuth t
 
   // Second feed request is served from the in-memory cache (no extra API calls)
   const apiCallsBefore = stub.apiCalls.length;
-  r = await fetch(base + '/api/youtube/subscriptions/videos', { headers: { Cookie: cookie } });
+  r = await fetch(base + '/api/youtube/subscriptions/videos');
   assert.equal(r.status, 200);
   assert.equal(stub.apiCalls.length, apiCallsBefore);
 
   // Playlists
-  r = await fetch(base + '/api/youtube/playlists', { headers: { Cookie: cookie } });
+  r = await fetch(base + '/api/youtube/playlists');
   assert.equal(r.status, 200);
   d = await r.json();
   assert.equal(d.items.length, 1);
@@ -425,7 +449,7 @@ test('subscriptions, aggregated feed, playlists and liked videos use the OAuth t
   assert.equal(d.items[0].itemCount, 2);
 
   // Playlist videos
-  r = await fetch(base + '/api/youtube/playlist?playlistId=PLtest123', { headers: { Cookie: cookie } });
+  r = await fetch(base + '/api/youtube/playlist?playlistId=PLtest123');
   assert.equal(r.status, 200);
   d = await r.json();
   assert.equal(d.playlistId, 'PLtest123');
@@ -434,7 +458,7 @@ test('subscriptions, aggregated feed, playlists and liked videos use the OAuth t
   assert.equal(d.total, 2);
 
   // Liked videos
-  r = await fetch(base + '/api/youtube/liked', { headers: { Cookie: cookie } });
+  r = await fetch(base + '/api/youtube/liked');
   assert.equal(r.status, 200);
   d = await r.json();
   assert.equal(d.items.length, 1);
@@ -446,10 +470,9 @@ test('subscriptions, aggregated feed, playlists and liked videos use the OAuth t
 test('expired access tokens are refreshed automatically', async () => {
   const flow = await completeLogin('short-code');
   assert.equal(flow.r.status, 302);
-  assert.ok(flow.cookie);
 
   const tokenBefore = stub.tokenCalls.length;
-  let r = await fetch(base + '/api/youtube/account', { headers: { Cookie: flow.cookie } });
+  let r = await fetch(base + '/api/youtube/account');
   assert.equal(r.status, 200);
   const d = await r.json();
   assert.equal(d.loggedIn, true);
@@ -457,38 +480,38 @@ test('expired access tokens are refreshed automatically', async () => {
   assert.equal(refresh.length, 1);
   assert.equal(refresh[0].refresh, 'refresh-short');
 
-  r = await fetch(base + '/api/youtube/liked', { headers: { Cookie: flow.cookie } });
+  r = await fetch(base + '/api/youtube/liked');
   assert.equal(r.status, 200);
   assert.equal(stub.lastAuth, 'Bearer refreshed-access');
-  const stored = JSON.parse(fs.readFileSync(storePath, 'utf8'));
-  assert.ok(Object.keys(stored).some(function (k) { return stored[k].refreshToken === 'refresh-short' && stored[k].accessToken === 'refreshed-access'; }));
+  const refreshed = storedYouTubeAccount();
+  assert.equal(refreshed.refresh_token, 'refresh-short');
+  assert.equal(refreshed.access_token, 'refreshed-access');
 });
 
-test('revoked refresh tokens clear the session and return 401', async () => {
+test('revoked refresh tokens clear the account and return 401', async () => {
   const flow = await completeLogin('bad-refresh-code');
-  assert.ok(flow.cookie);
+  assert.equal(flow.r.status, 302);
 
-  const r = await fetch(base + '/api/youtube/liked', { headers: { Cookie: flow.cookie } });
+  const r = await fetch(base + '/api/youtube/liked');
   assert.equal(r.status, 401);
   assert.match((await r.json()).error, /expired|sign in again/i);
   assert.match(r.headers.get('set-cookie'), /tvd_yt_session=;.*Max-Age=0/);
 
-  const stored = fs.readFileSync(storePath, 'utf8');
-  assert.ok(!stored.includes('refresh-bad'), 'revoked session must be removed from disk');
+  assert.equal(storedYouTubeAccount(), null, 'revoked account must be removed from the store');
 
-  const acct = await fetch(base + '/api/youtube/account', { headers: { Cookie: flow.cookie } });
+  const acct = await fetch(base + '/api/youtube/account');
   assert.equal((await acct.json()).loggedIn, false);
 });
 
-test('logout removes the stored session and clears the cookie', async () => {
-  const r = await fetch(base + '/api/youtube/logout', { method: 'POST', headers: { Cookie: mainSessionCookie } });
+test('logout removes the stored account and clears the legacy cookie', async () => {
+  await completeLogin('good-code');
+  const r = await fetch(base + '/api/youtube/logout', { method: 'POST' });
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { ok: true });
   assert.match(r.headers.get('set-cookie'), /tvd_yt_session=;.*Max-Age=0/);
 
-  const stored = fs.readFileSync(storePath, 'utf8');
-  assert.ok(!stored.includes('refresh-1'), 'logged-out session must be removed from disk');
+  assert.equal(storedYouTubeAccount(), null, 'logged-out account must be removed from the store');
 
-  const acct = await fetch(base + '/api/youtube/account', { headers: { Cookie: mainSessionCookie } });
+  const acct = await fetch(base + '/api/youtube/account');
   assert.equal((await acct.json()).loggedIn, false);
 });

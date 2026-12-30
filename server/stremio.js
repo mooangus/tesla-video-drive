@@ -6,8 +6,6 @@
 // normalized metadata and opaque stream/playback tokens.
 // ============================================================
 const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
 const express = require('express');
 
 const DEFAULT_CINEMETA_MANIFEST = 'https://v3-cinemeta.strem.io/manifest.json';
@@ -492,15 +490,21 @@ function extractProxyHeaders(behaviorHints) {
   return out;
 }
 
-function createStremio() {
+function createStremio(userStore) {
+  if (!userStore
+      || typeof userStore.getUserAddons !== 'function'
+      || typeof userStore.setUserAddons !== 'function'
+      || typeof userStore.getBackup !== 'function'
+      || typeof userStore.putBackup !== 'function'
+      || typeof userStore.pruneBackups !== 'function') {
+    throw new Error('createStremio requires a per-user store');
+  }
   const defaultRaw = process.env.STREMIO_DEFAULT_ADDON != null
     ? String(process.env.STREMIO_DEFAULT_ADDON).trim()
     : DEFAULT_CINEMETA_MANIFEST;
   const defaultAddon = /^(off|none|0|false|disabled)$/i.test(defaultRaw) ? '' : defaultRaw;
   const envAddons = parseAddonList(process.env.STREMIO_ADDONS);
   const allowPrivateHosts = envFlag(process.env.STREMIO_ALLOW_PRIVATE_HOSTS);
-  const storeFile = process.env.STREMIO_ADDONS_STORE || path.join(__dirname, '..', 'stremio-addons.json');
-  const backupsDir = process.env.STREMIO_BACKUP_DIR || path.join(path.dirname(storeFile), 'stremio-backups');
   const maxUserAddons = Math.max(1, Math.min(100, parseInt(process.env.STREMIO_MAX_ADDONS, 10) || 20));
 
   const manifestCache = new Map(); // manifestUrl -> { manifest, expiresAt }
@@ -544,65 +548,39 @@ function createStremio() {
     return u.toString();
   }
 
-  function readUserAddonUrls() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
-      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.addons) ? parsed.addons : []);
-      const out = [];
-      for (const raw of list) {
-        const url = normalizeAddon(raw);
-        if (url && out.indexOf(url) < 0) out.push(url);
-      }
-      return out;
-    } catch (e) { return []; }
+  // Add-on lists and encrypted backups are stored per signed-in user by the
+  // host app (SQLite); this module only sees the four primitives below.
+  function readUserAddonUrls(userId) {
+    let list;
+    try { list = userStore.getUserAddons(String(userId || '')); } catch (e) { list = []; }
+    const out = [];
+    for (const raw of Array.isArray(list) ? list : []) {
+      const url = normalizeAddon(raw);
+      if (url && out.indexOf(url) < 0) out.push(url);
+    }
+    return out;
   }
 
-  function writeUserAddonUrls(urls) {
-    const dir = path.dirname(storeFile);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmp = storeFile + '.' + process.pid + '.' + Date.now() + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ addons: urls }, null, 2), { mode: 0o600 });
-    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
-    fs.renameSync(tmp, storeFile);
+  function writeUserAddonUrls(userId, urls) {
+    userStore.setUserAddons(String(userId || ''), (Array.isArray(urls) ? urls : []).map(String));
   }
 
-  function pruneServerBackups() {
-    let entries;
-    try { entries = fs.readdirSync(backupsDir, { withFileTypes: true }); } catch (e) { return; }
-    const files = [];
+  function pruneServerBackups(userId) {
     const cutoff = Date.now() - BACKUP_EXPIRY_DAYS * 24 * 60 * 60 * 1000;
-    for (const ent of entries) {
-      if (!ent.isFile()) continue;
-      const m = /^([a-f0-9]{32})\.json$/.exec(ent.name);
-      if (!m) continue;
-      const full = path.join(backupsDir, ent.name);
-      let st;
-      try { st = fs.statSync(full); } catch (e) { continue; }
-      if (st.mtimeMs < cutoff) { try { fs.unlinkSync(full); } catch (e) {} continue; }
-      files.push({ path: full, mtime: st.mtimeMs });
-    }
-    files.sort(function (a, b) { return b.mtime - a.mtime; });
-    for (let i = MAX_SERVER_BACKUPS; i < files.length; i++) {
-      try { fs.unlinkSync(files[i].path); } catch (e) {}
-    }
+    userStore.pruneBackups(String(userId || ''), MAX_SERVER_BACKUPS, cutoff);
   }
 
-  function writeServerBackup(text) {
-    fs.mkdirSync(backupsDir, { recursive: true });
-    try { fs.chmodSync(backupsDir, 0o700); } catch (e) {}
-    pruneServerBackups();
-    const id = crypto.randomBytes(16).toString('hex');
-    const file = path.join(backupsDir, id + '.json');
-    fs.writeFileSync(file, text, { mode: 0o600 });
-    try { fs.chmodSync(file, 0o600); } catch (e) {}
-    return id;
+  function writeServerBackup(userId, text) {
+    pruneServerBackups(userId);
+    return userStore.putBackup(String(userId || ''), String(text));
   }
 
-  function readServerBackup(id) {
+  function readServerBackup(userId, id) {
     if (!SERVER_BACKUP_ID_RE.test(String(id || ''))) return null;
     let text;
-    try { text = fs.readFileSync(path.join(backupsDir, id + '.json'), 'utf8'); } catch (e) { return null; }
-    return text.length > MAX_BACKUP_REMOTE_BYTES ? null : text;
+    try { text = userStore.getBackup(String(userId || ''), String(id)); } catch (e) { return null; }
+    if (typeof text !== 'string' || !text.length || text.length > MAX_BACKUP_REMOTE_BYTES) return null;
+    return text;
   }
 
   function requestOrigin(req) {
@@ -713,7 +691,7 @@ function createStremio() {
     return text;
   }
 
-  function configuredEntries() {
+  function configuredEntries(userId) {
     const entries = [];
     const seen = new Set();
     function add(raw, source) {
@@ -724,7 +702,7 @@ function createStremio() {
     }
     if (defaultAddon) add(defaultAddon, 'default');
     envAddons.forEach(function (u) { add(u, 'env'); });
-    readUserAddonUrls().forEach(function (u) { add(u, 'user'); });
+    readUserAddonUrls(userId).forEach(function (u) { add(u, 'user'); });
     return entries;
   }
 
@@ -868,8 +846,8 @@ function createStremio() {
     };
   }
 
-  async function getAddonRecords() {
-    const entries = configuredEntries();
+  async function getAddonRecords(userId) {
+    const entries = configuredEntries(userId);
     return Promise.all(entries.map(async function (entry) {
       try {
         const manifest = await loadManifest(entry.manifestUrl);
@@ -1032,7 +1010,7 @@ function createStremio() {
     return session;
   }
 
-  function normalizeStream(raw, record, index, type, id) {
+  function normalizeStream(userId, raw, record, index, type, id) {
     if (!raw || typeof raw !== 'object') return null;
     const name = cleanOneLine(raw.name, 120);
     const title = cleanMultiline(raw.title, 3000);
@@ -1059,6 +1037,7 @@ function createStremio() {
         out.kind = 'direct';
         out.playable = true;
         out.id = mintStreamCandidate({
+          userId: String(userId || ''),
           url: safe.toString(),
           userAgent: headers.userAgent,
           referrer: headers.referrer,
@@ -1102,8 +1081,8 @@ function createStremio() {
     return out;
   }
 
-  async function loadStreams(type, id) {
-    const records = await getAddonRecords();
+  async function loadStreams(userId, type, id) {
+    const records = await getAddonRecords(userId);
     const streamRecords = records.filter(function (r) { return !r.error && supportsResource(r.manifest, 'stream', type, id); });
     if (!streamRecords.length) {
       return { streams: [], addonsQueried: 0, truncated: false, errors: [] };
@@ -1129,15 +1108,15 @@ function createStremio() {
       }
       for (let j = 0; j < result.value.length; j++) {
         if (streams.length >= 150) { truncated = true; break; }
-        const normalized = normalizeStream(result.value[j], record, j, type, id);
+        const normalized = normalizeStream(userId, result.value[j], record, j, type, id);
         if (normalized) streams.push(normalized);
       }
     });
     return { streams: streams, addonsQueried: streamRecords.length, truncated: truncated, errors: errors };
   }
 
-  async function searchAddons(q) {
-    const records = await getAddonRecords();
+  async function searchAddons(userId, q) {
+    const records = await getAddonRecords(userId);
     const tasks = [];
     for (const record of records) {
       if (!record.manifest) continue;
@@ -1180,9 +1159,9 @@ function createStremio() {
   // Popular/top items across the configured add-ons, used by the hub's
   // "top right now" shelves. Prefers movie/series catalogs named top/popular
   // and never asks for catalogs that require a genre.
-  async function topItems(limit) {
+  async function topItems(userId, limit) {
     const max = Math.max(1, Math.min(24, parseInt(limit, 10) || 12));
-    const records = await getAddonRecords();
+    const records = await getAddonRecords(userId);
     const selected = [];
     const seenCatalogs = new Set();
     for (const record of records) {
@@ -1246,7 +1225,7 @@ function createStremio() {
 
     app.get('/api/stremio/addons', async function (req, res) {
       try {
-        const records = await getAddonRecords();
+        const records = await getAddonRecords(req.userId);
         res.set('Cache-Control', 'no-store').json({
           defaultAddon: 'Cinemeta',
           addons: records.map(publicAddon),
@@ -1263,11 +1242,11 @@ function createStremio() {
         if (!manifestUrl) {
           return res.status(400).json({ error: 'Enter a valid public http(s) Stremio add-on manifest URL (or stremio:// link)' });
         }
-        const existing = configuredEntries();
+        const existing = configuredEntries(req.userId);
         if (existing.some(function (e) { return e.manifestUrl === manifestUrl; })) {
           return res.status(409).json({ error: 'That add-on is already configured' });
         }
-        const userUrls = readUserAddonUrls();
+        const userUrls = readUserAddonUrls(req.userId);
         if (userUrls.length >= maxUserAddons && userUrls.indexOf(manifestUrl) < 0) {
           return res.status(400).json({ error: 'Too many user add-ons configured (limit ' + maxUserAddons + ')' });
         }
@@ -1277,10 +1256,10 @@ function createStremio() {
         } catch (e) {
           return res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load the add-on manifest' });
         }
-        const latest = readUserAddonUrls();
+        const latest = readUserAddonUrls(req.userId);
         if (latest.indexOf(manifestUrl) < 0) {
           latest.push(manifestUrl);
-          writeUserAddonUrls(latest);
+          writeUserAddonUrls(req.userId, latest);
         }
         const record = makeRecord({ manifestUrl: manifestUrl, source: 'user' }, manifest);
         res.status(201).set('Cache-Control', 'no-store').json({ addon: publicAddon(record) });
@@ -1318,7 +1297,7 @@ function createStremio() {
           return res.status(400).json({ error: 'No add-on URLs were found in that text file' });
         }
 
-        const configured = new Set(configuredEntries().map(function (e) { return e.manifestUrl; }));
+        const configured = new Set(configuredEntries(req.userId).map(function (e) { return e.manifestUrl; }));
         const seen = new Set();
         const errors = [];
         const pending = [];
@@ -1368,7 +1347,7 @@ function createStremio() {
 
         const addedRecords = [];
         if (results.length) {
-          const latest = readUserAddonUrls();
+          const latest = readUserAddonUrls(req.userId);
           let changed = false;
           for (const item of results) {
             if (latest.indexOf(item.manifestUrl) >= 0) {
@@ -1383,7 +1362,7 @@ function createStremio() {
             addedRecords.push(makeRecord({ manifestUrl: item.manifestUrl, source: 'user' }, item.manifest));
             changed = true;
           }
-          if (changed) writeUserAddonUrls(latest);
+          if (changed) writeUserAddonUrls(req.userId, latest);
         }
         res.set('Cache-Control', 'no-store').json({
           total: entries.length,
@@ -1404,7 +1383,7 @@ function createStremio() {
       try {
         const id = cleanOneLine(req.params && req.params.id, 64);
         if (!SERVER_BACKUP_ID_RE.test(id)) return res.status(400).json({ error: 'Invalid backup id' });
-        const text = readServerBackup(id);
+        const text = readServerBackup(req.userId, id);
         if (text == null) return res.status(404).json({ error: 'Backup not found or expired' });
         res.set('Cache-Control', 'no-store').type('application/json').send(text);
       } catch (e) {
@@ -1415,7 +1394,7 @@ function createStremio() {
     app.post('/api/stremio/backup', express.json({ limit: '1mb' }), async function (req, res) {
       try {
         const settings = sanitizeBackupSettings(req.body && req.body.settings);
-        const addons = readUserAddonUrls();
+        const addons = readUserAddonUrls(req.userId);
         const payload = {
           format: 'tvd-stremio-backup',
           version: 1,
@@ -1435,7 +1414,7 @@ function createStremio() {
         } catch (e) {
           // dpaste.com unreachable or erroring: keep the backup working by storing
           // the encrypted envelope on this server and linking to it instead.
-          const id = writeServerBackup(envelopeText);
+          const id = writeServerBackup(req.userId, envelopeText);
           linkUrl = requestOrigin(req) + '/api/stremio/backup/' + id;
           storage = 'server';
         }
@@ -1464,7 +1443,7 @@ function createStremio() {
         if (parsed.kind === 'dpaste') {
           text = await downloadBackupFromDpaste(parsed.id);
         } else {
-          text = readServerBackup(parsed.id);
+          text = readServerBackup(req.userId, parsed.id);
           if (text == null && parsed.href) {
             // The backup was created on another instance; fetch it over the network
             // with the same SSRF/size checks used for add-on manifests.
@@ -1513,7 +1492,7 @@ function createStremio() {
           }
           userAddons.push(manifestUrl);
         }
-        writeUserAddonUrls(userAddons);
+        writeUserAddonUrls(req.userId, userAddons);
         res.set('Cache-Control', 'no-store').json({
           ok: true,
           addonsRestored: userAddons.length,
@@ -1531,15 +1510,15 @@ function createStremio() {
       try {
         const key = cleanOneLine(req.query && req.query.key, 32);
         if (!/^[a-f0-9]{16}$/.test(key)) return res.status(400).json({ error: 'Invalid add-on key' });
-        const userUrls = readUserAddonUrls();
+        const userUrls = readUserAddonUrls(req.userId);
         const removeIndex = userUrls.findIndex(function (url) { return addonKey(url) === key; });
         if (removeIndex < 0) {
-          const isBuiltin = configuredEntries().some(function (e) { return addonKey(e.manifestUrl) === key; });
+          const isBuiltin = configuredEntries(req.userId).some(function (e) { return addonKey(e.manifestUrl) === key; });
           if (isBuiltin) return res.status(400).json({ error: 'Built-in add-ons cannot be removed' });
           return res.status(404).json({ error: 'Add-on not found' });
         }
         userUrls.splice(removeIndex, 1);
-        writeUserAddonUrls(userUrls);
+        writeUserAddonUrls(req.userId, userUrls);
         res.json({ ok: true });
       } catch (e) {
         res.status(500).json({ error: 'Could not update add-ons' });
@@ -1553,7 +1532,7 @@ function createStremio() {
         if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9._:-]{1,128}$/.test(id)) {
           return res.status(400).json({ error: 'type and catalog id are required' });
         }
-        const records = await getAddonRecords();
+        const records = await getAddonRecords(req.userId);
         const wantedKey = cleanOneLine(req.query && req.query.addon, 32);
         let record = null;
         let catalog = null;
@@ -1600,7 +1579,7 @@ function createStremio() {
       try {
         const q = cleanOneLine(req.query && req.query.q, 100);
         if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search' });
-        res.set('Cache-Control', 'no-store').json(await searchAddons(q));
+        res.set('Cache-Control', 'no-store').json(await searchAddons(req.userId, q));
       } catch (e) {
         res.status(e.httpStatus || 502).json({ error: e.message || 'Search failed' });
       }
@@ -1613,7 +1592,7 @@ function createStremio() {
         if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id)) {
           return res.status(400).json({ error: 'type and id are required' });
         }
-        const records = await getAddonRecords();
+        const records = await getAddonRecords(req.userId);
         const wantedKey = cleanOneLine(req.query && req.query.addon, 32);
         let candidates;
         if (wantedKey) {
@@ -1660,7 +1639,7 @@ function createStremio() {
         if (!/^[A-Za-z0-9_-]{1,32}$/.test(type) || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(id)) {
           return res.status(400).json({ error: 'type and id are required' });
         }
-        const result = await loadStreams(type, id);
+        const result = await loadStreams(req.userId, type, id);
         res.set('Cache-Control', 'no-store').json({
           type: type,
           id: id,
@@ -1683,13 +1662,14 @@ function createStremio() {
         const token = String((req.query && req.query.stream) || '');
         if (!/^[a-f0-9]{48}$/.test(token)) return res.status(400).json({ error: 'Invalid stream selection' });
         const candidate = lookupStreamCandidate(token);
-        if (!candidate) {
+        if (!candidate || candidate.userId !== String(req.userId || '')) {
           return res.status(404).json({ error: 'Stream selection expired — choose the stream again' });
         }
         const safe = safeUrl(candidate.url, { maxLength: MAX_STREAM_URL });
         if (!safe) return res.status(400).json({ error: 'Stream URL is not allowed' });
         const live = !(candidate.type === 'movie' || candidate.type === 'series');
         const playbackToken = mintPlaybackSession({
+          userId: String(req.userId || ''),
           url: safe.toString(),
           live: live,
           type: candidate.type,
@@ -1713,13 +1693,13 @@ function createStremio() {
     });
   }
 
-  function streamOverWebSocket(ws, token, scale, codec, start) {
+  function streamOverWebSocket(ws, token, scale, codec, start, userId) {
     const session = lookupPlaybackSession(token);
     const fail = function (message) {
       if (hooks.sendJson) hooks.sendJson(ws, { type: 'error', message: message });
       try { ws.close(); } catch (e) {}
     };
-    if (!session) {
+    if (!session || session.userId !== String(userId || '')) {
       fail('Stremio playback session expired; choose the stream again');
       return;
     }
@@ -1747,8 +1727,8 @@ function createStremio() {
   return {
     attach: attach,
     streamOverWebSocket: streamOverWebSocket,
-    searchAddons: function (q) { return searchAddons(q); },
-    topItems: function (limit) { return topItems(limit); },
+    searchAddons: function (userId, q) { return searchAddons(userId, q); },
+    topItems: function (userId, limit) { return topItems(userId, limit); },
   };
 }
 

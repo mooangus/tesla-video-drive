@@ -14,3 +14,7 @@ iptv-settings.json
 iptv-settings.json.*
 auth-sessions.json
 auth-sessions.json.*
+# SQLite multi-user database (mode 0600; contains OAuth tokens/IPTV creds)
+*.sqlite
+*.sqlite-*
+tesla-video-drive.sqlite

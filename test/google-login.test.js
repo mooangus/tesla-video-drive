@@ -220,32 +220,56 @@ test('next targets stay on the same origin and logout clears the cookie', async 
   assert.equal(replay.status, 401, 'a logged-out session cookie must no longer authenticate');
 });
 
-
-test('Google sessions are long-lived, listed, and revocable server-side', async () => {
-  const start1 = await startGoogle('/');
-  const cb1 = await callback(start1, 'good');
+test('Google sessions are long-lived, per-user, listed and revocable server-side', async () => {
+  // Two sessions for the same Google account (the same user), one for a
+  // second account (a different user).
+  const cb1 = await callback(await startGoogle('/'), 'good');
   const cookie1 = cookieHeader(cb1, ['tvd_auth_session']);
-  const start2 = await startGoogle('/');
-  const cb2 = await callback(start2, 'domain');
+  const cb1b = await callback(await startGoogle('/'), 'good');
+  const cookie1b = cookieHeader(cb1b, ['tvd_auth_session']);
+  const cb2 = await callback(await startGoogle('/'), 'domain');
   const cookie2 = cookieHeader(cb2, ['tvd_auth_session']);
-  assert.ok(cookie1 && cookie2);
+  assert.ok(cookie1 && cookie1b && cookie2);
 
   const me1 = await (await fetch(base + '/api/auth/me', { headers: { Cookie: cookie1 } })).json();
+  const me1b = await (await fetch(base + '/api/auth/me', { headers: { Cookie: cookie1b } })).json();
   const me2 = await (await fetch(base + '/api/auth/me', { headers: { Cookie: cookie2 } })).json();
-  assert.ok(me1.session && me1.session.id);
-  assert.ok(me2.session && me2.session.id);
+  assert.ok(me1.session && me1b.session && me2.session);
   const created = new Date(me1.session.createdAt).getTime();
   const expires = new Date(me1.session.expiresAt).getTime();
   assert.equal(Math.round((expires - created) / (24 * 60 * 60 * 1000)), 90);
 
-  // Store file is private and only contains hashed session secrets.
-  const rawStore = fs.readFileSync(process.env.AUTH_SESSIONS_STORE, 'utf8');
-  assert.equal(fs.statSync(process.env.AUTH_SESSIONS_STORE).mode & 0o777, 0o600);
-  assert.ok(!rawStore.includes(cookie1.split('=')[1]), 'raw session token must not be stored');
-  assert.ok(!rawStore.includes(cookie2.split('=')[1]), 'raw session token must not be stored');
-  assert.match(rawStore, /"tokenHash": "[a-f0-9]{64}"/);
-  assert.ok(!rawStore.includes('login-client-secret'));
+  // Each Google account maps to its own internal user id.
+  assert.ok(me1.userId && me1.userId.startsWith('google:'));
+  assert.equal(me1.userId, me1b.userId);
+  assert.notEqual(me1.userId, me2.userId);
+  assert.equal(me1.user.email, 'allowed@example.com');
+  assert.equal(me2.user.email, 'someone@example.org');
 
+  // The SQLite store is private and only holds hashed session secrets.
+  const Database = require('better-sqlite3');
+  const dbPath = require('../server/db').resolveDbPath();
+  assert.equal(fs.statSync(dbPath).mode & 0o777, 0o600);
+  const db = new Database(dbPath, { readonly: true });
+  const rows = db.prepare('SELECT id, user_id, token_hash FROM auth_sessions').all();
+  const users = db.prepare('SELECT id, kind, email FROM users').all();
+  db.close();
+  assert.ok(rows.length >= 3, 'every login creates a server-side session row');
+  [me1.session.id, me1b.session.id, me2.session.id].forEach(function (id) {
+    assert.ok(rows.some(function (row) { return row.id === id; }), 'session ' + id + ' is stored server-side');
+  });
+  rows.forEach(function (row) {
+    assert.match(row.token_hash, /^[a-f0-9]{64}$/);
+    assert.ok(row.user_id && row.user_id.startsWith('google:'));
+  });
+  const raw = fs.readFileSync(dbPath);
+  assert.ok(!raw.includes(cookie1.split('=')[1]), 'raw session token must not be stored');
+  assert.ok(!raw.includes(cookie2.split('=')[1]), 'raw session token must not be stored');
+  assert.ok(!raw.includes('login-client-secret'));
+  assert.equal(users.filter(function (u) { return u.kind === 'google'; }).length, 2);
+
+  // Session listing is scoped to the signed-in user: it shows this user's
+  // other session, never another user's session.
   const listRes = await fetch(base + '/api/auth/sessions', { headers: { Cookie: cookie1 } });
   assert.equal(listRes.status, 200);
   const listRaw = await listRes.text();
@@ -254,18 +278,27 @@ test('Google sessions are long-lived, listed, and revocable server-side', async 
   assert.equal(list.ttlDays, 90);
   assert.equal(list.currentSessionId, me1.session.id);
   const current = list.sessions.find(function (x) { return x.id === me1.session.id; });
-  const other = list.sessions.find(function (x) { return x.id === me2.session.id; });
+  const other = list.sessions.find(function (x) { return x.id === me1b.session.id; });
+  assert.ok(list.sessions.length >= 2, "this user's sessions are listed");
+  assert.ok(list.sessions.every(function (x) { return x.email === 'allowed@example.com'; }), 'only this user\'s sessions are listed');
+  assert.ok(!listRaw.includes('someone@example.org'), 'other users are never listed');
   assert.equal(current.current, true);
   assert.equal(current.email, 'allowed@example.com');
   assert.equal(other.current, false);
-  assert.equal(other.email, 'someone@example.org');
+  assert.equal(other.email, 'allowed@example.com');
 
-  // Revoke the second session: its cookie stops working immediately.
-  let r = await fetch(base + '/api/auth/sessions/' + me2.session.id, { method: 'DELETE', headers: { Cookie: cookie1 } });
+  // Revoke the user's other session: its cookie stops working immediately,
+  // and the other user's session is untouched.
+  let r = await fetch(base + '/api/auth/sessions/' + me1b.session.id, { method: 'DELETE', headers: { Cookie: cookie1 } });
   assert.equal(r.status, 200);
-  assert.deepEqual(await r.json(), { ok: true, revoked: me2.session.id, current: false });
-  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie2 } })).status, 401);
+  assert.deepEqual(await r.json(), { ok: true, revoked: me1b.session.id, current: false });
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1b } })).status, 401);
   assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 200);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie2 } })).status, 200, "another user's session is not affected");
+
+  // Revoking another user's session id is rejected.
+  r = await fetch(base + '/api/auth/sessions/' + me2.session.id, { method: 'DELETE', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 404);
 
   // Revoking an unknown/invalid session id is rejected.
   r = await fetch(base + '/api/auth/sessions/not-an-id', { method: 'DELETE', headers: { Cookie: cookie1 } });
@@ -273,14 +306,16 @@ test('Google sessions are long-lived, listed, and revocable server-side', async 
   r = await fetch(base + '/api/auth/sessions/' + 'f'.repeat(24), { method: 'DELETE', headers: { Cookie: cookie1 } });
   assert.equal(r.status, 404);
 
-  // Revoke all sessions (including the current one) and clear the cookie.
+  // Revoke all of this user's sessions (including the current one): the
+  // other user stays signed in on their own device.
   r = await fetch(base + '/api/auth/sessions', { method: 'DELETE', headers: { Cookie: cookie1 } });
   assert.equal(r.status, 200);
   const all = await r.json();
   assert.equal(all.ok, true);
   assert.equal(all.current, true);
-  assert.ok(all.revoked >= 1);
+  assert.ok(all.revoked >= 1, 'every session of this user was revoked');
   assert.match(setCookies(r).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
   assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 401);
   assert.equal((await fetch(base + '/api/auth/sessions')).status, 401);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie2 } })).status, 200, 'the other user is still signed in');
 });

@@ -10,6 +10,30 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-stremio-'));
 const bin = path.join(tmp, 'bin');
 const ffLog = path.join(tmp, 'ffmpeg.log');
 const storeFile = path.join(tmp, 'stremio-addons.json');
+
+// Per-user add-on lists now live in SQLite; open-mode tests run as the
+// built-in 'local' user.
+const Database = require('better-sqlite3');
+function dbPath() { return require('../server/db').resolveDbPath(); }
+function userAddons() {
+  const db = new Database(dbPath(), { readonly: true });
+  try {
+    return db.prepare("SELECT url FROM stremio_addons WHERE user_id = 'local' ORDER BY created_at ASC, url ASC").all().map(function (r) { return r.url; });
+  } finally {
+    db.close();
+  }
+}
+function setUserAddons(urls) {
+  const db = new Database(dbPath());
+  try {
+    db.prepare("INSERT OR IGNORE INTO users (id, kind, email, name, picture, created_at, updated_at) VALUES ('local', 'local', '', 'Local user', '', ?, ?)").run(Date.now(), Date.now());
+    db.prepare("DELETE FROM stremio_addons WHERE user_id = 'local'").run();
+    const ins = db.prepare("INSERT INTO stremio_addons (user_id, url, created_at) VALUES ('local', ?, ?)");
+    (urls || []).forEach(function (u) { ins.run(u, Date.now()); });
+  } finally {
+    db.close();
+  }
+}
 fs.mkdirSync(bin);
 const fakeFfmpeg = path.join(bin, 'ffmpeg');
 fs.writeFileSync(fakeFfmpeg, [
@@ -410,16 +434,13 @@ test('Stremio add-ons are fetched server-side, persisted, and never leak manifes
   });
   assert.equal(r.status, 409, 'duplicate add-on is rejected');
 
-  const persisted = JSON.parse(fs.readFileSync(storeFile, 'utf8'));
-  assert.deepEqual(persisted.addons, ['https://extra.test/addon/manifest.json']);
-  if (process.platform !== 'win32') {
-    assert.equal(fs.statSync(storeFile).mode & 0o777, 0o600, 'store is private');
-  }
+  assert.deepEqual(userAddons(), ['https://extra.test/addon/manifest.json']);
+  assert.equal(fs.statSync(dbPath()).mode & 0o777, 0o600, 'store is private');
 
   r = await fetch(base + '/api/stremio/addons?key=' + encodeURIComponent(extra.key), { method: 'DELETE' });
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { ok: true });
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, []);
+  assert.deepEqual(userAddons(), []);
 
   r = await fetch(base + '/api/stremio/addons?key=' + encodeURIComponent(cine.key), { method: 'DELETE' });
   assert.equal(r.status, 400, 'built-in add-ons cannot be removed');
@@ -483,7 +504,7 @@ test('Stremio imports add-ons from a remote plain-text URL list safely', async (
   assert.ok(!raw.includes('imported.test'), 'imported manifest URLs must stay server-side');
   assert.ok(!raw.includes('manifest.json'));
 
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, [
+  assert.deepEqual(userAddons(), [
     'https://imported.test/addon/manifest.json',
     'https://imported2.test/manifest.json',
   ]);
@@ -495,17 +516,15 @@ test('Stremio imports add-ons from a remote plain-text URL list safely', async (
     const del = await fetch(base + '/api/stremio/addons?key=' + encodeURIComponent(addon.key), { method: 'DELETE' });
     assert.equal(del.status, 200);
   }
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, []);
+  assert.deepEqual(userAddons(), []);
 
   // User add-on limit still applies to imports.
-  fs.writeFileSync(storeFile, JSON.stringify({
-    addons: [
-      'https://existing1.test/manifest.json',
-      'https://existing2.test/manifest.json',
-      'https://existing3.test/manifest.json',
-      'https://existing4.test/manifest.json',
-    ],
-  }, null, 2));
+  setUserAddons([
+    'https://existing1.test/manifest.json',
+    'https://existing2.test/manifest.json',
+    'https://existing3.test/manifest.json',
+    'https://existing4.test/manifest.json',
+  ]);
   r = await fetch(base + '/api/stremio/addons/import', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: 'https://lists.test/limit.txt' }),
@@ -516,8 +535,8 @@ test('Stremio imports add-ons from a remote plain-text URL list safely', async (
   assert.equal(limited.added[0].name, 'Limit New One');
   assert.equal(limited.limitSkipped, 1);
   assert.equal(limited.limit, 5);
-  assert.equal(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons.length, 5);
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  assert.equal(userAddons().length, 5);
+  setUserAddons([]);
 });
 
 test('Stremio backs up user add-ons and settings to an encrypted short link and restores them', async () => {
@@ -525,7 +544,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
     'https://backup-addon1.test/manifest.json',
     'https://backup-addon2.test/manifest.json',
   ];
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: originalAddons }, null, 2));
+  setUserAddons(originalAddons);
   const favorites = JSON.stringify([{ id: 'tt1', type: 'movie', name: 'Test Movie', poster: 'https://img.test/movie.jpg' }]);
   const recent = JSON.stringify([{ id: 'tt3', type: 'movie', name: 'Second Movie' }]);
   const settingsPayload = {
@@ -566,7 +585,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
     });
     assert.equal(r.status, 400);
   }
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, originalAddons);
+  assert.deepEqual(userAddons(), originalAddons);
 
   // A missing paste returns 404.
   const validKey = Buffer.alloc(32, 7).toString('base64url');
@@ -577,7 +596,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
   assert.equal(r.status, 404);
 
   // Replace local add-ons/settings, then restore from the backup link.
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: ['https://current-only.test/manifest.json'] }, null, 2));
+  setUserAddons(['https://current-only.test/manifest.json']);
   const wrongKeyUrl = backup.url.slice(0, -1) + (backup.url.endsWith('A') ? 'B' : 'A');
   r = await fetch(base + '/api/stremio/restore', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -585,7 +604,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
   });
   assert.equal(r.status, 400);
   assert.match((await r.json()).error, /could not be decrypted/);
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, ['https://current-only.test/manifest.json']);
+  assert.deepEqual(userAddons(), ['https://current-only.test/manifest.json']);
 
   r = await fetch(base + '/api/stremio/restore', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -603,7 +622,7 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
     stremio_format: 'h265',
     stremio_vol: '42',
   });
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, originalAddons);
+  assert.deepEqual(userAddons(), originalAddons);
 
   // The .txt form of the link works too.
   const textLink = backup.url.replace('#', '.txt#');
@@ -621,14 +640,14 @@ test('Stremio backs up user add-ons and settings to an encrypted short link and 
   });
   assert.equal(r.status, 400);
 
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  setUserAddons([]);
   dpastePastes.clear();
 });
 
 test('Stremio falls back to server-hosted backups when dpaste.com fails and restores them', async () => {
   dpasteDown = true;
   const backupAddons = ['https://local-backup1.test/manifest.json', 'https://local-backup2.test/manifest.json'];
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: backupAddons }, null, 2));
+  setUserAddons(backupAddons);
 
   let r = await fetch(base + '/api/stremio/backup', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -653,7 +672,7 @@ test('Stremio falls back to server-hosted backups when dpaste.com fails and rest
   assert.equal((await fetch(base + '/api/stremio/backup/not-hex')).status, 400);
 
   // Restore via the absolute URL.
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  setUserAddons([]);
   r = await fetch(base + '/api/stremio/restore', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: d.url }),
@@ -662,10 +681,10 @@ test('Stremio falls back to server-hosted backups when dpaste.com fails and rest
   let restored = await r.json();
   assert.equal(restored.addonsRestored, 2);
   assert.equal(restored.settingsRestored, 2);
-  assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf8')).addons, backupAddons);
+  assert.deepEqual(userAddons(), backupAddons);
 
   // Restore via the relative path form of the same link.
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  setUserAddons([]);
   r = await fetch(base + '/api/stremio/restore', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: linkPath + d.url.slice(d.url.indexOf('#')) }),
@@ -686,7 +705,7 @@ test('Stremio falls back to server-hosted backups when dpaste.com fails and rest
     body: JSON.stringify({ url: 'https://dpaste.com/XYZ#k=' + junkKey }),
   })).status, 400);
 
-  fs.writeFileSync(storeFile, JSON.stringify({ addons: [] }, null, 2));
+  setUserAddons([]);
   dpasteDown = false;
 });
 

@@ -287,13 +287,14 @@ test('callback validates state and handles denied consent', async () => {
   assert.match(await r.text(), /Missing authorization code/i);
 });
 
-test('callback exchanges the code, sets an HttpOnly token cookie and redirects locally', async () => {
+test('callback exchanges the code, stores the token per user server-side and redirects locally', async () => {
   const flow = await completeLogin('good-code', '/twitch-client/?from=test');
   assert.equal(flow.r.status, 302);
   assert.equal(flow.r.headers.get('location'), '/twitch-client/?from=test');
-  assert.ok(flow.cookies.tvd_twitch);
+  // The token is never issued to the browser: the legacy per-browser cookie
+  // is cleared and the account is attached to the signed-in user instead.
   const raw = setCookies(flow.r.headers).join('\n');
-  assert.match(raw, /tvd_twitch=user-access-1;.*HttpOnly; SameSite=Lax; Max-Age=2592000/);
+  assert.match(raw, /tvd_twitch=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
   assert.match(raw, /tvd_twitch_state=;.*Max-Age=0/);
   assert.match(raw, /tvd_twitch_next=;.*Max-Age=0/);
   const exchange = stub.tokenCalls.slice().reverse().filter(function (c) { return c.grant === 'authorization_code'; })[0];
@@ -302,14 +303,28 @@ test('callback exchanges the code, sets an HttpOnly token cookie and redirects l
   assert.equal(exchange.clientId, 'test-twitch-client-id');
   assert.equal(exchange.clientSecret, 'test-twitch-client-secret');
 
-  // Bad code returns 502 and sets no token cookie.
+  // Signed in with no cookie at all: the token lives in the server-side
+  // per-user store.
+  const acct = await fetch(base + '/api/twitch/account');
+  const ad = await acct.json();
+  assert.equal(ad.configured, true);
+  assert.equal(ad.loggedIn, true);
+  assert.equal(ad.user.login, 'meuser');
+  const Database = require('better-sqlite3');
+  const db = new Database(require('../server/db').resolveDbPath(), { readonly: true });
+  const row = db.prepare("SELECT access_token FROM twitch_accounts WHERE user_id = 'local'").get();
+  db.close();
+  assert.equal(row.access_token, 'user-access-1');
+
+  // Bad code returns 502 and never stores a token.
+  const before = stub.tokenCalls.length;
   const bad = await completeLogin('bad-code');
   assert.equal(bad.r.status, 502);
   assert.match(await bad.r.text(), /rejected the sign-in request/i);
-  assert.equal(bad.cookies.tvd_twitch, undefined);
+  assert.equal(stub.tokenCalls.length, before + 1);
 });
 
-test('Twitch mobile QR handoff returns the HttpOnly session to the requesting screen', async () => {
+test('Twitch mobile QR handoff attaches the account to the requesting screen user', async () => {
   const start = await fetch(base + '/api/mobile-auth/start?provider=twitch', { method: 'POST' });
   assert.equal(start.status, 200);
   const pair = await start.json();
@@ -341,9 +356,9 @@ test('Twitch mobile QR handoff returns the HttpOnly session to the requesting sc
   const poll = await fetch(base + '/api/mobile-auth/status?id=' + pair.id, { headers: { Authorization: 'Bearer ' + pair.pollToken } });
   assert.equal(poll.status, 200);
   assert.deepEqual(await poll.json(), { status: 'complete', provider: 'twitch' });
-  const tvCookie = cookieMap(setCookies(poll.headers)).tvd_twitch;
-  assert.equal(tvCookie, 'user-access-1');
-  const account = await fetch(base + '/api/twitch/account', { headers: { Cookie: 'tvd_twitch=' + tvCookie } });
+  assert.equal(cookieMap(setCookies(poll.headers)).tvd_twitch, undefined, 'no token cookie is needed anymore');
+  // The screen that started the QR flow is signed in with no cookie.
+  const account = await fetch(base + '/api/twitch/account');
   assert.equal((await account.json()).loggedIn, true);
 });
 
@@ -356,10 +371,14 @@ test('callback ignores external next targets', async () => {
 });
 
 test('account endpoint reports Twitch login status and clears expired cookies', async () => {
-  let r = await fetch(base + '/api/twitch/account');
+  // Reset to signed out: logout removes the per-user token server-side.
+  let r = await fetch(base + '/api/twitch/logout', { method: 'POST' });
+  assert.equal(r.status, 200);
+  r = await fetch(base + '/api/twitch/account');
   let d = await r.json();
   assert.deepEqual(d, { configured: true, loggedIn: false });
 
+  // Legacy per-browser cookie still resolves the token.
   r = await fetch(base + '/api/twitch/account', { headers: { Cookie: 'tvd_twitch=user-access-1' } });
   d = await r.json();
   assert.equal(d.configured, true);

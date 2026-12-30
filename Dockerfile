@@ -53,10 +53,17 @@ RUN yt-dlp --js-runtimes node --remote-components ejs:github --skip-download --n
 ENV NODE_ENV=production \
     PORT=8742 \
     HOST=0.0.0.0 \
+    # Single SQLite database for all per-user state (app login sessions,
+    # YouTube/Twitch OAuth tokens, IPTV settings/M3U playlists, Stremio
+    # add-ons/backups, page settings). Created with mode 0600.
+    DATABASE_PATH=/app/data/tesla-video-drive.sqlite \
+    # Legacy JSON store paths are only read once for a one-time migration
+    # on first boot; after that everything lives in the SQLite DB above.
+    AUTH_SESSIONS_STORE=/app/data/auth-sessions.json \
     YOUTUBE_OAUTH_STORE=/app/data/youtube-oauth.json \
     STREMIO_ADDONS_STORE=/app/data/stremio-addons.json \
     IPTV_SETTINGS_STORE=/app/data/iptv-settings.json \
-    AUTH_SESSIONS_STORE=/app/data/auth-sessions.json
+    IPTV_M3U_STORE=/app/data/iptv-m3u.json
 
 EXPOSE 8742
 

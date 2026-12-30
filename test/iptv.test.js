@@ -481,10 +481,13 @@ test('legacy IPTV environment settings migrate once into the app settings store'
   assert.equal(d.username, 'test-user');
   assert.equal(d.hasPassword, true);
   assert.equal(d.epgUrlTemplate, 'http://epg.test/xmltv-{cc}.xml.gz');
-  const stat = fs.statSync(process.env.IPTV_SETTINGS_STORE);
-  assert.equal(stat.mode & 0o777, 0o600);
-  const stored = JSON.parse(fs.readFileSync(process.env.IPTV_SETTINGS_STORE, 'utf8'));
-  assert.equal(stored.provider.password, 'test-password');
+  const Database = require('better-sqlite3');
+  const dbPath = require('../server/db').resolveDbPath();
+  assert.equal(fs.statSync(dbPath).mode & 0o777, 0o600);
+  const db = new Database(dbPath, { readonly: true });
+  const row = db.prepare("SELECT data FROM iptv_settings WHERE user_id = 'local'").get();
+  db.close();
+  assert.equal(JSON.parse(row.data).provider.password, 'test-password');
 
   // Removing the provider writes an empty store instead of deleting it, so
   // the legacy environment variables are not re-imported.
@@ -494,5 +497,8 @@ test('legacy IPTV environment settings migrate once into the app settings store'
   const after = await (await fetch(base + '/api/iptv/settings')).json();
   assert.equal(after.settings.configured, false);
   assert.equal(after.settings.username, '');
-  assert.ok(fs.existsSync(process.env.IPTV_SETTINGS_STORE));
+  const db2 = new Database(dbPath, { readonly: true });
+  const row2 = db2.prepare("SELECT data FROM iptv_settings WHERE user_id = 'local'").get();
+  db2.close();
+  assert.equal(JSON.parse(row2.data).provider, null, 'cleared settings persist so env values are not re-imported');
 });

@@ -14,6 +14,7 @@ const createStremio = require('./stremio');
 const createRemote = require('./remote');
 const createTwitchChat = require('./twitch-chat');
 const { isSafeRemoteUrl } = require('./stremio');
+const { getStore: getDbStore } = require('./db');
 
 // Load `.env` from the repo root when present, without overriding variables
 // already set in the process environment (works on Node 18+ with `npm start`).
@@ -138,7 +139,60 @@ const iptvEpgCache = new Map();
 const iptvSearchCatalogPending = new Map();
 
 // Stremio add-on client. Environment is read after .env has been loaded above.
-const stremio = createStremio();
+// One-time migration of the legacy global Stremio stores (stremio-addons.json
+// and the stremio-backups/ directory) into the per-user SQLite store, attached
+// to the legacy owner account.
+function migrateLegacyStremioStores() {
+  const store = dbStore();
+  if (store.metaGet('legacy_stremio_migrated') === '1') return;
+  store.metaSet('legacy_stremio_migrated', '1');
+  let owner;
+  try { owner = legacyOwnerUser(); } catch (e) { return; }
+  if (!owner) return;
+  const addonsFile = process.env.STREMIO_ADDONS_STORE || path.join(__dirname, '..', 'stremio-addons.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(addonsFile, 'utf8'));
+    const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.addons) ? parsed.addons : []);
+    const urls = list.map(function (u) { return String(u); }).filter(Boolean);
+    if (urls.length && !store.getStremioAddons(owner.id).length) store.setStremioAddons(owner.id, urls);
+  } catch (e) { /* no legacy store */ }
+  const backupsDir = process.env.STREMIO_BACKUP_DIR || path.join(path.dirname(addonsFile), 'stremio-backups');
+  try {
+    for (const name of fs.readdirSync(backupsDir)) {
+      const m = /^([a-f0-9]{32})\.json$/.exec(name);
+      if (!m) continue;
+      const full = path.join(backupsDir, name);
+      let st;
+      try { st = fs.statSync(full); } catch (e) { continue; }
+      if (!st.isFile()) continue;
+      const text = fs.readFileSync(full, 'utf8');
+      if (!text || text.length > 1024 * 1024) continue;
+      if (!store.getStremioBackup(owner.id, m[1])) store.insertStremioBackup(owner.id, m[1], text, Math.floor(st.mtimeMs));
+    }
+  } catch (e) { /* no legacy backups */ }
+}
+
+function stremioUserStore() {
+  migrateLegacyStremioStores();
+  return {
+    getUserAddons: function (userId) { return dbStore().getStremioAddons(userId); },
+    setUserAddons: function (userId, urls) { dbStore().setStremioAddons(userId, urls); },
+    getBackup: function (userId, id) {
+      const row = dbStore().getStremioBackup(userId, id);
+      return row ? row.envelope : null;
+    },
+    putBackup: function (userId, text) {
+      const id = crypto.randomBytes(16).toString('hex');
+      dbStore().insertStremioBackup(userId, id, text, Date.now());
+      return id;
+    },
+    pruneBackups: function (userId, max, cutoffMs) {
+      dbStore().pruneStremioBackups(userId, max, cutoffMs);
+    },
+  };
+}
+
+const stremio = createStremio(stremioUserStore());
 const remote = createRemote();
 const twitchChat = createTwitchChat();
 
@@ -289,9 +343,6 @@ function tokenMatches(candidate) {
 // ---------- revocable app login sessions ----------
 // Cookie value: <session-id>.<random secret>. Only the SHA-256 of the secret
 // is stored on disk, so reading the store cannot forge a session cookie.
-let authSessionsLoaded = false;
-const authSessions = new Map();
-
 function authSessionIdValid(id) {
   return /^[a-f0-9]{24}$/.test(String(id || ''));
 }
@@ -309,46 +360,47 @@ function googleSessionTag() {
   return key ? crypto.createHash('sha256').update('tvd-google-session|').update(key).digest('hex').slice(0, 32) : '';
 }
 
-function saveAuthSessions() {
-  try {
-    fs.mkdirSync(path.dirname(AUTH_SESSIONS_STORE), { recursive: true });
-    const tmp = AUTH_SESSIONS_STORE + '.' + process.pid + '.' + Date.now() + '.tmp';
-    const out = { version: 1, sessions: Array.from(authSessions.values()) };
-    fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
-    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
-    fs.renameSync(tmp, AUTH_SESSIONS_STORE);
-    try { fs.chmodSync(AUTH_SESSIONS_STORE, 0o600); } catch (e) {}
-  } catch (e) {
-    console.error('Failed to save app login sessions:', e.message);
-  }
+function dbStore() {
+  return getDbStore();
 }
 
-function pruneAuthSessions(save) {
-  let changed = false;
-  const now = Date.now();
-  authSessions.forEach(function (rec, id) {
-    if (!rec || !rec.expiresAt || rec.expiresAt <= now) {
-      authSessions.delete(id);
-      changed = true;
-    }
+const LOCAL_USER_ID = 'local';
+const TOKEN_USER_ID = 'token:owner';
+
+function ensureLocalUser() {
+  return dbStore().ensureUser({ id: LOCAL_USER_ID, kind: 'local', name: 'Local user' });
+}
+
+function ensureTokenOwnerUser() {
+  return dbStore().ensureUser({ id: TOKEN_USER_ID, kind: 'token', name: 'Access token owner' });
+}
+
+function ensureGoogleUser(info) {
+  const u = info && typeof info === 'object' ? info : {};
+  const email = String(u.email || '').trim().toLowerCase().slice(0, 254);
+  const sub = String(u.sub || email || '').trim().slice(0, 255);
+  const existing = dbStore().findGoogleUser(sub, email);
+  const id = existing ? existing.id
+    : 'google:' + crypto.createHash('sha256').update('google|' + sub).digest('hex').slice(0, 24);
+  return dbStore().ensureUser({
+    id: id,
+    kind: 'google',
+    googleSub: sub,
+    email: email,
+    name: String(u.name || email || 'Google user').slice(0, 120),
+    picture: u.picture || '',
   });
-  if (authSessions.size > AUTH_SESSION_MAX) {
-    const oldest = Array.from(authSessions.values()).sort(function (a, b) { return (a.lastSeenAt || 0) - (b.lastSeenAt || 0); });
-    while (authSessions.size > AUTH_SESSION_MAX && oldest.length) {
-      const rec = oldest.shift();
-      authSessions.delete(rec.id);
-      changed = true;
-    }
-  }
-  if (changed && save) saveAuthSessions();
-  return changed;
 }
 
-function loadAuthSessions() {
-  if (authSessionsLoaded) return authSessions;
-  authSessionsLoaded = true;
-  let parsed;
-  try { parsed = JSON.parse(fs.readFileSync(AUTH_SESSIONS_STORE, 'utf8')); } catch (e) { parsed = null; }
+function legacyOwnerUser() {
+  return AUTH_TOKEN ? ensureTokenOwnerUser() : ensureLocalUser();
+}
+
+function migrateLegacyAuthSessions() {
+  const store = dbStore();
+  if (store.metaGet('legacy_auth_sessions_migrated') === '1') return;
+  let parsed = null;
+  try { parsed = JSON.parse(fs.readFileSync(AUTH_SESSIONS_STORE, 'utf8')); } catch (e) { /* first boot */ }
   const list = parsed && Array.isArray(parsed.sessions) ? parsed.sessions : [];
   const now = Date.now();
   for (const raw of list) {
@@ -357,15 +409,21 @@ function loadAuthSessions() {
     if (raw.method !== 'google' && raw.method !== 'token') continue;
     const expiresAt = Number(raw.expiresAt);
     if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
+    if (store.getSession(raw.id)) continue;
+    let user;
+    if (raw.method === 'google') {
+      if (!raw.email || !googleEmailAllowed(raw.email)) continue;
+      user = ensureGoogleUser({ sub: raw.googleSub || raw.email, email: raw.email, name: raw.name, picture: raw.picture });
+    } else {
+      user = ensureTokenOwnerUser();
+    }
     const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : now;
     const lastSeenAt = Number.isFinite(Number(raw.lastSeenAt)) ? Number(raw.lastSeenAt) : createdAt;
-    authSessions.set(raw.id, {
+    store.createSession({
       id: raw.id,
+      userId: user.id,
       tokenHash: raw.tokenHash,
       method: raw.method,
-      email: String(raw.email || '').slice(0, 254),
-      name: String(raw.name || '').slice(0, 120),
-      picture: /^https:\/\//i.test(String(raw.picture || '')) ? String(raw.picture).slice(0, 1000) : '',
       tag: typeof raw.tag === 'string' ? raw.tag.slice(0, 64) : '',
       createdAt: createdAt,
       lastSeenAt: lastSeenAt,
@@ -374,8 +432,12 @@ function loadAuthSessions() {
       userAgent: String(raw.userAgent || '').slice(0, 300),
     });
   }
-  pruneAuthSessions(true);
-  return authSessions;
+  store.metaSet('legacy_auth_sessions_migrated', '1');
+}
+
+function pruneAuthSessions() {
+  migrateLegacyAuthSessions();
+  dbStore().pruneSessions(Date.now(), AUTH_SESSION_MAX);
 }
 
 function clientAddress(req) {
@@ -383,30 +445,28 @@ function clientAddress(req) {
 }
 
 function createAuthSession(req, method, user) {
-  loadAuthSessions();
-  pruneAuthSessions(false);
+  pruneAuthSessions();
   const now = Date.now();
   const id = crypto.randomBytes(12).toString('hex');
   const secret = crypto.randomBytes(32).toString('base64url');
   const u = user && typeof user === 'object' ? user : {};
+  const m = method === 'google' ? 'google' : 'token';
+  const account = m === 'google' ? ensureGoogleUser(u) : ensureTokenOwnerUser();
   const rec = {
     id: id,
+    userId: account.id,
     tokenHash: hashOpaque(secret),
-    method: method === 'google' ? 'google' : 'token',
-    email: method === 'google' ? String(u.email || '').slice(0, 254) : '',
-    name: method === 'google' ? String(u.name || u.email || '').slice(0, 120) : '',
-    picture: method === 'google' && /^https:\/\//i.test(String(u.picture || '')) ? String(u.picture).slice(0, 1000) : '',
-    tag: method === 'google' ? googleSessionTag() : authTokenSessionTag(),
+    method: m,
+    tag: m === 'google' ? googleSessionTag() : authTokenSessionTag(),
     createdAt: now,
     lastSeenAt: now,
     expiresAt: now + AUTH_SESSION_TTL_MS,
     ip: clientAddress(req),
     userAgent: String((req && req.get && req.get('user-agent')) || '').slice(0, 300),
   };
-  authSessions.set(id, rec);
-  pruneAuthSessions(false);
-  saveAuthSessions();
-  return { token: id + '.' + secret, session: rec };
+  dbStore().createSession(rec);
+  dbStore().pruneSessions(now, AUTH_SESSION_MAX);
+  return { token: id + '.' + secret, session: Object.assign({}, rec, { email: account.email, name: account.name, picture: account.picture }) };
 }
 
 function getAuthSession(req) {
@@ -417,17 +477,25 @@ function getAuthSession(req) {
   const id = raw.slice(0, dot);
   const secret = raw.slice(dot + 1);
   if (!authSessionIdValid(id) || !authSessionSecretValid(secret)) return null;
-  const sessions = loadAuthSessions();
-  const rec = sessions.get(id);
+  migrateLegacyAuthSessions();
+  const rec = dbStore().getSession(id);
   if (!rec) return null;
   if (!safeEqual(rec.tokenHash, hashOpaque(secret))) return null;
   if (rec.expiresAt <= Date.now()) {
-    sessions.delete(id);
-    saveAuthSessions();
+    dbStore().deleteSession(id);
     return null;
   }
+  const user = dbStore().getUser(rec.userId);
+  if (!user) {
+    dbStore().deleteSession(id);
+    return null;
+  }
+  rec.email = user.email;
+  rec.name = user.name;
+  rec.picture = user.picture;
+  rec.user = user;
   if (rec.method === 'google') {
-    if (!googleLoginEnabled() || !googleEmailAllowed(rec.email)) return null;
+    if (!googleLoginEnabled() || !googleEmailAllowed(user.email)) return null;
     const tag = googleSessionTag();
     if (!tag || !safeEqual(rec.tag || '', tag)) return null;
   } else if (rec.method === 'token') {
@@ -462,26 +530,49 @@ function maybeRefreshAuthSession(req, res, rec) {
     const raw = parseCookies(req)[AUTH_SESSION_COOKIE];
     if (raw) setAuthSessionCookie(res, req, raw);
   }
-  if (changed) saveAuthSessions();
+  if (changed) dbStore().touchSession(rec.id, rec.lastSeenAt, rec.expiresAt);
+}
+
+function setRequestUser(req, user, session) {
+  req.authUser = user || null;
+  req.userId = user ? user.id : null;
+  req.authSession = session || null;
 }
 
 function isAuthed(req, res) {
-  if (!loginRequired()) return true;
+  if (!loginRequired()) {
+    const user = ensureLocalUser();
+    setRequestUser(req, user, null);
+    return true;
+  }
   const session = getAuthSession(req);
-  if (session) {
-    req.authSession = session;
+  if (session && session.user) {
+    setRequestUser(req, session.user, session);
     if (res) maybeRefreshAuthSession(req, res, session);
     return true;
   }
   const headerToken = req.headers && req.headers['x-auth-token'];
-  if (AUTH_TOKEN && typeof headerToken === 'string' && tokenMatches(headerToken)) return true;
+  if (AUTH_TOKEN && typeof headerToken === 'string' && tokenMatches(headerToken)) {
+    setRequestUser(req, ensureTokenOwnerUser(), null);
+    return true;
+  }
   return false;
 }
 
 function isAuthedUpgrade(req, authParam) {
-  if (!loginRequired()) return true;
-  if (getAuthSession(req)) return true;
-  if (AUTH_TOKEN && typeof authParam === 'string' && tokenMatches(authParam)) return true;
+  if (!loginRequired()) {
+    setRequestUser(req, ensureLocalUser(), null);
+    return true;
+  }
+  const session = getAuthSession(req);
+  if (session && session.user) {
+    setRequestUser(req, session.user, session);
+    return true;
+  }
+  if (AUTH_TOKEN && typeof authParam === 'string' && tokenMatches(authParam)) {
+    setRequestUser(req, ensureTokenOwnerUser(), null);
+    return true;
+  }
   return false;
 }
 
@@ -601,7 +692,7 @@ async function completeGoogleAppLogin(req, res) {
       name: info.name || info.email,
       picture: info.picture,
     });
-    if (!created || !created.token) return googleLoginErrorRedirect(res, 'failed', next);
+    if (!created || !created.token) { return googleLoginErrorRedirect(res, 'failed', next); }
     setAuthSessionCookie(res, req, created.token);
     return res.redirect(302, next);
   } catch (e) {
@@ -727,7 +818,10 @@ function mayUseMobileAuthRoute(req) {
 }
 
 function authMiddleware(req, res, next) {
-  if (!loginRequired()) return next();
+  if (!loginRequired()) {
+    isAuthed(req, res);
+    return next();
+  }
   if (mayUseMobileAuthRoute(req) || appLoginFlow(req)) return next();
   if (req.path === '/auth' || req.path === '/auth/'
       || req.path === '/auth/google' || req.path === '/auth/logout') return next();
@@ -790,9 +884,8 @@ app.get('/auth/google', rateLimitMiddleware(authRateLimit), (req, res) => {
 });
 
 function revokeSessionsOnLogout(req, res) {
-  loadAuthSessions();
   const current = req.authSession || getAuthSession(req);
-  if (current && authSessions.delete(current.id)) saveAuthSessions();
+  if (current) dbStore().deleteSession(current.id);
   clearAuthSessionCookie(res, req);
 }
 
@@ -828,6 +921,8 @@ app.get('/api/status', (req, res) => {
 // Who is signed in (used by the hub header). Never exposes tokens or secrets.
 app.get('/api/auth/me', (req, res) => {
   const session = req.authSession || getAuthSession(req);
+  const user = req.authUser || (session && session.user) || null;
+  const isGoogle = session ? session.method === 'google' : (user && user.kind === 'google');
   res.set('Cache-Control', 'no-store').json({
     loginRequired: loginRequired(),
     googleLogin: googleLoginEnabled(),
@@ -839,7 +934,8 @@ app.get('/api/auth/me', (req, res) => {
       lastSeenAt: new Date(session.lastSeenAt).toISOString(),
       expiresAt: new Date(session.expiresAt).toISOString(),
     } : null,
-    user: session && session.email ? { email: session.email, name: session.name, picture: session.picture } : null,
+    user: isGoogle && user ? { email: user.email, name: user.name, picture: user.picture } : null,
+    userId: (user && user.id) || null,
   });
 });
 
@@ -859,10 +955,9 @@ function publicAuthSession(rec, currentId) {
 }
 
 app.get('/api/auth/sessions', function (req, res) {
-  const sessions = loadAuthSessions();
   const currentId = req.authSession ? req.authSession.id : null;
-  const list = Array.from(sessions.values())
-    .filter(function (rec) { return rec.expiresAt > Date.now(); })
+  const rows = req.userId ? dbStore().listSessionsForUser(req.userId, Date.now()) : [];
+  const list = rows
     .sort(function (a, b) {
       if (a.id === currentId) return -1;
       if (b.id === currentId) return 1;
@@ -879,11 +974,10 @@ app.get('/api/auth/sessions', function (req, res) {
 app.delete('/api/auth/sessions/:id', function (req, res) {
   const id = String(req.params.id || '');
   if (!authSessionIdValid(id)) return res.status(400).json({ error: 'Invalid session id' });
-  const sessions = loadAuthSessions();
-  if (!sessions.has(id)) return res.status(404).json({ error: 'Session not found' });
+  const rec = dbStore().getSession(id);
+  if (!rec || !req.userId || rec.userId !== req.userId) return res.status(404).json({ error: 'Session not found' });
   const current = !!(req.authSession && req.authSession.id === id);
-  sessions.delete(id);
-  saveAuthSessions();
+  dbStore().deleteSession(id);
   if (current) clearAuthSessionCookie(res, req);
   res.set('Cache-Control', 'no-store').json({ ok: true, revoked: id, current: current });
 });
@@ -891,17 +985,121 @@ app.delete('/api/auth/sessions/:id', function (req, res) {
 app.delete('/api/auth/sessions', function (req, res) {
   const othersOnly = String(req.query.others || '') === '1';
   const currentId = req.authSession ? req.authSession.id : null;
-  const sessions = loadAuthSessions();
   let revoked = 0;
-  Array.from(sessions.keys()).forEach(function (id) {
-    if (othersOnly && id === currentId) return;
-    sessions.delete(id);
-    revoked++;
-  });
-  if (revoked) saveAuthSessions();
+  if (req.userId) revoked = dbStore().deleteSessionsForUser(req.userId, othersOnly ? currentId : null);
   const currentRevoked = !othersOnly && !!currentId;
   if (currentRevoked) clearAuthSessionCookie(res, req);
   res.set('Cache-Control', 'no-store').json({ ok: true, revoked: revoked, current: currentRevoked });
+});
+
+// ============================================================
+// PER-USER PAGE SETTINGS
+// Each signed-in user keeps their own settings for every page (YouTube,
+// Twitch, IPTV, Stremio, ...): preferred codec/quality/volume, queues,
+// recent/favorite lists and so on. Values are opaque strings to the server
+// (the pages already serialize lists to JSON) and never leave the owner's
+// account. The browser keeps a per-user localStorage cache and syncs through
+// these endpoints.
+// ============================================================
+const SETTINGS_PAGE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const SETTINGS_KEY_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
+const SETTINGS_MAX_KEYS = 200;
+const SETTINGS_MAX_VALUE_BYTES = 128 * 1024;
+const SETTINGS_MAX_PAGE_BYTES = 768 * 1024;
+
+function settingsPageId(raw) {
+  const page = String(raw || '').trim().toLowerCase();
+  if (!SETTINGS_PAGE_RE.test(page)) return null;
+  return page;
+}
+
+function settingsInputValues(body) {
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : null;
+  if (!b) return null;
+  let values = null;
+  if (b.settings && typeof b.settings === 'object' && !Array.isArray(b.settings)) values = b.settings;
+  else if (b.values && typeof b.values === 'object' && !Array.isArray(b.values)) values = b.values;
+  else if (Object.keys(b).length && !('settings' in b) && !('values' in b)) values = b;
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return null;
+  return values;
+}
+
+function settingsValidateValues(values) {
+  const out = {};
+  let total = 0;
+  const keys = Object.keys(values);
+  if (!keys.length) {
+    const e = new Error('No settings were provided');
+    e.httpStatus = 400;
+    throw e;
+  }
+  if (keys.length > SETTINGS_MAX_KEYS) {
+    const e = new Error('Too many settings keys (max ' + SETTINGS_MAX_KEYS + ')');
+    e.httpStatus = 400;
+    throw e;
+  }
+  for (const key of keys) {
+    if (!SETTINGS_KEY_RE.test(key)) {
+      const e = new Error('Invalid settings key: ' + String(key).slice(0, 64));
+      e.httpStatus = 400;
+      throw e;
+    }
+    const raw = values[key];
+    const value = typeof raw === 'string' ? raw : (raw == null ? '' : JSON.stringify(raw));
+    if (Buffer.byteLength(value, 'utf8') > SETTINGS_MAX_VALUE_BYTES) {
+      const e = new Error('Settings value for ' + key + ' is too large');
+      e.httpStatus = 400;
+      throw e;
+    }
+    total += value.length;
+    out[key] = value;
+  }
+  if (total > SETTINGS_MAX_PAGE_BYTES) {
+    const e = new Error('Settings payload is too large');
+    e.httpStatus = 400;
+    throw e;
+  }
+  return out;
+}
+
+app.get('/api/settings', function (req, res) {
+  const pages = req.userId ? dbStore().getAllSettings(req.userId) : {};
+  res.set('Cache-Control', 'no-store').json({ pages: pages });
+});
+
+app.get('/api/settings/:page', function (req, res) {
+  const page = settingsPageId(req.params.page);
+  if (!page) return res.status(400).json({ error: 'Invalid settings page' });
+  const settings = req.userId ? dbStore().getPageSettings(req.userId, page) : {};
+  res.set('Cache-Control', 'no-store').json({ page: page, settings: settings });
+});
+
+app.put('/api/settings/:page', express.json({ limit: '1mb' }), function (req, res) {
+  const page = settingsPageId(req.params.page);
+  if (!page) return res.status(400).json({ error: 'Invalid settings page' });
+  if (!req.userId) return res.status(401).json({ error: 'Unauthorized' });
+  const values = settingsInputValues(req.body);
+  if (!values) return res.status(400).json({ error: 'Send settings as { "settings": { key: value } }' });
+  let clean;
+  try { clean = settingsValidateValues(values); }
+  catch (e) { return res.status(e.httpStatus || 400).json({ error: e.message || 'Invalid settings' }); }
+  const settings = dbStore().putPageSettings(req.userId, page, clean);
+  res.set('Cache-Control', 'no-store').json({ ok: true, page: page, settings: settings });
+});
+
+app.delete('/api/settings/:page', function (req, res) {
+  const page = settingsPageId(req.params.page);
+  if (!page) return res.status(400).json({ error: 'Invalid settings page' });
+  if (!req.userId) return res.status(401).json({ error: 'Unauthorized' });
+  const key = String(req.query.key || '');
+  let removed;
+  if (key) {
+    if (!SETTINGS_KEY_RE.test(key)) return res.status(400).json({ error: 'Invalid settings key' });
+    removed = dbStore().deleteSetting(req.userId, page, key) ? 1 : 0;
+  } else {
+    removed = dbStore().deletePageSettings(req.userId, page);
+  }
+  res.set('Cache-Control', 'no-store').json({ ok: true, page: page, removed: removed });
 });
 
 // Serve static assets with no-cache so browsers and any CDN in front
@@ -1358,9 +1556,7 @@ const YOUTUBE_OAUTH_NEXT_COOKIE = 'tvd_yt_next';
 const YOUTUBE_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const YOUTUBE_FEED_TTL_MS = 30 * 60 * 1000;
 
-const ytOauthSessions = new Map();      // sha256(cookie) -> token record
-const ytOauthRefreshPending = new Map(); // sha256(cookie) -> refresh promise
-let ytOauthLoaded = false;
+const ytOauthRefreshPending = new Map(); // userId -> refresh promise
 
 function hashOpaque(value) {
   return crypto.createHash('sha256').update(String(value)).digest('hex');
@@ -1371,46 +1567,37 @@ function tokenExpiryMs(expiresIn) {
   return (isFinite(n) && n >= 0 ? n : 3600) * 1000;
 }
 
-function loadYouTubeOAuthStore() {
-  if (ytOauthLoaded) return;
-  ytOauthLoaded = true;
+// One-time migration of the legacy single-user `youtube-oauth.json` store
+// (keyed by a hash of a per-browser cookie) into the per-user SQLite store.
+// The newest record is attached to the legacy owner account.
+function migrateLegacyYouTubeStore() {
+  const store = dbStore();
+  if (store.metaGet('legacy_youtube_oauth_migrated') === '1') return;
+  store.metaSet('legacy_youtube_oauth_migrated', '1');
   let data;
-  try {
-    data = JSON.parse(fs.readFileSync(YOUTUBE_OAUTH_STORE, 'utf8'));
-  } catch (e) {
-    return;
-  }
+  try { data = JSON.parse(fs.readFileSync(YOUTUBE_OAUTH_STORE, 'utf8')); } catch (e) { return; }
   if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+  let owner;
+  try { owner = legacyOwnerUser(); } catch (e) { return; }
+  if (!owner) return;
   const now = Date.now();
+  let best = null;
   Object.keys(data).forEach(function (key) {
     const rec = data[key];
     if (!rec || typeof rec !== 'object' || typeof rec.refreshToken !== 'string' || !rec.refreshToken) return;
     if (rec.createdAt && now - rec.createdAt > YOUTUBE_SESSION_TTL_MS) return;
-    ytOauthSessions.set(key, rec);
+    if (!best || (rec.updatedAt || rec.createdAt || 0) > (best.updatedAt || best.createdAt || 0)) best = rec;
   });
-}
-
-function saveYouTubeOAuthStore() {
-  try {
-    fs.mkdirSync(path.dirname(YOUTUBE_OAUTH_STORE), { recursive: true });
-    const out = {};
-    ytOauthSessions.forEach(function (rec, key) { out[key] = rec; });
-    const tmp = YOUTUBE_OAUTH_STORE + '.' + process.pid + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
-    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
-    fs.renameSync(tmp, YOUTUBE_OAUTH_STORE);
-    try { fs.chmodSync(YOUTUBE_OAUTH_STORE, 0o600); } catch (e) {}
-  } catch (e) {
-    console.error('Failed to save YouTube OAuth store:', e.message);
-  }
-}
-
-function pruneYouTubeOAuthSessions() {
-  const now = Date.now();
-  ytOauthSessions.forEach(function (rec, key) {
-    if (!rec || (rec.createdAt && now - rec.createdAt > YOUTUBE_SESSION_TTL_MS)) ytOauthSessions.delete(key);
+  if (!best || store.getYouTubeAccount(owner.id)) return;
+  store.upsertYouTubeAccount(owner.id, {
+    refreshToken: best.refreshToken,
+    accessToken: best.accessToken || '',
+    expiresAt: Number(best.expiresAt) || 0,
+    scope: best.scope || YOUTUBE_OAUTH_SCOPE,
+    user: best.user || {},
+    createdAt: Number(best.createdAt) || now,
+    updatedAt: Number(best.updatedAt) || now,
   });
-  while (ytOauthSessions.size > 50) ytOauthSessions.delete(ytOauthSessions.keys().next().value);
 }
 
 function appendOAuthCookie(res, name, value, maxAgeSec, req) {
@@ -1419,10 +1606,8 @@ function appendOAuthCookie(res, name, value, maxAgeSec, req) {
     + (isSecureReq(req) ? '; Secure' : ''));
 }
 
-function setYouTubeSessionCookie(res, req, token) {
-  appendOAuthCookie(res, YOUTUBE_OAUTH_COOKIE, token, Math.floor(YOUTUBE_SESSION_TTL_MS / 1000), req);
-}
-
+// tvd_yt_session is a legacy per-browser cookie; accounts are now resolved
+// per signed-in user from SQLite, so it is only ever cleared.
 function clearYouTubeSessionCookie(res, req) {
   appendOAuthCookie(res, YOUTUBE_OAUTH_COOKIE, '', 0, req);
 }
@@ -1433,22 +1618,22 @@ function clearYouTubeOAuthFlowCookies(res, req) {
 }
 
 function getYouTubeSession(req) {
-  loadYouTubeOAuthStore();
-  const token = parseCookies(req)[YOUTUBE_OAUTH_COOKIE];
-  if (!token) return null;
-  const key = hashOpaque(token);
-  const record = ytOauthSessions.get(key);
-  if (!record) return null;
+  const userId = req && req.userId;
+  if (!userId) return null;
+  migrateLegacyYouTubeStore();
+  const record = dbStore().getYouTubeAccount(userId);
+  if (!record || !record.refreshToken) return null;
   if (record.createdAt && Date.now() - record.createdAt > YOUTUBE_SESSION_TTL_MS) {
-    ytOauthSessions.delete(key);
-    saveYouTubeOAuthStore();
+    dbStore().deleteYouTubeAccount(userId);
     return null;
   }
-  return { key: key, record: record };
+  // Cache keys include the account epoch so re-linking a different Google
+  // account never serves the previous account's cached data.
+  return { key: 'yt:' + userId + ':' + record.createdAt, userId: userId, record: record };
 }
 
-function deleteYouTubeSessionByKey(key) {
-  if (ytOauthSessions.delete(key)) saveYouTubeOAuthStore();
+function deleteYouTubeAccountForUser(userId) {
+  if (userId) dbStore().deleteYouTubeAccount(userId);
 }
 
 async function refreshYouTubeAccessToken(session, force) {
@@ -1502,7 +1687,14 @@ async function refreshYouTubeAccessToken(session, force) {
     rec.updatedAt = Date.now();
     if (data.refresh_token) rec.refreshToken = data.refresh_token;
     if (data.scope) rec.scope = data.scope;
-    saveYouTubeOAuthStore();
+    try {
+      dbStore().updateYouTubeTokens(session.userId, {
+        accessToken: rec.accessToken,
+        expiresAt: rec.expiresAt,
+        scope: rec.scope,
+        refreshToken: rec.refreshToken,
+      });
+    } catch (e) { /* keep serving from the in-memory record */ }
     return rec.accessToken;
   })();
 
@@ -1522,7 +1714,7 @@ async function youtubeOAuthApi(session, endpoint, params) {
       token = await refreshYouTubeAccessToken(session, attempt > 0);
     } catch (e) {
       if (e.invalidGrant) {
-        deleteYouTubeSessionByKey(session.key);
+        deleteYouTubeAccountForUser(session.userId);
         const err = new Error('YouTube login expired \u2014 sign in again');
         err.httpStatus = 401;
         err.clearSessionCookie = true;
@@ -1548,7 +1740,7 @@ async function youtubeOAuthApi(session, endpoint, params) {
       continue;
     }
     if (r.status === 401) {
-      deleteYouTubeSessionByKey(session.key);
+      deleteYouTubeAccountForUser(session.userId);
       const err = new Error('YouTube login expired \u2014 sign in again');
       err.httpStatus = 401;
       err.clearSessionCookie = true;
@@ -1856,12 +2048,17 @@ app.get('/api/youtube/callback', async function (req, res) {
       }
     } catch (e) { /* profile is optional; data endpoints still work */ }
 
-    loadYouTubeOAuthStore();
-    pruneYouTubeOAuthSessions();
-    const sessionToken = crypto.randomBytes(32).toString('hex');
-    const key = hashOpaque(sessionToken);
+    const pair = mobileFlow ? mobileAuthPairs.get(mobileFlow.pairId) : null;
+    if (mobileFlow && (!pair || pair.expiresAt <= Date.now() || !pair.userId)) {
+      return res.status(410).type('html').send(oauthMessagePage('Sign-in expired', 'Start a new QR sign-in from the screen.'));
+    }
+    const userId = mobileFlow ? pair.userId : req.userId;
+    if (!userId) {
+      failMobileOAuth(mobileFlow);
+      return res.status(401).type('html').send(oauthMessagePage('Sign-in failed', 'Sign in to the server first, then connect your YouTube account.'));
+    }
     const now = Date.now();
-    ytOauthSessions.set(key, {
+    dbStore().upsertYouTubeAccount(userId, {
       refreshToken: token.refresh_token,
       accessToken: token.access_token,
       expiresAt: now + tokenExpiryMs(token.expires_in),
@@ -1870,18 +2067,11 @@ app.get('/api/youtube/callback', async function (req, res) {
       createdAt: now,
       updatedAt: now,
     });
-    saveYouTubeOAuthStore();
     if (mobileFlow) {
-      const pair = mobileAuthPairs.get(mobileFlow.pairId);
-      if (!pair || pair.expiresAt <= Date.now()) {
-        deleteYouTubeSessionByKey(key);
-        return res.status(410).type('html').send(oauthMessagePage('Sign-in expired', 'Start a new QR sign-in from the screen.'));
-      }
-      pair.sessionToken = sessionToken;
       pair.status = 'complete';
       return res.redirect(302, '/mobile-login/' + pair.id + '?done=1');
     }
-    setYouTubeSessionCookie(res, req, sessionToken);
+    clearYouTubeSessionCookie(res, req); // legacy per-browser session no longer used
     res.redirect(302, next);
   } catch (e) {
     if (mobileFlow) {
@@ -1894,8 +2084,7 @@ app.get('/api/youtube/callback', async function (req, res) {
 });
 
 app.post('/api/youtube/logout', function (req, res) {
-  const session = getYouTubeSession(req);
-  if (session) deleteYouTubeSessionByKey(session.key);
+  deleteYouTubeAccountForUser(req.userId);
   clearYouTubeSessionCookie(res, req);
   res.json({ ok: true });
 });
@@ -1910,7 +2099,7 @@ app.get('/api/youtube/account', async function (req, res) {
     res.json({ configured: true, loggedIn: true, user: session.record.user || null });
   } catch (e) {
     if (e.invalidGrant) {
-      deleteYouTubeSessionByKey(session.key);
+      deleteYouTubeAccountForUser(session.userId);
       clearYouTubeSessionCookie(res, req);
       return res.json({ configured: true, loggedIn: false, expired: true });
     }
@@ -2045,9 +2234,15 @@ let twitchAppTokenCache = { token: '', expiresAt: 0 };
 let twitchAppTokenPending = null;
 
 function twitchTokenFromReq(req) {
+  // Per-user token stored server-side (never sent to the browser).
+  if (req && req.userId) {
+    const account = dbStore().getTwitchAccount(req.userId);
+    if (account && account.accessToken) return account.accessToken;
+  }
+  // Legacy per-browser cookie, then explicit Bearer header.
   const cookies = parseCookies(req);
   let token = cookies[TWITCH_TOKEN_COOKIE] || '';
-  const auth = req.headers.authorization || '';
+  const auth = (req && req.headers && req.headers.authorization) || '';
   if (!token && /^Bearer\s+/i.test(auth)) token = auth.replace(/^Bearer\s+/i, '').trim();
   return token;
 }
@@ -2445,12 +2640,6 @@ function twitchOAuthMessagePage(title, message) {
     + '<p><a href="/twitch-client/">Back to Twitch</a></p></main></body></html>';
 }
 
-function setTwitchCookie(res, req, token) {
-  res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=' + encodeURIComponent(token)
-    + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + (60 * 60 * 24 * 30)
-    + (isSecureReq(req) ? '; Secure' : ''));
-}
-
 function clearTwitchCookie(res, req) {
   res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
     + (isSecureReq(req) ? '; Secure' : ''));
@@ -2531,16 +2720,21 @@ app.get('/api/twitch/callback', async function (req, res) {
       return res.status(502).type('html').send(twitchOAuthMessagePage('Twitch sign-in failed',
         'Twitch rejected the sign-in request. Check the OAuth client configuration and try again.'));
     }
+    const pair = mobileFlow ? mobileAuthPairs.get(mobileFlow.pairId) : null;
+    if (mobileFlow && (!pair || pair.expiresAt <= Date.now() || !pair.userId)) {
+      return res.status(410).type('html').send(twitchOAuthMessagePage('Sign-in expired', 'Start a new QR sign-in from the screen.'));
+    }
+    const userId = mobileFlow ? pair.userId : req.userId;
+    if (!userId) {
+      failMobileOAuth(mobileFlow);
+      return res.status(401).type('html').send(twitchOAuthMessagePage('Sign-in failed', 'Sign in to the server first, then connect your Twitch account.'));
+    }
+    dbStore().upsertTwitchAccount(userId, { accessToken: token.access_token, user: {} });
     if (mobileFlow) {
-      const pair = mobileAuthPairs.get(mobileFlow.pairId);
-      if (!pair || pair.expiresAt <= Date.now()) {
-        return res.status(410).type('html').send(twitchOAuthMessagePage('Sign-in expired', 'Start a new QR sign-in from the screen.'));
-      }
-      pair.twitchToken = token.access_token;
       pair.status = 'complete';
       return res.redirect(302, '/mobile-login/' + pair.id + '?done=1');
     }
-    setTwitchCookie(res, req, token.access_token);
+    clearTwitchCookie(res, req); // legacy per-browser cookie no longer used
     res.redirect(302, next);
   } catch (e) {
     if (mobileFlow) {
@@ -2555,10 +2749,7 @@ app.get('/api/twitch/callback', async function (req, res) {
 function pruneMobileAuthPairs() {
   const now = Date.now();
   mobileAuthPairs.forEach(function (pair, id) {
-    if (!pair || pair.expiresAt <= now) {
-      if (pair && pair.sessionToken) deleteYouTubeSessionByKey(hashOpaque(pair.sessionToken));
-      mobileAuthPairs.delete(id);
-    }
+    if (!pair || pair.expiresAt <= now) mobileAuthPairs.delete(id);
   });
   mobileAuthStates.forEach(function (flow, state) {
     if (!flow || flow.expiresAt <= now || !mobileAuthPairs.has(flow.pairId)) mobileAuthStates.delete(state);
@@ -2600,7 +2791,7 @@ app.post('/api/mobile-auth/start', async function (req, res) {
   catch (e) { return res.status(400).json({ error: 'Invalid request host' }); }
   const id = crypto.randomBytes(24).toString('hex');
   const pollToken = crypto.randomBytes(32).toString('hex');
-  const pair = { id: id, provider: provider, pollHash: hashOpaque(pollToken), status: 'pending', expiresAt: Date.now() + MOBILE_AUTH_TTL_MS };
+  const pair = { id: id, provider: provider, pollHash: hashOpaque(pollToken), status: 'pending', expiresAt: Date.now() + MOBILE_AUTH_TTL_MS, userId: req.userId || null };
   mobileAuthPairs.set(id, pair);
   const pairingUrl = origin + '/mobile-login/' + id;
   try {
@@ -2643,9 +2834,6 @@ app.get('/api/mobile-auth/status', function (req, res) {
   res.set('Cache-Control', 'no-store');
   if (pair.status === 'failed') return res.json({ status: 'failed' });
   if (pair.status !== 'complete') return res.json({ status: 'pending' });
-  if (pair.provider === 'youtube' && pair.sessionToken) setYouTubeSessionCookie(res, req, pair.sessionToken);
-  else if (pair.provider === 'twitch' && pair.twitchToken) setTwitchCookie(res, req, pair.twitchToken);
-  else return res.status(410).json({ error: 'Sign-in request is no longer available' });
   res.json({ status: 'complete', provider: pair.provider });
 });
 
@@ -2656,12 +2844,12 @@ app.post('/api/mobile-auth/cancel', function (req, res) {
   const pollToken = /^Bearer\s+(.+)$/i.exec(auth);
   if (!pair || !pollToken || !safeEqual(pair.pollHash, hashOpaque(pollToken[1]))) return res.json({ ok: true });
   if (pair.state) mobileAuthStates.delete(pair.state);
-  if (pair.sessionToken) deleteYouTubeSessionByKey(hashOpaque(pair.sessionToken));
   mobileAuthPairs.delete(id);
   res.json({ ok: true });
 });
 
 app.post('/api/twitch/logout', function (req, res) {
+  if (req.userId) dbStore().deleteTwitchAccount(req.userId);
   clearTwitchCookie(res, req);
   res.json({ ok: true });
 });
@@ -2674,6 +2862,7 @@ app.get('/api/twitch/account', async function (req, res) {
     const body = await twitchHelix('users', null, token);
     const u = body.data && body.data[0];
     if (!u) {
+      if (req.userId) dbStore().deleteTwitchAccount(req.userId);
       clearTwitchCookie(res, req);
       return res.json({ configured: configured, loggedIn: false, expired: true });
     }
@@ -2684,6 +2873,7 @@ app.get('/api/twitch/account', async function (req, res) {
     });
   } catch (e) {
     if (e.httpStatus === 401) {
+      if (req.userId) dbStore().deleteTwitchAccount(req.userId);
       clearTwitchCookie(res, req);
       return res.json({ configured: configured, loggedIn: false, expired: true });
     }
@@ -2741,8 +2931,9 @@ app.get('/api/twitch/following', async function (req, res) {
 // Provider credentials and full stream URLs stay on the server.
 // ============================================================
 // ---------- IPTV settings store (web app configuration) ----------
-let iptvStoreLoaded = false;
-let iptvStore = null;
+// Per signed-in user, persisted in SQLite. `iptvSettingsFile` is only read
+// once for a one-time migration of the old global JSON store.
+const iptvStores = new Map(); // userId -> sanitized settings (in-memory cache)
 
 function iptvDefaultStore() {
   return { version: 1, provider: null, epgUrlTemplate: '', publicPlaylistUrl: '', updatedAt: null };
@@ -2803,39 +2994,54 @@ function iptvSanitizeStore(raw) {
   return out;
 }
 
-function iptvWriteStore(store) {
-  fs.mkdirSync(path.dirname(iptvSettingsFile), { recursive: true });
-  const tmp = iptvSettingsFile + '.' + process.pid + '.' + Date.now() + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch (e) {}
-  fs.renameSync(tmp, iptvSettingsFile);
-  try { fs.chmodSync(iptvSettingsFile, 0o600); } catch (e) {}
+function iptvMigrateLegacyStore() {
+  const store = dbStore();
+  if (store.metaGet('legacy_iptv_settings_migrated') === '1') return;
+  let parsed = null;
+  try { parsed = JSON.parse(fs.readFileSync(iptvSettingsFile, 'utf8')); } catch (e) { /* first boot */ }
+  store.metaSet('legacy_iptv_settings_migrated', '1');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+  try {
+    const owner = legacyOwnerUser();
+    if (owner && !store.getIptvSettings(owner.id)) store.setIptvSettings(owner.id, iptvSanitizeStore(parsed));
+  } catch (e) { console.error('Failed to migrate legacy IPTV settings:', e.message); }
 }
 
-function iptvLoadStore() {
-  if (iptvStoreLoaded) return iptvStore;
-  iptvStoreLoaded = true;
-  let parsed;
-  try { parsed = JSON.parse(fs.readFileSync(iptvSettingsFile, 'utf8')); } catch (e) { parsed = null; }
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    iptvStore = iptvSanitizeStore(parsed);
-    return iptvStore;
-  }
-  // One-time migration of legacy IPTV_* environment settings into the app
-  // store. A store file is written even when nothing is configured, so
-  // clearing the provider later never re-imports stale environment values.
+// One-time migration of legacy IPTV_* environment settings for the first
+// user to load IPTV; later users start from an empty store.
+function iptvSeedFromEnv(userId) {
+  const store = dbStore();
+  if (store.metaGet('iptv_env_seeded') === '1') return iptvDefaultStore();
+  store.metaSet('iptv_env_seeded', '1');
   const seeded = iptvSanitizeStore(IPTV_ENV_SEED);
   if (seeded.provider || seeded.epgUrlTemplate || seeded.publicPlaylistUrl) {
     seeded.updatedAt = new Date().toISOString();
-    try { iptvWriteStore(seeded); } catch (e) { console.error('Failed to migrate IPTV environment settings:', e.message); }
-    iptvStore = seeded;
-  } else {
-    iptvStore = iptvDefaultStore();
+    try { store.setIptvSettings(userId, seeded); } catch (e) { console.error('Failed to migrate IPTV environment settings:', e.message); }
+    return seeded;
   }
-  return iptvStore;
+  return iptvDefaultStore();
 }
 
-function iptvEffectiveConfig(store) {
+function iptvWriteStore(userId, store) {
+  const uid = String(userId || '');
+  dbStore().setIptvSettings(uid, store);
+  iptvStores.set(uid, store);
+}
+
+function iptvLoadStore(userId) {
+  const uid = String(userId || '');
+  if (!uid) return iptvDefaultStore();
+  if (iptvStores.has(uid)) return iptvStores.get(uid);
+  iptvMigrateLegacyStore();
+  const store = dbStore();
+  let saved = store.getIptvSettings(uid);
+  if (!saved) saved = iptvSeedFromEnv(uid);
+  const sanitized = iptvSanitizeStore(saved);
+  iptvStores.set(uid, sanitized);
+  return sanitized;
+}
+
+function iptvEffectiveConfig(store, userId) {
   const p = store && store.provider;
   if (!p || !p.baseUrl || !p.username || !p.password) return null;
   try {
@@ -2848,31 +3054,38 @@ function iptvEffectiveConfig(store) {
     const stream = new URL(p.streamBaseUrl || defaultStreamRoot);
     if ((stream.protocol !== 'http:' && stream.protocol !== 'https:') || stream.username || stream.password) return null;
     stream.search = ''; stream.hash = '';
-    return { apiUrl: apiUrl, streamBase: stream.href.replace(/\/+$/, ''), streamOrigin: stream.origin, username: p.username, password: p.password };
+    return { userId: String(userId || ''), apiUrl: apiUrl, streamBase: stream.href.replace(/\/+$/, ''), streamOrigin: stream.origin, username: p.username, password: p.password };
   } catch (e) { return null; }
 }
 
-function iptvConfig() {
-  return iptvEffectiveConfig(iptvLoadStore());
+function iptvConfig(userId) {
+  return iptvEffectiveConfig(iptvLoadStore(userId), userId);
 }
 
-function iptvEpgUrlTemplate() {
-  return iptvLoadStore().epgUrlTemplate || IPTV_DEFAULT_EPG_URL_TEMPLATE;
+function iptvEpgUrlTemplate(userId) {
+  return iptvLoadStore(userId).epgUrlTemplate || IPTV_DEFAULT_EPG_URL_TEMPLATE;
 }
 
-function iptvPublicPlaylistUrl() {
-  return iptvLoadStore().publicPlaylistUrl || IPTV_DEFAULT_PUBLIC_PLAYLIST_URL;
+function iptvPublicPlaylistUrl(userId) {
+  return iptvLoadStore(userId).publicPlaylistUrl || IPTV_DEFAULT_PUBLIC_PLAYLIST_URL;
 }
 
-function iptvClearCaches() {
-  iptvSearchCatalogCache.clear();
-  iptvEpgCache.clear();
-  iptvXmltvCache.clear();
-  iptvPublicCache = { expiresAt: 0, failedUntil: 0, pending: null, channels: [], byId: new Map(), categories: [] };
+function iptvEmptyPublicCache() {
+  return { expiresAt: 0, failedUntil: 0, pending: null, channels: [], byId: new Map(), categories: [] };
 }
 
-function iptvSettingsPublic() {
-  const store = iptvLoadStore();
+function iptvClearCaches(userId) {
+  const uid = String(userId || '');
+  const prefix = uid + ':';
+  Array.from(iptvSearchCatalogCache.keys()).forEach(function (k) { if (k.indexOf(prefix) === 0) iptvSearchCatalogCache.delete(k); });
+  Array.from(iptvSearchCatalogPending.keys()).forEach(function (k) { if (k.indexOf(prefix) === 0) iptvSearchCatalogPending.delete(k); });
+  Array.from(iptvEpgCache.keys()).forEach(function (k) { if (k.indexOf(prefix) === 0) iptvEpgCache.delete(k); });
+  Array.from(iptvXmltvCache.keys()).forEach(function (k) { if (k.indexOf(prefix) === 0) iptvXmltvCache.delete(k); });
+  iptvPublicCaches.delete(uid);
+}
+
+function iptvSettingsPublic(userId) {
+  const store = iptvLoadStore(userId);
   const p = store.provider;
   const configured = !!iptvEffectiveConfig(store);
   return {
@@ -2892,8 +3105,8 @@ function iptvSettingsPublic() {
   };
 }
 
-function iptvReady(res) {
-  const cfg = iptvConfig();
+function iptvReady(req, res) {
+  const cfg = iptvConfig(req && req.userId);
   if (!cfg) {
     res.status(503).json({ error: 'Xtream IPTV is not configured. Add your provider in IPTV settings.' });
     return null;
@@ -2993,7 +3206,18 @@ function iptvListItem(type, item) {
 const IPTV_PUBLIC_TTL_MS = 6 * 60 * 60 * 1000;
 const IPTV_PUBLIC_ERROR_MS = 10 * 60 * 1000;
 const IPTV_PUBLIC_MAX_CHANNELS = 20000;
-let iptvPublicCache = { expiresAt: 0, failedUntil: 0, pending: null, channels: [], byId: new Map(), categories: [] };
+const iptvPublicCaches = new Map(); // userId -> { expiresAt, failedUntil, pending, channels, byId, categories }
+
+function iptvPublicCacheFor(userId) {
+  const uid = String(userId || '');
+  let entry = iptvPublicCaches.get(uid);
+  if (!entry) {
+    entry = iptvEmptyPublicCache();
+    iptvPublicCaches.set(uid, entry);
+    while (iptvPublicCaches.size > 32) iptvPublicCaches.delete(iptvPublicCaches.keys().next().value);
+  }
+  return entry;
+}
 
 function iptvPublicRequested(req) {
   return String((req.query && req.query.source) || '') === 'public';
@@ -3123,8 +3347,8 @@ function iptvPublicParsePlaylist(text) {
   return { channels: channels, byId: byId, categories: categories };
 }
 
-async function iptvPublicFetchOnce() {
-  const response = await fetch(iptvPublicPlaylistUrl(), {
+async function iptvPublicFetchOnce(userId) {
+  const response = await fetch(iptvPublicPlaylistUrl(userId), {
     headers: { 'User-Agent': 'tesla-video-drive (+https://github.com/mooangus/tesla-video-drive)' },
     signal: AbortSignal.timeout(45000),
   });
@@ -3138,21 +3362,24 @@ async function iptvPublicFetchOnce() {
 
 // Single-flight cached accessor: concurrent requests share one fetch, a
 // stale catalog keeps serving for a grace period when a refresh fails, and a
-// cold cache that cannot be filled is negative-cached briefly.
-async function iptvPublicCatalog() {
-  if (iptvPublicCache.pending) {
-    try { await iptvPublicCache.pending; } catch (e) { /* handled below via cache state */ }
+// cold cache that cannot be filled is negative-cached briefly. Cached per
+// user because the public playlist URL is a per-user setting.
+async function iptvPublicCatalog(userId) {
+  const uid = String(userId || '');
+  const cache = iptvPublicCacheFor(uid);
+  if (cache.pending) {
+    try { await cache.pending; } catch (e) { /* handled below via cache state */ }
   }
-  if (iptvPublicCache.expiresAt > Date.now()) return iptvPublicCache;
-  if (iptvPublicCache.failedUntil > Date.now()) throw new Error('The public channel list is temporarily unavailable; try again in a few minutes');
-  if (iptvPublicCache.pending) return iptvPublicCache.pending;
-  const pending = iptvPublicFetchOnce().then(function (parsed) {
+  if (cache.expiresAt > Date.now()) return cache;
+  if (cache.failedUntil > Date.now()) throw new Error('The public channel list is temporarily unavailable; try again in a few minutes');
+  if (cache.pending) return cache.pending;
+  const pending = iptvPublicFetchOnce(uid).then(function (parsed) {
     const fresh = { expiresAt: Date.now() + IPTV_PUBLIC_TTL_MS, failedUntil: 0, pending: null, channels: parsed.channels, byId: parsed.byId, categories: parsed.categories };
-    iptvPublicCache = fresh;
+    iptvPublicCaches.set(uid, fresh);
     return fresh;
   }, function (e) {
-    const previous = iptvPublicCache;
-    iptvPublicCache = {
+    const previous = iptvPublicCacheFor(uid);
+    const stale = {
       expiresAt: previous.channels.length ? Date.now() + IPTV_PUBLIC_ERROR_MS : 0,
       failedUntil: previous.channels.length ? 0 : Date.now() + IPTV_PUBLIC_ERROR_MS,
       pending: null,
@@ -3160,9 +3387,10 @@ async function iptvPublicCatalog() {
       byId: previous.byId,
       categories: previous.categories,
     };
+    iptvPublicCaches.set(uid, stale);
     throw e;
   });
-  iptvPublicCache = Object.assign({}, iptvPublicCache, { pending: pending });
+  iptvPublicCaches.set(uid, Object.assign({}, iptvPublicCacheFor(uid), { pending: pending }));
   return pending;
 }
 
@@ -3202,45 +3430,41 @@ function iptvValidateSettingsInput(body, existing) {
 }
 
 app.get('/api/iptv/settings', function (req, res) {
-  res.set('Cache-Control', 'no-store').json({ settings: iptvSettingsPublic() });
+  res.set('Cache-Control', 'no-store').json({ settings: iptvSettingsPublic(req.userId) });
 });
 
 app.put('/api/iptv/settings', express.json({ limit: '16kb' }), function (req, res) {
   let store;
   try {
-    store = iptvValidateSettingsInput(req.body, iptvLoadStore());
+    store = iptvValidateSettingsInput(req.body, iptvLoadStore(req.userId));
   } catch (e) {
     return res.status(e.httpStatus || 400).json({ error: e.message || 'Invalid IPTV settings' });
   }
   try {
-    iptvWriteStore(store);
+    iptvWriteStore(req.userId, store);
   } catch (e) {
     console.error('Failed to save IPTV settings:', e.message);
     return res.status(500).json({ error: 'Could not save IPTV settings on the server' });
   }
-  iptvStore = store;
-  iptvStoreLoaded = true;
-  iptvClearCaches();
-  res.set('Cache-Control', 'no-store').json({ ok: true, settings: iptvSettingsPublic() });
+  iptvClearCaches(req.userId);
+  res.set('Cache-Control', 'no-store').json({ ok: true, settings: iptvSettingsPublic(req.userId) });
 });
 
 app.delete('/api/iptv/settings', function (req, res) {
   const store = iptvDefaultStore();
   store.updatedAt = new Date().toISOString();
   try {
-    iptvWriteStore(store);
+    iptvWriteStore(req.userId, store);
   } catch (e) {
     console.error('Failed to clear IPTV settings:', e.message);
     return res.status(500).json({ error: 'Could not clear IPTV settings on the server' });
   }
-  iptvStore = store;
-  iptvStoreLoaded = true;
-  iptvClearCaches();
-  res.set('Cache-Control', 'no-store').json({ ok: true, settings: iptvSettingsPublic() });
+  iptvClearCaches(req.userId);
+  res.set('Cache-Control', 'no-store').json({ ok: true, settings: iptvSettingsPublic(req.userId) });
 });
 
 app.get('/api/iptv/account', async function (req, res) {
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   try {
     const data = await iptvApi(cfg, '', {});
@@ -3263,12 +3487,12 @@ app.get('/api/iptv/account', async function (req, res) {
 app.get('/api/iptv/categories', async function (req, res) {
   if (iptvPublicRequested(req)) {
     let catalog;
-    try { catalog = await iptvPublicCatalog(); } catch (e) {
+    try { catalog = await iptvPublicCatalog(req.userId); } catch (e) {
       return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
     }
     return res.set('Cache-Control', 'private, max-age=300').json({ type: 'live', categories: catalog.categories });
   }
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const type = iptvType(String(req.query.type || 'live'));
   if (!type) return res.status(400).json({ error: 'type must be live, vod or series' });
@@ -3288,7 +3512,7 @@ app.get('/api/iptv/categories', async function (req, res) {
 app.get('/api/iptv/list', async function (req, res) {
   if (iptvPublicRequested(req)) {
     let catalog;
-    try { catalog = await iptvPublicCatalog(); } catch (e) {
+    try { catalog = await iptvPublicCatalog(req.userId); } catch (e) {
       return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
     }
     const categoryId = String(req.query.category_id || '').slice(0, 120);
@@ -3307,7 +3531,7 @@ app.get('/api/iptv/list', async function (req, res) {
       hasMore: offset + limit < total,
     });
   }
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const type = iptvType(String(req.query.type || ''));
   if (!type) return res.status(400).json({ error: 'type must be live, vod or series' });
@@ -3328,24 +3552,25 @@ app.get('/api/iptv/list', async function (req, res) {
 });
 
 function iptvSearchCatalog(cfg, type) {
-  const cached = iptvSearchCatalogCache.get(type);
+  const key = (cfg && cfg.userId ? cfg.userId : '') + ':' + type;
+  const cached = iptvSearchCatalogCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.items);
-  const pending = iptvSearchCatalogPending.get(type);
+  const pending = iptvSearchCatalogPending.get(key);
   if (pending) return pending;
   const request = iptvApi(cfg, iptvListAction(type), {}).then(function (data) {
     const items = (Array.isArray(data) ? data : []).map(function (item) { return iptvListItem(type, item); }).filter(Boolean);
-    iptvSearchCatalogCache.set(type, { items: items, expiresAt: Date.now() + 60 * 1000 });
+    iptvSearchCatalogCache.set(key, { items: items, expiresAt: Date.now() + 60 * 1000 });
     return items;
   });
-  iptvSearchCatalogPending.set(type, request);
-  request.then(function () { if (iptvSearchCatalogPending.get(type) === request) iptvSearchCatalogPending.delete(type); }, function () { if (iptvSearchCatalogPending.get(type) === request) iptvSearchCatalogPending.delete(type); });
+  iptvSearchCatalogPending.set(key, request);
+  request.then(function () { if (iptvSearchCatalogPending.get(key) === request) iptvSearchCatalogPending.delete(key); }, function () { if (iptvSearchCatalogPending.get(key) === request) iptvSearchCatalogPending.delete(key); });
   return request;
 }
 
 app.get('/api/iptv/search', async function (req, res) {
   if (iptvPublicRequested(req)) {
     let catalog;
-    try { catalog = await iptvPublicCatalog(); } catch (e) {
+    try { catalog = await iptvPublicCatalog(req.userId); } catch (e) {
       return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
     }
     const q = String(req.query.q || '').trim().toLowerCase().slice(0, 120);
@@ -3359,7 +3584,7 @@ app.get('/api/iptv/search', async function (req, res) {
       .slice(0, 40).map(iptvPublicListItem);
     return res.set('Cache-Control', 'private, max-age=30').json({ query: q, groups: { live: matching }, total: matching.length, partial: false });
   }
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const q = String(req.query.q || '').trim().toLowerCase().slice(0, 120);
   if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search all IPTV sections' });
@@ -3391,7 +3616,7 @@ app.get('/api/iptv/channel', async function (req, res) {
   if (!type) return res.status(400).json({ error: 'type must be live, vod or series' });
   if (iptvPublicRequested(req)) {
     let catalog;
-    try { catalog = await iptvPublicCatalog(); } catch (e) {
+    try { catalog = await iptvPublicCatalog(req.userId); } catch (e) {
       return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
     }
     const id = String(req.query.id || '');
@@ -3400,7 +3625,7 @@ app.get('/api/iptv/channel', async function (req, res) {
     if (!item) return res.status(404).json({ error: 'That channel is no longer in the public list \u2014 refresh and pick it again' });
     return res.set('Cache-Control', 'private, max-age=60').json({ item: iptvPublicListItem(item) });
   }
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const id = iptvId(String(req.query.id || ''));
   if (!id) return res.status(400).json({ error: 'Invalid channel id' });
@@ -3415,7 +3640,7 @@ app.get('/api/iptv/channel', async function (req, res) {
 });
 
 app.get('/api/iptv/series/:id', async function (req, res) {
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const id = iptvId(req.params.id);
   if (!id) return res.status(400).json({ error: 'Invalid series id' });
@@ -3561,12 +3786,13 @@ async function iptvXmltvFetchOnce(url, wanted) {
   return byId;
 }
 
-async function iptvXmltvEnsure(country, wantedIds) {
+async function iptvXmltvEnsure(userId, country, wantedIds) {
+  const key = String(userId || '') + ':' + country;
   const wanted = new Set(wantedIds);
-  let entry = iptvXmltvCache.get(country);
+  let entry = iptvXmltvCache.get(key);
   if (entry && entry.pending) {
     try { await entry.pending; } catch (e) { /* handled below via cache state */ }
-    entry = iptvXmltvCache.get(country);
+    entry = iptvXmltvCache.get(key);
   }
   if (entry && entry.expiresAt > Date.now()) {
     let covered = true;
@@ -3576,7 +3802,7 @@ async function iptvXmltvEnsure(country, wantedIds) {
   if (entry && entry.failedUntil > Date.now()) throw new Error('EPG guide source is temporarily unavailable');
   const merged = new Set(wanted);
   if (entry) for (const id of entry.wanted) merged.add(id);
-  const url = iptvEpgUrlTemplate().replace('{cc}', country);
+  const url = iptvEpgUrlTemplate(userId).replace('{cc}', country);
   const pending = (async function () {
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -3584,25 +3810,25 @@ async function iptvXmltvEnsure(country, wantedIds) {
     }
     throw lastError || new Error('EPG guide download failed');
   })();
-  iptvXmltvCache.set(country, { expiresAt: 0, wanted: merged, byId: new Map(), pending: pending, failedUntil: 0 });
+  iptvXmltvCache.set(key, { expiresAt: 0, wanted: merged, byId: new Map(), pending: pending, failedUntil: 0 });
   try {
     const byId = await pending;
     const fresh = { expiresAt: Date.now() + IPTV_EPG_CACHE_MS, wanted: merged, byId: byId, pending: null, failedUntil: 0 };
-    const current = iptvXmltvCache.get(country);
+    const current = iptvXmltvCache.get(key);
     // A newer fetch for the same country may have started while this one ran;
     // never overwrite its in-flight entry with this smaller result.
-    if (!current || current.pending === pending || current.expiresAt <= Date.now()) iptvXmltvCache.set(country, fresh);
-    if (iptvXmltvCache.size > 16) {
-      for (const [key, value] of iptvXmltvCache) {
-        if (key !== country && (!value.pending || value.expiresAt <= Date.now())) iptvXmltvCache.delete(key);
-        if (iptvXmltvCache.size <= 16) break;
+    if (!current || current.pending === pending || current.expiresAt <= Date.now()) iptvXmltvCache.set(key, fresh);
+    if (iptvXmltvCache.size > 64) {
+      for (const [k, value] of iptvXmltvCache) {
+        if (k !== key && (!value.pending || value.expiresAt <= Date.now())) iptvXmltvCache.delete(k);
+        if (iptvXmltvCache.size <= 64) break;
       }
     }
     return fresh;
   } catch (e) {
-    const current = iptvXmltvCache.get(country);
+    const current = iptvXmltvCache.get(key);
     if (current && current.pending === pending) {
-      iptvXmltvCache.set(country, { expiresAt: 0, wanted: new Set(), byId: new Map(), pending: null, failedUntil: Date.now() + 10 * 60 * 1000 });
+      iptvXmltvCache.set(key, { expiresAt: 0, wanted: new Set(), byId: new Map(), pending: null, failedUntil: Date.now() + 10 * 60 * 1000 });
     }
     throw e;
   }
@@ -3631,7 +3857,7 @@ async function iptvEpgForChannel(cfg, channel, limit) {
   const country = iptvXmltvCountry(channel.epgId);
   if (country) {
     try {
-      const entry = await iptvXmltvEnsure(country, [String(channel.epgId).toLowerCase()]);
+      const entry = await iptvXmltvEnsure(cfg.userId, country, [String(channel.epgId).toLowerCase()]);
       const now = Math.floor(Date.now() / 1000);
       const fallback = iptvXmltvPrograms(channel, limit, entry, now);
       if (fallback.length) return { items: fallback, source: 'xmltv' };
@@ -3644,7 +3870,7 @@ async function iptvEpgForChannel(cfg, channel, limit) {
 }
 
 async function iptvShortEpg(cfg, streamId, limit) {
-  const key = String(streamId) + ':' + String(limit);
+  const key = (cfg && cfg.userId ? cfg.userId : '') + ':' + String(streamId) + ':' + String(limit);
   const cached = iptvEpgCache.get(key);
   if (cached && cached.expiresAt > Date.now()) return cached.items;
   const data = await iptvApi(cfg, 'get_short_epg', { stream_id: streamId, limit: limit });
@@ -3655,7 +3881,7 @@ async function iptvShortEpg(cfg, streamId, limit) {
 }
 
 app.get('/api/iptv/epg', async function (req, res) {
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const streamId = iptvId(req.query.stream_id);
   if (!streamId) return res.status(400).json({ error: 'Invalid stream_id' });
@@ -3671,7 +3897,7 @@ app.get('/api/iptv/epg', async function (req, res) {
 });
 
 app.get('/api/iptv/epg/grid', async function (req, res) {
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const categoryId = String(req.query.category_id || '');
   if (categoryId && !iptvId(categoryId)) return res.status(400).json({ error: 'Invalid category_id' });
@@ -3701,7 +3927,7 @@ app.get('/api/iptv/epg/grid', async function (req, res) {
       if (country) pageCountries.add(country);
     }
     await Promise.allSettled(Array.from(pageCountries).map(function (country) {
-      return iptvXmltvEnsure(country, wantedByCountry[country]);
+      return iptvXmltvEnsure(cfg.userId, country, wantedByCountry[country]);
     }));
     const checked = await mapLimit(page, 6, async function (channel) {
       let programs;
@@ -3712,7 +3938,7 @@ app.get('/api/iptv/epg/grid', async function (req, res) {
       }
       if (!programs.length) {
         const country = iptvXmltvCountry(channel.epgId);
-        const entry = country ? iptvXmltvCache.get(country) : null;
+        const entry = country ? iptvXmltvCache.get(cfg.userId + ':' + country) : null;
         const now = Math.floor(Date.now() / 1000);
         // The guide timeline starts one hour in the past, so keep programmes
         // from that point onward; the client clips anything older.
@@ -3742,8 +3968,8 @@ function iptvStreamUrl(cfg, type, id, extension) {
   return cfg.streamBase + '/' + folder + '/' + encodeURIComponent(cfg.username) + '/' + encodeURIComponent(cfg.password) + '/' + encodeURIComponent(id) + '.' + ext;
 }
 
-function iptvStreamUrlIsValid(raw) {
-  const cfg = iptvConfig();
+function iptvStreamUrlIsValid(raw, userId) {
+  const cfg = iptvConfig(userId);
   if (!cfg) return false;
   let u;
   try { u = new URL(raw); } catch (e) { return false; }
@@ -3765,24 +3991,24 @@ app.post('/api/iptv/play', async function (req, res) {
   if (codec !== 'h264' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
   if (iptvPublicRequested(req)) {
     let catalog;
-    try { catalog = await iptvPublicCatalog(); } catch (e) {
+    try { catalog = await iptvPublicCatalog(req.userId); } catch (e) {
       return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
     }
     const id = String(req.query.id || '');
     if (!/^[0-9a-f]{12}$/.test(id)) return res.status(400).json({ error: 'Invalid channel id' });
     const item = catalog.byId.get(id);
     if (!item) return res.status(404).json({ error: 'That channel is no longer in the public list \u2014 refresh and pick it again' });
-    const token = iptvMintPlaybackToken({ url: item.url, type: 'live', codec: codec, source: 'public', userAgent: item.userAgent, referrer: item.referrer });
+    const token = iptvMintPlaybackToken({ userId: String(req.userId || ''), url: item.url, type: 'live', codec: codec, source: 'public', userAgent: item.userAgent, referrer: item.referrer });
     return res.set('Cache-Control', 'no-store').json({ token: token, type: 'live', codec: codec, source: 'public', expiresIn: 8 * 60 * 60 });
   }
-  const cfg = iptvReady(res);
+  const cfg = iptvReady(req, res);
   if (!cfg) return;
   const type = iptvType(String(req.query.type || ''));
   const id = iptvId(req.query.id);
   if (!type || !id) return res.status(400).json({ error: 'type and numeric id are required' });
   const url = iptvStreamUrl(cfg, type, id, String(req.query.extension || 'mp4'));
-  if (!iptvStreamUrlIsValid(url)) return res.status(400).json({ error: 'The configured stream host does not match the IPTV provider' });
-  const token = iptvMintPlaybackToken({ url: url, type: type, codec: codec });
+  if (!iptvStreamUrlIsValid(url, req.userId)) return res.status(400).json({ error: 'The configured stream host does not match the IPTV provider' });
+  const token = iptvMintPlaybackToken({ userId: String(req.userId || ''), url: url, type: type, codec: codec });
   res.set('Cache-Control', 'no-store').json({ token: token, type: type, codec: codec, expiresIn: 8 * 60 * 60 });
 });
 
@@ -3796,23 +4022,32 @@ app.post('/api/iptv/play', async function (req, res) {
 const M3U_MAX_PLAYLISTS = 5;
 const M3U_MAX_CHANNELS = 10000;
 const M3U_MAX_BYTES = 12 * 1024 * 1024;
+// Playlists are stored per signed-in user in SQLite. `m3uStoreFile` (the old
+// global JSON store) is only read once for a one-time migration.
 const m3uStoreFile = process.env.IPTV_M3U_STORE || path.join(__dirname, '..', 'iptv-m3u.json');
 
-function m3uReadStore() {
+function m3uMigrateLegacyStore() {
+  const store = dbStore();
+  if (store.metaGet('legacy_m3u_migrated') === '1') return;
+  let parsed = null;
+  try { parsed = JSON.parse(fs.readFileSync(m3uStoreFile, 'utf8')); } catch (e) { /* first boot */ }
+  store.metaSet('legacy_m3u_migrated', '1');
+  const list = parsed && Array.isArray(parsed.playlists) ? parsed.playlists : [];
+  const playlists = list.filter(function (p) { return p && typeof p === 'object' && Array.isArray(p.channels); });
+  if (!playlists.length) return;
   try {
-    const parsed = JSON.parse(fs.readFileSync(m3uStoreFile, 'utf8'));
-    const list = parsed && Array.isArray(parsed.playlists) ? parsed.playlists : [];
-    return list.filter(function (p) { return p && typeof p === 'object' && Array.isArray(p.channels); });
-  } catch (e) { return []; }
+    const owner = legacyOwnerUser();
+    if (owner && !dbStore().getM3uPlaylists(owner.id).length) dbStore().setM3uPlaylists(owner.id, playlists);
+  } catch (e) { console.error('Failed to migrate legacy M3U playlists:', e.message); }
 }
 
-function m3uWriteStore(playlists) {
-  const dir = path.dirname(m3uStoreFile);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = m3uStoreFile + '.' + process.pid + '.' + Date.now() + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify({ playlists: playlists }, null, 2), { mode: 0o600 });
-  try { fs.chmodSync(tmp, 0o600); } catch (e) {}
-  fs.renameSync(tmp, m3uStoreFile);
+function m3uReadStore(userId) {
+  m3uMigrateLegacyStore();
+  return dbStore().getM3uPlaylists(String(userId || ''));
+}
+
+function m3uWriteStore(userId, playlists) {
+  dbStore().setM3uPlaylists(String(userId || ''), playlists);
 }
 
 async function fetchM3uText(rawUrl) {
@@ -3944,7 +4179,7 @@ app.post('/api/iptv/m3u', express.json({ limit: '8kb' }), async function (req, r
     // eslint-disable-next-line no-control-regex -- strip control characters on purpose
     const name = String((req.body && req.body.name) || '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 60) || 'My playlist';
     if (!rawUrl) return res.status(400).json({ error: 'Enter a public http(s) URL to an M3U playlist' });
-    const store = m3uReadStore();
+    const store = m3uReadStore(req.userId);
     if (store.length >= M3U_MAX_PLAYLISTS) {
       return res.status(400).json({ error: 'Playlist limit reached (' + M3U_MAX_PLAYLISTS + '); remove one first' });
     }
@@ -3965,7 +4200,7 @@ app.post('/api/iptv/m3u', express.json({ limit: '8kb' }), async function (req, r
       channels: parsed.channels,
     };
     store.push(playlist);
-    m3uWriteStore(store);
+    m3uWriteStore(req.userId, store);
     res.status(201).set('Cache-Control', 'no-store').json({
       playlist: m3uPlaylistPublic(playlist),
       skipped: parsed.skipped,
@@ -3976,13 +4211,13 @@ app.post('/api/iptv/m3u', express.json({ limit: '8kb' }), async function (req, r
 });
 
 app.get('/api/iptv/m3u', function (req, res) {
-  res.set('Cache-Control', 'no-store').json({ playlists: m3uReadStore().map(m3uPlaylistPublic) });
+  res.set('Cache-Control', 'no-store').json({ playlists: m3uReadStore(req.userId).map(m3uPlaylistPublic) });
 });
 
 app.post('/api/iptv/m3u/refresh', express.json({ limit: '8kb' }), async function (req, res) {
   try {
     const id = String((req.body && req.body.id) || '').slice(0, 32);
-    const store = m3uReadStore();
+    const store = m3uReadStore(req.userId);
     const playlist = store.find(function (p) { return p.id === id; });
     if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
     let text;
@@ -3993,7 +4228,7 @@ app.post('/api/iptv/m3u/refresh', express.json({ limit: '8kb' }), async function
     if (!parsed.channels.length) return res.status(400).json({ error: 'The refreshed playlist has no playable channels' });
     parsed.channels.length = Math.min(parsed.channels.length, M3U_MAX_CHANNELS);
     playlist.channels = parsed.channels;
-    m3uWriteStore(store);
+    m3uWriteStore(req.userId, store);
     res.set('Cache-Control', 'no-store').json({ playlist: m3uPlaylistPublic(playlist), skipped: parsed.skipped });
   } catch (e) {
     res.status(500).json({ error: e.message || 'Could not refresh the playlist' });
@@ -4002,16 +4237,16 @@ app.post('/api/iptv/m3u/refresh', express.json({ limit: '8kb' }), async function
 
 app.delete('/api/iptv/m3u', function (req, res) {
   const id = String(req.query.id || '').slice(0, 32);
-  const store = m3uReadStore();
+  const store = m3uReadStore(req.userId);
   const next = store.filter(function (p) { return p.id !== id; });
   if (next.length === store.length) return res.status(404).json({ error: 'Playlist not found' });
-  m3uWriteStore(next);
+  m3uWriteStore(req.userId, next);
   res.json({ ok: true });
 });
 
 app.get('/api/iptv/m3u/channels', function (req, res) {
   const id = String(req.query.playlist || '').slice(0, 32);
-  const store = m3uReadStore();
+  const store = m3uReadStore(req.userId);
   const playlist = store.find(function (p) { return p.id === id; });
   if (!playlist) return res.status(404).json({ error: 'Playlist not found' });
   const q = String(req.query.q || '').trim().toLowerCase().slice(0, 80);
@@ -4040,12 +4275,13 @@ app.post('/api/iptv/m3u/play', function (req, res) {
   if (codec !== 'h264' && codec !== 'h265') return res.status(400).json({ error: 'Invalid codec; use h264 or h265' });
   const id = String(req.query.id || '');
   if (!/^[0-9a-f]{12}$/.test(id)) return res.status(400).json({ error: 'Invalid channel id' });
-  const found = m3uFindChannel(m3uReadStore(), id);
+  const found = m3uFindChannel(m3uReadStore(req.userId), id);
   if (!found) return res.status(404).json({ error: 'Channel not found; refresh the playlist' });
   if (!isSafeRemoteUrl(found.channel.url, { maxLength: 2048 })) {
     return res.status(400).json({ error: 'That channel URL is not allowed' });
   }
   const token = iptvMintPlaybackToken({
+    userId: String(req.userId || ''),
     url: found.channel.url,
     type: 'live',
     codec: codec,
@@ -4539,13 +4775,15 @@ function streamChannelOrUrl(ws, channelOrUrl, scale, codec) {
   subscribeStream(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
 }
 
-function streamIptv(ws, token, scale, codec, start) {
+function streamIptv(ws, token, scale, codec, start, userId) {
   const session = iptvPlaybackSession(token);
   const expired = function () {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
     try { ws.close(); } catch (e) {}
   };
   if (!session) { expired(); return; }
+  // Playback grants are bound to the user who minted them.
+  if (!userId || !session.userId || session.userId !== String(userId)) { expired(); return; }
   if (session.source === 'public' || session.source === 'm3u') {
     // The URL was validated when the playback token was minted (against the
     // cached iptv-org playlist, or from a stored M3U channel); both are live-only.
@@ -4560,7 +4798,7 @@ function streamIptv(ws, token, scale, codec, start) {
     }, scale || '1280:720');
     return;
   }
-  if (!iptvStreamUrlIsValid(session.url)) { expired(); return; }
+  if (!iptvStreamUrlIsValid(session.url, session.userId)) { expired(); return; }
   // Seeking applies to provider VOD files only; live channels always join at
   // the live edge regardless of any start parameter.
   const seekStart = session.type === 'live' ? 0 : parseStart(start);
@@ -4634,10 +4872,10 @@ app.get('/api/search', async function (req, res) {
       errors.twitch = (e && e.message) || 'Twitch search unavailable';
     }),
     (async function () {
-      const cfg = iptvConfig();
+      const cfg = iptvConfig(req.userId);
       let items;
       if (cfg) items = await iptvSearchCatalog(cfg, 'live');
-      else items = (await iptvPublicCatalog()).channels;
+      else items = (await iptvPublicCatalog(req.userId)).channels;
       const needle = q.toLowerCase();
       return items.filter(function (ch) { return ch.name && ch.name.toLowerCase().indexOf(needle) >= 0; })
         .slice(0, 12).map(function (ch) {
@@ -4652,7 +4890,7 @@ app.get('/api/search', async function (req, res) {
     }, function (e) {
       errors.iptv = (e && e.message) || 'IPTV search unavailable';
     }),
-    stremio.searchAddons(q).then(function (d) {
+    stremio.searchAddons(req.userId, q).then(function (d) {
       const items = (d.items || []).slice(0, 12).map(function (m) {
         if (!m || !m.id || !m.type) return null;
         return {
@@ -4715,9 +4953,9 @@ app.get('/api/top', async function (req, res) {
       };
     }),
     remember('iptv', (async function () {
-      const cfg = iptvConfig();
+      const cfg = iptvConfig(req.userId);
       if (cfg) return iptvSearchCatalog(cfg, 'live');
-      return (await iptvPublicCatalog()).channels;
+      return (await iptvPublicCatalog(req.userId)).channels;
     })(), function (ch) {
       if (!ch || !ch.id || !ch.name) return null;
       const group = (ch.groups && ch.groups[0]) || '';
@@ -4728,7 +4966,7 @@ app.get('/api/top', async function (req, res) {
         path: '/iptv/#type=live&id=' + encodeURIComponent(ch.id),
       };
     }),
-    remember('stremio', stremio.topItems(12).then(function (d) {
+    remember('stremio', stremio.topItems(req.userId, 12).then(function (d) {
       if (d.errors && d.errors.length && !(d.items || []).length) {
         throw new Error(d.errors[0].addon + ': ' + d.errors[0].message);
       }
@@ -5109,12 +5347,12 @@ wss.on('connection', function (ws, req) {
   }
 
   if (stremioToken) {
-    stremio.streamOverWebSocket(ws, stremioToken, scale, codec, parseStart(url.searchParams.get('start')));
+    stremio.streamOverWebSocket(ws, stremioToken, scale, codec, parseStart(url.searchParams.get('start')), req.userId);
     return;
   }
 
   if (iptvToken) {
-    streamIptv(ws, iptvToken, scale, codec, parseStart(url.searchParams.get('start')));
+    streamIptv(ws, iptvToken, scale, codec, parseStart(url.searchParams.get('start')), req.userId);
     return;
   }
 

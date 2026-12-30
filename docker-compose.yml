@@ -17,16 +17,22 @@ services:
     environment:
       PORT: "8742"
       HOST: 0.0.0.0
-      # Keep server-side token/add-on stores on the persistent volume below
+      # Single SQLite database for all per-user state (mode 0600) on the
+      # persistent volume below: app login sessions, YouTube/Twitch OAuth
+      # tokens, IPTV settings/M3U playlists, Stremio add-ons/backups and
+      # per-user page settings. Each signed-in user gets their own data.
+      DATABASE_PATH: /app/data/tesla-video-drive.sqlite
+      # Legacy JSON store paths are only read once for a one-time migration
+      # on first boot; after that everything lives in the SQLite DB above.
+      AUTH_SESSIONS_STORE: /app/data/auth-sessions.json
       YOUTUBE_OAUTH_STORE: /app/data/youtube-oauth.json
       STREMIO_ADDONS_STORE: /app/data/stremio-addons.json
       IPTV_SETTINGS_STORE: /app/data/iptv-settings.json
-      AUTH_SESSIONS_STORE: /app/data/auth-sessions.json
+      IPTV_M3U_STORE: /app/data/iptv-m3u.json
     volumes:
       - tesla-reports:/app/probe-reports
-      # Persists the YouTube OAuth token store (youtube-oauth.json),
-      # user-added Stremio add-ons (stremio-addons.json), IPTV settings (iptv-settings.json)
-      # and revocable app login sessions (auth-sessions.json)
+      # Persists the SQLite multi-user database (tesla-video-drive.sqlite)
+      # containing per-user logins, settings, IPTV config and sessions.
       - tesla-oauth:/app/data
     devices:
       - /dev/dri:/dev/dri

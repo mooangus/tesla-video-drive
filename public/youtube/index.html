@@ -431,6 +431,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261230"></script>
 <script src="/shared/remote-screen.js?v=1"></script>
+<script src="/shared/user-settings.js?v=1"></script>
 <script src="/mobile-auth.js"></script>
 <script>
 (function () {
@@ -519,8 +520,9 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     return n;
   }
   function toggleClass(n, cls, on) { if (on) n.classList.add(cls); else n.classList.remove(cls); }
-  function lsGet(k, d) { try { var v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } }
-  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  var UserSettings = window.TVDUserSettings.forPage('youtube', ["yt_format", "yt_quality", "yt_vol", "yt_recent", "yt_queue", "yt_history", "yt_positions", "yt_liked"]);
+  function lsGet(k, d) { return UserSettings.get(k, d); }
+  function lsSet(k, v) { UserSettings.set(k, v); }
   function trimZero(s) { return s.replace(/\.0$/, ''); }
   function fmtDur(s) {
     s = Math.max(0, Math.round(s));
