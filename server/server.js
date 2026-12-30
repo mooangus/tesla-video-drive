@@ -4660,11 +4660,9 @@ function probeHdrInfo(source, url, procs) {
 function h265VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
   if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult === true) {
-    // hevc_vaapi encodes from VA-API surfaces. Software-decoded frames are
-    // scaled and uploaded to the GPU via the hwupload filter below.
-    const vf = videoFilter
-      ? videoFilter + ',scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload'
-      : 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload';
+    // hevc_vaapi encodes from VA-API surfaces. Software scale+format=nv12,hwupload
+    // cannot accept VA-API surfaces; use scale_vaapi for on-GPU scaling instead.
+    const vf = 'scale_vaapi=w=' + scale.split(':')[0] + ':h=' + scale.split(':')[1];
     return [
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
@@ -4721,11 +4719,9 @@ function videoEncodeArgs(rate, scale, codec, audioInput, videoFilter) {
 function h264VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
   if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult === true) {
-    // h264_vaapi encodes from VA-API surfaces. Software-decoded frames are
-    // scaled and uploaded to the GPU via the hwupload filter below.
-    const vf = videoFilter
-      ? videoFilter + ',scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload'
-      : 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload';
+    // h264_vaapi encodes from VA-API surfaces. Software scale+format=nv12,hwupload
+    // cannot accept VA-API surfaces; use scale_vaapi for on-GPU scaling instead.
+    const vf = 'scale_vaapi=w=' + scale.split(':')[0] + ':h=' + scale.split(':')[1];
     return [
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
