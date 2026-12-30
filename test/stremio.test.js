@@ -36,6 +36,7 @@ fs.chmodSync(fakeFfprobe, 0o755);
 
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
+process.env.AUTH_SESSIONS_STORE = path.join(tmp, 'auth-sessions.json');
 process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.PATH = bin + path.delimiter + (process.env.PATH || '');
 process.env.STREMIO_DEFAULT_ADDON = 'https://cinemeta.test/manifest.json';

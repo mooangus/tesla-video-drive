@@ -61,6 +61,18 @@ const MAX_STREAMS = (function () { var n = parseInt(process.env.MAX_STREAMS, 10)
 // requires a session cookie obtained from /auth (or ?auth=TOKEN once).
 const AUTH_TOKEN = process.env.AUTH_TOKEN || '';
 const AUTH_COOKIE = 'tvd_auth';
+const AUTH_SESSION_COOKIE = 'tvd_auth_session';
+// App login sessions are server-side, revocable and long-lived (90 days by
+// default). They are stored hashed in a 0600 JSON file so they survive
+// restarts and can be revoked individually or all at once.
+const AUTH_SESSIONS_STORE = process.env.AUTH_SESSIONS_STORE || path.join(__dirname, '..', 'auth-sessions.json');
+const AUTH_SESSION_DAYS = (function () {
+  const n = Number(process.env.AUTH_SESSION_DAYS);
+  return Number.isFinite(n) && n >= 1 ? Math.min(3650, Math.floor(n)) : 90;
+})();
+const AUTH_SESSION_TTL_MS = AUTH_SESSION_DAYS * 24 * 60 * 60 * 1000;
+const AUTH_SESSION_MAX = 100;
+const AUTH_SESSION_TOUCH_MS = 60 * 60 * 1000;
 // Extra browser origins allowed to open WebSocket streams (comma-separated,
 // full origins like https://tesla.example or bare host[:port]). Useful when a
 // reverse proxy rewrites Host and does not forward X-Forwarded-Host.
@@ -274,28 +286,203 @@ function tokenMatches(candidate) {
   return !!AUTH_TOKEN && typeof candidate === 'string' && safeEqual(candidate, AUTH_TOKEN);
 }
 
-function isAuthed(req) {
+// ---------- revocable app login sessions ----------
+// Cookie value: <session-id>.<random secret>. Only the SHA-256 of the secret
+// is stored on disk, so reading the store cannot forge a session cookie.
+let authSessionsLoaded = false;
+const authSessions = new Map();
+
+function authSessionIdValid(id) {
+  return /^[a-f0-9]{24}$/.test(String(id || ''));
+}
+
+function authSessionSecretValid(secret) {
+  return /^[A-Za-z0-9_-]{43}$/.test(String(secret || ''));
+}
+
+function authTokenSessionTag() {
+  return hashOpaque('tvd-token-session|' + AUTH_TOKEN).slice(0, 32);
+}
+
+function googleSessionTag() {
+  const key = googleSessionKey();
+  return key ? crypto.createHash('sha256').update('tvd-google-session|').update(key).digest('hex').slice(0, 32) : '';
+}
+
+function saveAuthSessions() {
+  try {
+    fs.mkdirSync(path.dirname(AUTH_SESSIONS_STORE), { recursive: true });
+    const tmp = AUTH_SESSIONS_STORE + '.' + process.pid + '.' + Date.now() + '.tmp';
+    const out = { version: 1, sessions: Array.from(authSessions.values()) };
+    fs.writeFileSync(tmp, JSON.stringify(out, null, 2) + '\n', { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+    fs.renameSync(tmp, AUTH_SESSIONS_STORE);
+    try { fs.chmodSync(AUTH_SESSIONS_STORE, 0o600); } catch (e) {}
+  } catch (e) {
+    console.error('Failed to save app login sessions:', e.message);
+  }
+}
+
+function pruneAuthSessions(save) {
+  let changed = false;
+  const now = Date.now();
+  authSessions.forEach(function (rec, id) {
+    if (!rec || !rec.expiresAt || rec.expiresAt <= now) {
+      authSessions.delete(id);
+      changed = true;
+    }
+  });
+  if (authSessions.size > AUTH_SESSION_MAX) {
+    const oldest = Array.from(authSessions.values()).sort(function (a, b) { return (a.lastSeenAt || 0) - (b.lastSeenAt || 0); });
+    while (authSessions.size > AUTH_SESSION_MAX && oldest.length) {
+      const rec = oldest.shift();
+      authSessions.delete(rec.id);
+      changed = true;
+    }
+  }
+  if (changed && save) saveAuthSessions();
+  return changed;
+}
+
+function loadAuthSessions() {
+  if (authSessionsLoaded) return authSessions;
+  authSessionsLoaded = true;
+  let parsed;
+  try { parsed = JSON.parse(fs.readFileSync(AUTH_SESSIONS_STORE, 'utf8')); } catch (e) { parsed = null; }
+  const list = parsed && Array.isArray(parsed.sessions) ? parsed.sessions : [];
+  const now = Date.now();
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue;
+    if (!authSessionIdValid(raw.id) || typeof raw.tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(raw.tokenHash)) continue;
+    if (raw.method !== 'google' && raw.method !== 'token') continue;
+    const expiresAt = Number(raw.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
+    const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : now;
+    const lastSeenAt = Number.isFinite(Number(raw.lastSeenAt)) ? Number(raw.lastSeenAt) : createdAt;
+    authSessions.set(raw.id, {
+      id: raw.id,
+      tokenHash: raw.tokenHash,
+      method: raw.method,
+      email: String(raw.email || '').slice(0, 254),
+      name: String(raw.name || '').slice(0, 120),
+      picture: /^https:\/\//i.test(String(raw.picture || '')) ? String(raw.picture).slice(0, 1000) : '',
+      tag: typeof raw.tag === 'string' ? raw.tag.slice(0, 64) : '',
+      createdAt: createdAt,
+      lastSeenAt: lastSeenAt,
+      expiresAt: expiresAt,
+      ip: String(raw.ip || '').slice(0, 80),
+      userAgent: String(raw.userAgent || '').slice(0, 300),
+    });
+  }
+  pruneAuthSessions(true);
+  return authSessions;
+}
+
+function clientAddress(req) {
+  return String((req && (req.ip || (req.socket && req.socket.remoteAddress))) || '').slice(0, 80);
+}
+
+function createAuthSession(req, method, user) {
+  loadAuthSessions();
+  pruneAuthSessions(false);
+  const now = Date.now();
+  const id = crypto.randomBytes(12).toString('hex');
+  const secret = crypto.randomBytes(32).toString('base64url');
+  const u = user && typeof user === 'object' ? user : {};
+  const rec = {
+    id: id,
+    tokenHash: hashOpaque(secret),
+    method: method === 'google' ? 'google' : 'token',
+    email: method === 'google' ? String(u.email || '').slice(0, 254) : '',
+    name: method === 'google' ? String(u.name || u.email || '').slice(0, 120) : '',
+    picture: method === 'google' && /^https:\/\//i.test(String(u.picture || '')) ? String(u.picture).slice(0, 1000) : '',
+    tag: method === 'google' ? googleSessionTag() : authTokenSessionTag(),
+    createdAt: now,
+    lastSeenAt: now,
+    expiresAt: now + AUTH_SESSION_TTL_MS,
+    ip: clientAddress(req),
+    userAgent: String((req && req.get && req.get('user-agent')) || '').slice(0, 300),
+  };
+  authSessions.set(id, rec);
+  pruneAuthSessions(false);
+  saveAuthSessions();
+  return { token: id + '.' + secret, session: rec };
+}
+
+function getAuthSession(req) {
+  const raw = parseCookies(req)[AUTH_SESSION_COOKIE];
+  if (!raw || raw.length > 200) return null;
+  const dot = raw.indexOf('.');
+  if (dot <= 0) return null;
+  const id = raw.slice(0, dot);
+  const secret = raw.slice(dot + 1);
+  if (!authSessionIdValid(id) || !authSessionSecretValid(secret)) return null;
+  const sessions = loadAuthSessions();
+  const rec = sessions.get(id);
+  if (!rec) return null;
+  if (!safeEqual(rec.tokenHash, hashOpaque(secret))) return null;
+  if (rec.expiresAt <= Date.now()) {
+    sessions.delete(id);
+    saveAuthSessions();
+    return null;
+  }
+  if (rec.method === 'google') {
+    if (!googleLoginEnabled() || !googleEmailAllowed(rec.email)) return null;
+    const tag = googleSessionTag();
+    if (!tag || !safeEqual(rec.tag || '', tag)) return null;
+  } else if (rec.method === 'token') {
+    if (!AUTH_TOKEN || !safeEqual(rec.tag || '', authTokenSessionTag())) return null;
+  } else {
+    return null;
+  }
+  return rec;
+}
+
+function setAuthSessionCookie(res, req, token) {
+  appendOAuthCookie(res, AUTH_SESSION_COOKIE, token, Math.floor(AUTH_SESSION_TTL_MS / 1000), req);
+}
+
+function clearAuthSessionCookie(res, req) {
+  appendOAuthCookie(res, AUTH_SESSION_COOKIE, '', 0, req);
+  appendOAuthCookie(res, AUTH_COOKIE, '', 0, req);
+  appendOAuthCookie(res, 'tvd_auth_google', '', 0, req);
+}
+
+function maybeRefreshAuthSession(req, res, rec) {
+  const now = Date.now();
+  let changed = false;
+  if (now - rec.lastSeenAt > AUTH_SESSION_TOUCH_MS) {
+    rec.lastSeenAt = now;
+    changed = true;
+  }
+  if (rec.expiresAt - now < AUTH_SESSION_TTL_MS / 2) {
+    rec.expiresAt = now + AUTH_SESSION_TTL_MS;
+    rec.lastSeenAt = now;
+    changed = true;
+    const raw = parseCookies(req)[AUTH_SESSION_COOKIE];
+    if (raw) setAuthSessionCookie(res, req, raw);
+  }
+  if (changed) saveAuthSessions();
+}
+
+function isAuthed(req, res) {
   if (!loginRequired()) return true;
-  const cookies = parseCookies(req);
-  if (AUTH_TOKEN && cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
+  const session = getAuthSession(req);
+  if (session) {
+    req.authSession = session;
+    if (res) maybeRefreshAuthSession(req, res, session);
+    return true;
+  }
   const headerToken = req.headers && req.headers['x-auth-token'];
   if (AUTH_TOKEN && typeof headerToken === 'string' && tokenMatches(headerToken)) return true;
-  if (googleLoginEnabled() && getGoogleAuthSession(req)) return true;
   return false;
 }
 
 function isAuthedUpgrade(req, authParam) {
   if (!loginRequired()) return true;
-  const cookies = parseCookies(req);
-  if (AUTH_TOKEN && cookies[AUTH_COOKIE] && safeEqual(cookies[AUTH_COOKIE], authCookieValue())) return true;
+  if (getAuthSession(req)) return true;
   if (AUTH_TOKEN && typeof authParam === 'string' && tokenMatches(authParam)) return true;
-  if (googleLoginEnabled() && getGoogleAuthSession(req)) return true;
   return false;
-}
-
-function setAuthCookie(res, req) {
-  res.append('Set-Cookie', AUTH_COOKIE + '=' + authCookieValue()
-    + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000' + (isSecureReq(req) ? '; Secure' : ''));
 }
 
 function safeNext(next) {
@@ -319,10 +506,8 @@ function safeNext(next) {
 // may sign in. Sessions are signed HttpOnly cookies, so no token store is
 // needed for the app login itself.
 // ============================================================
-const APP_LOGIN_COOKIE = 'tvd_auth_google';
 const APP_LOGIN_STATE_COOKIE = 'tvd_auth_google_state';
 const APP_LOGIN_NEXT_COOKIE = 'tvd_auth_google_next';
-const APP_LOGIN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const GOOGLE_LOGIN_SCOPE = 'openid email profile';
 
 function parseEnvList(value) {
@@ -360,46 +545,6 @@ function googleSessionKey() {
   if (!GOOGLE_CLIENT_SECRET) return null;
   const secret = process.env.AUTH_SESSION_SECRET || GOOGLE_CLIENT_SECRET;
   return crypto.createHash('sha256').update('tvd-google-auth|' + secret).digest();
-}
-
-function signGoogleSession(user) {
-  const key = googleSessionKey();
-  if (!key) return '';
-  const now = Date.now();
-  const payload = {
-    v: 1,
-    sub: String(user.sub || '').slice(0, 128),
-    email: String(user.email || '').slice(0, 254),
-    name: String(user.name || user.email || 'Google user').slice(0, 120),
-    picture: /^https:\/\//i.test(String(user.picture || '')) ? String(user.picture).slice(0, 1000) : '',
-    iat: now,
-    exp: now + APP_LOGIN_TTL_MS,
-  };
-  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', key).update(body).digest('base64url');
-  return body + '.' + sig;
-}
-
-function verifyGoogleSession(value) {
-  const key = googleSessionKey();
-  if (!key || typeof value !== 'string' || value.length > 4096) return null;
-  const dot = value.indexOf('.');
-  if (dot <= 0) return null;
-  const body = value.slice(0, dot);
-  const sig = value.slice(dot + 1);
-  if (!body || !sig) return null;
-  const expected = crypto.createHmac('sha256', key).update(body).digest('base64url');
-  if (!safeEqual(sig, expected)) return null;
-  let payload;
-  try { payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch (e) { return null; }
-  if (!payload || payload.v !== 1 || !payload.email || !payload.exp || payload.exp <= Date.now()) return null;
-  if (!googleEmailAllowed(payload.email)) return null;
-  return payload;
-}
-
-function getGoogleAuthSession(req) {
-  const raw = parseCookies(req)[APP_LOGIN_COOKIE];
-  return raw ? verifyGoogleSession(raw) : null;
 }
 
 function loginRequired() {
@@ -450,14 +595,14 @@ async function completeGoogleAppLogin(req, res) {
       return googleLoginErrorRedirect(res, 'unverified', next);
     }
     if (!googleEmailAllowed(info.email)) return googleLoginErrorRedirect(res, 'not_allowed', next);
-    const session = signGoogleSession({
+    const created = createAuthSession(req, 'google', {
       sub: info.sub,
       email: info.email,
       name: info.name || info.email,
       picture: info.picture,
     });
-    if (!session) return googleLoginErrorRedirect(res, 'failed', next);
-    setGoogleAuthCookie(res, req, session);
+    if (!created || !created.token) return googleLoginErrorRedirect(res, 'failed', next);
+    setAuthSessionCookie(res, req, created.token);
     return res.redirect(302, next);
   } catch (e) {
     return googleLoginErrorRedirect(res, 'failed', next);
@@ -467,14 +612,6 @@ async function completeGoogleAppLogin(req, res) {
 function clearAppLoginFlowCookies(res, req) {
   appendOAuthCookie(res, APP_LOGIN_STATE_COOKIE, '', 0, req);
   appendOAuthCookie(res, APP_LOGIN_NEXT_COOKIE, '', 0, req);
-}
-
-function setGoogleAuthCookie(res, req, token) {
-  appendOAuthCookie(res, APP_LOGIN_COOKIE, token, Math.floor(APP_LOGIN_TTL_MS / 1000), req);
-}
-
-function clearGoogleAuthCookie(res, req) {
-  appendOAuthCookie(res, APP_LOGIN_COOKIE, '', 0, req);
 }
 
 function googleLoginErrorRedirect(res, code, next) {
@@ -541,6 +678,7 @@ function loginPage(next, error) {
       + '<button type="submit">Sign in with token</button></form>'
       + '<p class="hint">Enter the server access token (AUTH_TOKEN).</p>' : '')
     + (!google && !token ? '<p class="hint">No sign-in method is configured on this server.</p>' : '')
+    + '<p class="hint">You stay signed in on this device for ' + AUTH_SESSION_DAYS + ' days. Manage or revoke active sessions from the hub header.</p>'
     + '<p class="safety"><b>Passenger or safely parked use only.</b> Drivers must never watch or interact with video while driving.</p>'
     + '</main></body></html>';
 }
@@ -593,12 +731,13 @@ function authMiddleware(req, res, next) {
   if (mayUseMobileAuthRoute(req) || appLoginFlow(req)) return next();
   if (req.path === '/auth' || req.path === '/auth/'
       || req.path === '/auth/google' || req.path === '/auth/logout') return next();
-  if (isAuthed(req)) return next();
+  if (isAuthed(req, res)) return next();
 
   // One-time ?auth=TOKEN login: set the cookie and strip the token from the URL.
   if (req.method === 'GET' && req.query && typeof req.query.auth === 'string') {
     if (tokenMatches(req.query.auth)) {
-      setAuthCookie(res, req);
+      const created = createAuthSession(req, 'token', null);
+      setAuthSessionCookie(res, req, created.token);
       const u = new URL(req.originalUrl, 'http://localhost');
       u.searchParams.delete('auth');
       const qs = u.searchParams.toString();
@@ -614,7 +753,7 @@ function authMiddleware(req, res, next) {
 
 app.get('/auth', (req, res) => {
   const target = safeNext(req.query.next);
-  if (!loginRequired() || isAuthed(req)) return res.redirect(302, target);
+  if (!loginRequired() || isAuthed(req, res)) return res.redirect(302, target);
   res.type('html').send(loginPage(target, loginErrorMessage(req.query.error)));
 });
 
@@ -626,13 +765,14 @@ app.post('/auth', rateLimitMiddleware(authRateLimit), express.urlencoded({ exten
   if (!tokenMatches(token)) {
     return res.status(401).type('html').send(loginPage(target, 'Incorrect access token'));
   }
-  setAuthCookie(res, req);
+  const created = createAuthSession(req, 'token', null);
+  setAuthSessionCookie(res, req, created.token);
   res.redirect(302, target);
 });
 
 app.get('/auth/google', rateLimitMiddleware(authRateLimit), (req, res) => {
   const next = safeNext(req.query.next);
-  if (isAuthed(req)) return res.redirect(302, next);
+  if (isAuthed(req, res)) return res.redirect(302, next);
   if (!googleLoginConfigured()) return googleLoginErrorRedirect(res, 'unconfigured', next);
   if (!googleLoginEnabled()) return googleLoginErrorRedirect(res, 'disabled', next);
   const state = crypto.randomBytes(24).toString('hex');
@@ -649,15 +789,20 @@ app.get('/auth/google', rateLimitMiddleware(authRateLimit), (req, res) => {
   res.redirect(302, 'https://accounts.google.com/o/oauth2/v2/auth?' + qs.toString());
 });
 
+function revokeSessionsOnLogout(req, res) {
+  loadAuthSessions();
+  const current = req.authSession || getAuthSession(req);
+  if (current && authSessions.delete(current.id)) saveAuthSessions();
+  clearAuthSessionCookie(res, req);
+}
+
 app.get('/auth/logout', (req, res) => {
-  clearGoogleAuthCookie(res, req);
-  if (AUTH_TOKEN) appendOAuthCookie(res, AUTH_COOKIE, '', 0, req);
+  revokeSessionsOnLogout(req, res);
   res.redirect(302, '/auth');
 });
 
 app.post('/auth/logout', (req, res) => {
-  clearGoogleAuthCookie(res, req);
-  if (AUTH_TOKEN) appendOAuthCookie(res, AUTH_COOKIE, '', 0, req);
+  revokeSessionsOnLogout(req, res);
   res.json({ ok: true });
 });
 
@@ -682,13 +827,81 @@ app.get('/api/status', (req, res) => {
 
 // Who is signed in (used by the hub header). Never exposes tokens or secrets.
 app.get('/api/auth/me', (req, res) => {
-  const session = googleLoginEnabled() ? getGoogleAuthSession(req) : null;
+  const session = req.authSession || getAuthSession(req);
   res.set('Cache-Control', 'no-store').json({
     loginRequired: loginRequired(),
     googleLogin: googleLoginEnabled(),
-    method: session ? 'google' : (AUTH_TOKEN ? 'token' : 'open'),
-    user: session ? { email: session.email, name: session.name, picture: session.picture } : null,
+    method: session ? session.method : (AUTH_TOKEN ? 'token' : 'open'),
+    session: session ? {
+      id: session.id,
+      method: session.method,
+      createdAt: new Date(session.createdAt).toISOString(),
+      lastSeenAt: new Date(session.lastSeenAt).toISOString(),
+      expiresAt: new Date(session.expiresAt).toISOString(),
+    } : null,
+    user: session && session.email ? { email: session.email, name: session.name, picture: session.picture } : null,
   });
+});
+
+function publicAuthSession(rec, currentId) {
+  return {
+    id: rec.id,
+    current: !!currentId && rec.id === currentId,
+    method: rec.method,
+    email: rec.email || '',
+    name: rec.name || '',
+    createdAt: new Date(rec.createdAt).toISOString(),
+    lastSeenAt: new Date(rec.lastSeenAt).toISOString(),
+    expiresAt: new Date(rec.expiresAt).toISOString(),
+    ip: rec.ip || '',
+    userAgent: rec.userAgent || '',
+  };
+}
+
+app.get('/api/auth/sessions', function (req, res) {
+  const sessions = loadAuthSessions();
+  const currentId = req.authSession ? req.authSession.id : null;
+  const list = Array.from(sessions.values())
+    .filter(function (rec) { return rec.expiresAt > Date.now(); })
+    .sort(function (a, b) {
+      if (a.id === currentId) return -1;
+      if (b.id === currentId) return 1;
+      return b.lastSeenAt - a.lastSeenAt;
+    })
+    .map(function (rec) { return publicAuthSession(rec, currentId); });
+  res.set('Cache-Control', 'no-store').json({
+    sessions: list,
+    currentSessionId: currentId,
+    ttlDays: AUTH_SESSION_DAYS,
+  });
+});
+
+app.delete('/api/auth/sessions/:id', function (req, res) {
+  const id = String(req.params.id || '');
+  if (!authSessionIdValid(id)) return res.status(400).json({ error: 'Invalid session id' });
+  const sessions = loadAuthSessions();
+  if (!sessions.has(id)) return res.status(404).json({ error: 'Session not found' });
+  const current = !!(req.authSession && req.authSession.id === id);
+  sessions.delete(id);
+  saveAuthSessions();
+  if (current) clearAuthSessionCookie(res, req);
+  res.set('Cache-Control', 'no-store').json({ ok: true, revoked: id, current: current });
+});
+
+app.delete('/api/auth/sessions', function (req, res) {
+  const othersOnly = String(req.query.others || '') === '1';
+  const currentId = req.authSession ? req.authSession.id : null;
+  const sessions = loadAuthSessions();
+  let revoked = 0;
+  Array.from(sessions.keys()).forEach(function (id) {
+    if (othersOnly && id === currentId) return;
+    sessions.delete(id);
+    revoked++;
+  });
+  if (revoked) saveAuthSessions();
+  const currentRevoked = !othersOnly && !!currentId;
+  if (currentRevoked) clearAuthSessionCookie(res, req);
+  res.set('Cache-Control', 'no-store').json({ ok: true, revoked: revoked, current: currentRevoked });
 });
 
 // Serve static assets with no-cache so browsers and any CDN in front

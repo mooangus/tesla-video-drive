@@ -8,6 +8,8 @@ const path = require('node:path');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-google-login-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
+process.env.AUTH_SESSIONS_STORE = path.join(tmp, 'auth-sessions.json');
+process.env.AUTH_SESSION_DAYS = '90';
 process.env.GOOGLE_CLIENT_ID = 'login-client-id';
 process.env.GOOGLE_CLIENT_SECRET = 'login-client-secret';
 process.env.YOUTUBE_REDIRECT_URI = 'http://localhost:8742/api/youtube/callback';
@@ -123,10 +125,10 @@ test('allowed Google accounts sign in and receive a signed session cookie', asyn
   const cb = await callback(start, 'good');
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.get('location'), '/youtube/');
-  const sessionCookie = cookieHeader(cb, ['tvd_auth_google']);
-  assert.match(sessionCookie, /^tvd_auth_google=/);
+  const sessionCookie = cookieHeader(cb, ['tvd_auth_session']);
+  assert.match(sessionCookie, /^tvd_auth_session=/);
   const set = setCookies(cb).join('\n');
-  assert.match(set, /tvd_auth_google=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=2592000/);
+  assert.match(set, /tvd_auth_session=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=7776000/);
   assert.match(set, /tvd_auth_google_state=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
   assert.ok(tokenCalls.some(function (c) { return c.code === 'good' && c.redirect === 'http://localhost:8742/api/youtube/callback' && c.clientId === 'login-client-id'; }));
 
@@ -149,7 +151,7 @@ test('allowed Google accounts sign in and receive a signed session cookie', asyn
   const cb2 = await callback(start2, 'domain');
   assert.equal(cb2.status, 302);
   assert.equal(cb2.headers.get('location'), '/');
-  assert.match(cookieHeader(cb2, ['tvd_auth_google']), /^tvd_auth_google=/);
+  assert.match(cookieHeader(cb2, ['tvd_auth_session']), /^tvd_auth_session=/);
 });
 
 test('login rejects disallowed, unverified, cancelled and forged callbacks', async () => {
@@ -157,12 +159,12 @@ test('login rejects disallowed, unverified, cancelled and forged callbacks', asy
   let cb = await callback(start, 'other');
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.get('location'), '/auth?error=not_allowed');
-  assert.equal(cookieHeader(cb, ['tvd_auth_google']), '');
+  assert.equal(cookieHeader(cb, ['tvd_auth_session']), '');
 
   start = await startGoogle('/');
   cb = await callback(start, 'unverified');
   assert.equal(cb.headers.get('location'), '/auth?error=unverified');
-  assert.equal(cookieHeader(cb, ['tvd_auth_google']), '');
+  assert.equal(cookieHeader(cb, ['tvd_auth_session']), '');
 
   start = await startGoogle('/');
   cb = await fetch(base + '/api/youtube/callback?error=access_denied&state=' + encodeURIComponent(start.state), {
@@ -170,21 +172,21 @@ test('login rejects disallowed, unverified, cancelled and forged callbacks', asy
   });
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.get('location'), '/auth?error=access_denied');
-  assert.equal(cookieHeader(cb, ['tvd_auth_google']), '');
+  assert.equal(cookieHeader(cb, ['tvd_auth_session']), '');
 
   start = await startGoogle('/');
   cb = await callback(start, 'good', 'f'.repeat(48));
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.get('location'), '/auth?error=expired');
-  assert.equal(cookieHeader(cb, ['tvd_auth_google']), '');
+  assert.equal(cookieHeader(cb, ['tvd_auth_session']), '');
 
   start = await startGoogle('/');
   cb = await callback(start, 'bad');
   assert.equal(cb.headers.get('location'), '/auth?error=failed');
-  assert.equal(cookieHeader(cb, ['tvd_auth_google']), '');
+  assert.equal(cookieHeader(cb, ['tvd_auth_session']), '');
 
   // Tampered or forged cookies never authenticate.
-  for (const forged of ['tvd_auth_google=abc.def', 'tvd_auth_google=' + 'a'.repeat(40) + '.' + 'b'.repeat(43)]) {
+  for (const forged of ['tvd_auth_session=abc.def', 'tvd_auth_session=' + 'a'.repeat(24) + '.' + 'b'.repeat(43), 'tvd_auth_google=' + 'a'.repeat(24) + '.' + 'b'.repeat(43)]) {
     const r = await fetch(base + '/api/status', { headers: { Cookie: forged } });
     assert.equal(r.status, 401, 'forged cookie must not authenticate: ' + forged.slice(0, 30));
   }
@@ -194,7 +196,7 @@ test('next targets stay on the same origin and logout clears the cookie', async 
   let start = await startGoogle('//evil.example/phish');
   let cb = await callback(start, 'good');
   assert.equal(cb.headers.get('location'), '/');
-  let session = cookieHeader(cb, ['tvd_auth_google']);
+  let session = cookieHeader(cb, ['tvd_auth_session']);
   assert.ok(session);
 
   // Even if the next cookie were tampered with, the redirect stays local.
@@ -205,12 +207,80 @@ test('next targets stay on the same origin and logout clears the cookie', async 
   });
   assert.equal(cb.status, 302);
   assert.equal(cb.headers.get('location'), '/');
-  session = cookieHeader(cb, ['tvd_auth_google']);
+  session = cookieHeader(cb, ['tvd_auth_session']);
 
   const out = await fetch(base + '/auth/logout', { redirect: 'manual', headers: { Cookie: session } });
   assert.equal(out.status, 302);
   assert.equal(out.headers.get('location'), '/auth');
-  assert.match(setCookies(out).join('\n'), /tvd_auth_google=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
-  const after = await fetch(base + '/', { headers: { Cookie: cookieHeader(out, ['tvd_auth_google']) || 'x=y' } });
+  assert.match(setCookies(out).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  const after = await fetch(base + '/', { headers: { Cookie: cookieHeader(out, ['tvd_auth_session']) || 'x=y' } });
   assert.equal(after.status, 401);
+  // Logout revokes the session on the server, not just in the browser.
+  const replay = await fetch(base + '/', { headers: { Cookie: session } });
+  assert.equal(replay.status, 401, 'a logged-out session cookie must no longer authenticate');
+});
+
+
+test('Google sessions are long-lived, listed, and revocable server-side', async () => {
+  const start1 = await startGoogle('/');
+  const cb1 = await callback(start1, 'good');
+  const cookie1 = cookieHeader(cb1, ['tvd_auth_session']);
+  const start2 = await startGoogle('/');
+  const cb2 = await callback(start2, 'domain');
+  const cookie2 = cookieHeader(cb2, ['tvd_auth_session']);
+  assert.ok(cookie1 && cookie2);
+
+  const me1 = await (await fetch(base + '/api/auth/me', { headers: { Cookie: cookie1 } })).json();
+  const me2 = await (await fetch(base + '/api/auth/me', { headers: { Cookie: cookie2 } })).json();
+  assert.ok(me1.session && me1.session.id);
+  assert.ok(me2.session && me2.session.id);
+  const created = new Date(me1.session.createdAt).getTime();
+  const expires = new Date(me1.session.expiresAt).getTime();
+  assert.equal(Math.round((expires - created) / (24 * 60 * 60 * 1000)), 90);
+
+  // Store file is private and only contains hashed session secrets.
+  const rawStore = fs.readFileSync(process.env.AUTH_SESSIONS_STORE, 'utf8');
+  assert.equal(fs.statSync(process.env.AUTH_SESSIONS_STORE).mode & 0o777, 0o600);
+  assert.ok(!rawStore.includes(cookie1.split('=')[1]), 'raw session token must not be stored');
+  assert.ok(!rawStore.includes(cookie2.split('=')[1]), 'raw session token must not be stored');
+  assert.match(rawStore, /"tokenHash": "[a-f0-9]{64}"/);
+  assert.ok(!rawStore.includes('login-client-secret'));
+
+  const listRes = await fetch(base + '/api/auth/sessions', { headers: { Cookie: cookie1 } });
+  assert.equal(listRes.status, 200);
+  const listRaw = await listRes.text();
+  assert.ok(!listRaw.includes(cookie1.split('=')[1]));
+  const list = JSON.parse(listRaw);
+  assert.equal(list.ttlDays, 90);
+  assert.equal(list.currentSessionId, me1.session.id);
+  const current = list.sessions.find(function (x) { return x.id === me1.session.id; });
+  const other = list.sessions.find(function (x) { return x.id === me2.session.id; });
+  assert.equal(current.current, true);
+  assert.equal(current.email, 'allowed@example.com');
+  assert.equal(other.current, false);
+  assert.equal(other.email, 'someone@example.org');
+
+  // Revoke the second session: its cookie stops working immediately.
+  let r = await fetch(base + '/api/auth/sessions/' + me2.session.id, { method: 'DELETE', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 200);
+  assert.deepEqual(await r.json(), { ok: true, revoked: me2.session.id, current: false });
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie2 } })).status, 401);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 200);
+
+  // Revoking an unknown/invalid session id is rejected.
+  r = await fetch(base + '/api/auth/sessions/not-an-id', { method: 'DELETE', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 400);
+  r = await fetch(base + '/api/auth/sessions/' + 'f'.repeat(24), { method: 'DELETE', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 404);
+
+  // Revoke all sessions (including the current one) and clear the cookie.
+  r = await fetch(base + '/api/auth/sessions', { method: 'DELETE', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 200);
+  const all = await r.json();
+  assert.equal(all.ok, true);
+  assert.equal(all.current, true);
+  assert.ok(all.revoked >= 1);
+  assert.match(setCookies(r).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 401);
+  assert.equal((await fetch(base + '/api/auth/sessions')).status, 401);
 });

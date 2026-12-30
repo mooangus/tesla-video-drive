@@ -9,6 +9,8 @@ const WebSocket = require('ws');
 const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-auth-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
 process.env.IPTV_SETTINGS_STORE = path.join(probes, 'iptv-settings.json');
+process.env.AUTH_SESSIONS_STORE = path.join(probes, 'auth-sessions.json');
+process.env.AUTH_SESSION_DAYS = '90';
 process.env.AUTH_TOKEN = 's3cret-token';
 process.env.GOOGLE_ALLOWED_EMAILS = '';
 process.env.GOOGLE_ALLOWED_DOMAINS = '';
@@ -98,6 +100,8 @@ test('unauthenticated API and pages are blocked', async () => {
   assert.equal(r.status, 401);
   r = await fetch(base + '/api/iptv/settings', { method: 'DELETE' });
   assert.equal(r.status, 401);
+  r = await fetch(base + '/api/auth/sessions');
+  assert.equal(r.status, 401);
 });
 
 test('login form rejects wrong token and accepts the right one', async () => {
@@ -112,6 +116,7 @@ test('login form rejects wrong token and accepts the right one', async () => {
   const setCookie = r.headers.get('set-cookie');
   assert.match(setCookie, /HttpOnly/);
   assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /Max-Age=7776000/, 'app login should last 90 days');
   const cookie = extractCookie(setCookie);
 
   r = await fetch(base + '/', { headers: { Cookie: cookie } });
@@ -211,4 +216,67 @@ test('probe report requires auth when AUTH_TOKEN is set', async () => {
   });
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { ok: true });
+});
+
+
+test('token sessions are long-lived, listed, revocable and logout revokes server-side', async () => {
+  const r1 = await login('s3cret-token');
+  const cookie1 = extractCookie(r1.headers.get('set-cookie'));
+  const r2 = await login('s3cret-token');
+  const cookie2 = extractCookie(r2.headers.get('set-cookie'));
+
+  const me = await (await fetch(base + '/api/auth/me', { headers: { Cookie: cookie1 } })).json();
+  assert.equal(me.method, 'token');
+  assert.equal(me.loginRequired, true);
+  assert.equal(me.user, null);
+  assert.ok(me.session && me.session.id);
+  assert.equal(me.session.method, 'token');
+  const days = Math.round((new Date(me.session.expiresAt).getTime() - new Date(me.session.createdAt).getTime()) / (24 * 60 * 60 * 1000));
+  assert.equal(days, 90);
+
+  // Store is private and holds hashes, not usable cookie secrets.
+  const rawStore = fs.readFileSync(process.env.AUTH_SESSIONS_STORE, 'utf8');
+  assert.equal(fs.statSync(process.env.AUTH_SESSIONS_STORE).mode & 0o777, 0o600);
+  assert.ok(!rawStore.includes(cookie1.split('=')[1]));
+  assert.ok(!rawStore.includes(cookie2.split('=')[1]));
+  assert.ok(!rawStore.includes('s3cret-token'));
+
+  let list = await (await fetch(base + '/api/auth/sessions', { headers: { Cookie: cookie1 } })).json();
+  assert.equal(list.ttlDays, 90);
+  assert.equal(list.currentSessionId, me.session.id);
+  assert.ok(list.sessions.some(function (x) { return x.id === me.session.id && x.current; }));
+  assert.ok(list.sessions.some(function (x) { return x.current === false; }));
+
+  // Revoke all other sessions, keeping the current one signed in.
+  let r = await fetch(base + '/api/auth/sessions?others=1', { method: 'DELETE', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 200);
+  let body = await r.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.current, false);
+  assert.ok(body.revoked >= 1);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie2 } })).status, 401);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 200);
+
+  // Logout removes the session from the server, so replaying the cookie fails.
+  r = await fetch(base + '/auth/logout', { redirect: 'manual', headers: { Cookie: cookie1 } });
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get('location'), '/auth');
+  assert.match(r.headers.get('set-cookie'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 401);
+});
+
+test('sign out everywhere revokes every active session', async () => {
+  const c1 = extractCookie((await login('s3cret-token')).headers.get('set-cookie'));
+  const c2 = extractCookie((await login('s3cret-token')).headers.get('set-cookie'));
+  assert.equal((await fetch(base + '/api/status', { headers: { Cookie: c1 } })).status, 200);
+  assert.equal((await fetch(base + '/api/status', { headers: { Cookie: c2 } })).status, 200);
+  const r = await fetch(base + '/api/auth/sessions', { method: 'DELETE', headers: { Cookie: c1 } });
+  assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.current, true);
+  assert.ok(body.revoked >= 2);
+  assert.match(r.headers.get('set-cookie'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.equal((await fetch(base + '/api/status', { headers: { Cookie: c1 } })).status, 401);
+  assert.equal((await fetch(base + '/api/status', { headers: { Cookie: c2 } })).status, 401);
 });

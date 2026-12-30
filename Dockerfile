@@ -55,7 +55,8 @@ ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     YOUTUBE_OAUTH_STORE=/app/data/youtube-oauth.json \
     STREMIO_ADDONS_STORE=/app/data/stremio-addons.json \
-    IPTV_SETTINGS_STORE=/app/data/iptv-settings.json
+    IPTV_SETTINGS_STORE=/app/data/iptv-settings.json \
+    AUTH_SESSIONS_STORE=/app/data/auth-sessions.json
 
 EXPOSE 8742
 

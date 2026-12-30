@@ -30,8 +30,31 @@ a{color:inherit;text-decoration:none}
 .who .avatar{width:28px;height:28px;border-radius:50%;flex:none;border:1px solid var(--line2);display:flex;align-items:center;justify-content:center;background:var(--grad);color:#fff;font-size:12px;font-weight:800;overflow:hidden}
 .who .avatar img{display:block;width:100%;height:100%;object-fit:cover;border-radius:50%}
 .who span{max-width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.who a{color:#b9a6ff;font-weight:700;white-space:nowrap}
+.who a,.who .linkbtn{color:#b9a6ff;font-weight:700;white-space:nowrap}
+.who .linkbtn{background:none;border:none;padding:0;font:inherit;font-weight:700;cursor:pointer}
 @media (max-width:720px){.who span{display:none}}
+
+/* sessions dialog */
+.sess-backdrop{position:fixed;inset:0;z-index:200;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.76)}
+.sess-dialog{position:relative;width:min(540px,100%);max-height:calc(100dvh - 36px);overflow:auto;background:var(--card);border:1px solid var(--line2);border-radius:20px;padding:24px 22px 20px;box-shadow:0 24px 70px #000b}
+.sess-dialog h2{font-size:20px;margin:0 34px 6px 0;letter-spacing:-.2px}
+.sess-dialog .sess-sub{margin:0 0 16px;color:var(--dim);font-size:13px;line-height:1.5}
+.sess-close{position:absolute;right:12px;top:12px;width:38px;height:38px;border:none;border-radius:50%;background:var(--card2);color:var(--text);font-size:22px;line-height:1;cursor:pointer}
+.sess-list{display:grid;gap:10px;margin:0 0 16px}
+.sess-item{display:flex;align-items:flex-start;gap:12px;padding:12px 13px;border:1px solid var(--line);border-radius:14px;background:var(--bg2)}
+.sess-info{flex:1;min-width:0}
+.sess-title{font-size:13.5px;font-weight:700;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sess-badge{font-size:10px;font-weight:800;letter-spacing:.5px;text-transform:uppercase;padding:3px 7px;border-radius:999px;background:#2b2152;color:#cdb8ff}
+.sess-meta{margin-top:5px;font-size:11.5px;color:var(--dim);line-height:1.5;word-break:break-word}
+.sess-meta .sess-ua{color:var(--faint)}
+.sess-revoke{flex:none;height:34px;padding:0 12px;border-radius:17px;border:1px solid #5a2a33;background:#2a1218;color:#f0b4bf;font-size:12px;font-weight:700;cursor:pointer}
+.sess-revoke:active{background:#3a1820}
+.sess-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.sess-actions .danger-link{color:#f0b4bf;font-size:12.5px;font-weight:700;background:none;border:none;padding:8px 2px;cursor:pointer}
+.sess-actions .spacer{flex:1}
+.sess-msg{font-size:12.5px;color:#f0b4bf;margin:0 0 10px;min-height:0}
+.sess-empty{color:var(--dim);font-size:13px;padding:14px;text-align:center;border:1px dashed var(--line2);border-radius:14px}
+@media (max-width:520px){.sess-dialog{padding:20px 16px 16px}.sess-actions .spacer{display:none}}
 
 /* hero */
 .hero{position:relative;padding:72px 0 58px;text-align:center;overflow:hidden;border-bottom:1px solid var(--line)}
@@ -325,33 +348,153 @@ a{color:inherit;text-decoration:none}
 (function () {
   'use strict';
   function $(id) { return document.getElementById(id); }
-  // Account chip: shown only when signed in (Google account or access token).
+  // Account chip: shown only when signed in with a revocable app session.
   fetch('/api/auth/me', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (d) {
-    if (!d || !d.loginRequired || !d.user) return;
+    if (!d || !d.loginRequired || !d.session) return;
     var who = $('who');
     who.replaceChildren();
-    var label = d.user.name || d.user.email || 'Signed in';
+    var user = d.user || {};
+    var label = user.name || user.email || (d.method === 'token' ? 'Access token' : 'Signed in');
     // Initial-letter avatar is always shown first, so a blocked/failed Google
     // profile photo can never leave a broken-image icon in the header.
     var av = document.createElement('span');
     av.className = 'avatar';
     av.textContent = (label.trim().charAt(0) || 'U').toUpperCase();
     who.appendChild(av);
-    if (d.user.picture) {
+    if (user.picture) {
       var img = document.createElement('img');
       img.alt = ''; img.referrerPolicy = 'no-referrer';
       img.onload = function () { av.replaceChildren(img); };
       img.onerror = function () { img.remove(); };
-      img.src = d.user.picture;
+      img.src = user.picture;
     }
     var name = document.createElement('span');
     name.textContent = label;
     who.appendChild(name);
+    var sessionsBtn = document.createElement('button');
+    sessionsBtn.type = 'button';
+    sessionsBtn.className = 'linkbtn';
+    sessionsBtn.textContent = 'Sessions';
+    sessionsBtn.onclick = openSessionsDialog;
+    who.appendChild(sessionsBtn);
     var out = document.createElement('a');
     out.href = '/auth/logout'; out.textContent = 'Sign out';
     who.appendChild(out);
     who.hidden = false;
   }).catch(function () {});
+
+  function fmtSessionTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  }
+  function sessionDeviceLabel(ua) {
+    ua = String(ua || '');
+    var browser = /Tesla/i.test(ua) ? 'Tesla browser' : /Edg\//i.test(ua) ? 'Edge' : /Chrome\//i.test(ua) ? 'Chrome' : /Firefox\//i.test(ua) ? 'Firefox' : /Safari\//i.test(ua) ? 'Safari' : 'Browser';
+    var os = /Tesla/i.test(ua) ? '' : /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iOS' : /Windows/i.test(ua) ? 'Windows' : /Mac OS X/i.test(ua) ? 'macOS' : /Linux/i.test(ua) ? 'Linux' : '';
+    return os ? browser + ' on ' + os : browser;
+  }
+  function openSessionsDialog() {
+    var existing = document.getElementById('sessBackdrop');
+    if (existing) existing.remove();
+    var backdrop = document.createElement('div');
+    backdrop.id = 'sessBackdrop';
+    backdrop.className = 'sess-backdrop';
+    var dialog = document.createElement('section');
+    dialog.className = 'sess-dialog';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'sessTitle');
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button'; closeBtn.className = 'sess-close'; closeBtn.setAttribute('aria-label', 'Close sessions'); closeBtn.textContent = '\u00d7';
+    var title = document.createElement('h2'); title.id = 'sessTitle'; title.textContent = 'Active sessions';
+    var sub = document.createElement('p'); sub.className = 'sess-sub'; sub.textContent = 'Signed-in devices stay connected for 90 days (renewed while in use). Revoke any device you no longer trust; it is signed out immediately.';
+    var msg = document.createElement('p'); msg.className = 'sess-msg';
+    var list = document.createElement('div'); list.className = 'sess-list';
+    var actions = document.createElement('div'); actions.className = 'sess-actions';
+    var revokeOthers = document.createElement('button');
+    revokeOthers.type = 'button'; revokeOthers.className = 'sess-revoke'; revokeOthers.textContent = 'Revoke other sessions';
+    var everywhere = document.createElement('button');
+    everywhere.type = 'button'; everywhere.className = 'danger-link'; everywhere.textContent = 'Sign out everywhere';
+    var spacer = document.createElement('span'); spacer.className = 'spacer';
+    var done = document.createElement('button');
+    done.type = 'button'; done.className = 'pillbtn'; done.textContent = 'Close';
+    actions.appendChild(revokeOthers); actions.appendChild(everywhere); actions.appendChild(spacer); actions.appendChild(done);
+    dialog.appendChild(closeBtn); dialog.appendChild(title); dialog.appendChild(sub); dialog.appendChild(msg); dialog.appendChild(list); dialog.appendChild(actions);
+    backdrop.appendChild(dialog); document.body.appendChild(backdrop);
+    function close() { document.removeEventListener('keydown', onKey); backdrop.remove(); }
+    function onKey(e) { if (e.key === 'Escape') close(); }
+    closeBtn.onclick = close; done.onclick = close;
+    backdrop.addEventListener('click', function (e) { if (e.target === backdrop) close(); });
+    document.addEventListener('keydown', onKey);
+    function load() {
+      msg.textContent = '';
+      list.replaceChildren();
+      fetch('/api/auth/sessions', { cache: 'no-store' }).then(function (r) {
+        if (r.status === 401) { window.location.reload(); throw new Error('Session expired'); }
+        return r.json().then(function (d) { if (!r.ok) throw new Error(d.error || 'Could not load sessions'); return d; });
+      }).then(function (data) {
+        var sessions = data.sessions || [];
+        sub.textContent = 'Signed-in devices stay connected for ' + (data.ttlDays || 90) + ' days (renewed while in use). Revoke any device you no longer trust; it is signed out immediately.';
+        if (!sessions.length) {
+          var empty = document.createElement('div'); empty.className = 'sess-empty'; empty.textContent = 'No active sessions found.'; list.appendChild(empty);
+        }
+        sessions.forEach(function (sess) {
+          var item = document.createElement('div'); item.className = 'sess-item';
+          var info = document.createElement('div'); info.className = 'sess-info';
+          var st = document.createElement('div'); st.className = 'sess-title';
+          var who = sess.method === 'google' ? (sess.name || sess.email || 'Google account') : 'Server access token';
+          var label = document.createTextNode(sessionDeviceLabel(sess.userAgent) + ' \u00b7 ' + who);
+          st.appendChild(label);
+          if (sess.current) {
+            var badge = document.createElement('span'); badge.className = 'sess-badge'; badge.textContent = 'This device'; st.appendChild(badge);
+          }
+          info.appendChild(st);
+          var meta = document.createElement('div'); meta.className = 'sess-meta';
+          if (sess.method === 'google' && sess.email) meta.appendChild(document.createTextNode(sess.email + ' \u00b7 '));
+          meta.appendChild(document.createTextNode('Last active ' + fmtSessionTime(sess.lastSeenAt) + ' \u00b7 Expires ' + fmtSessionTime(sess.expiresAt)));
+          if (sess.ip) meta.appendChild(document.createTextNode(' \u00b7 ' + sess.ip));
+          var ua = document.createElement('div'); ua.className = 'sess-ua'; ua.textContent = sess.userAgent || '';
+          meta.appendChild(ua);
+          info.appendChild(meta);
+          item.appendChild(info);
+          if (!sess.current) {
+            var rev = document.createElement('button');
+            rev.type = 'button'; rev.className = 'sess-revoke'; rev.textContent = 'Revoke';
+            rev.onclick = function () {
+              rev.disabled = true;
+              fetch('/api/auth/sessions/' + encodeURIComponent(sess.id), { method: 'DELETE' }).then(function (r) {
+                return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || 'Could not revoke session'); return d; });
+              }).then(function () { load(); }).catch(function (e) { msg.textContent = e.message; rev.disabled = false; });
+            };
+            item.appendChild(rev);
+          }
+          list.appendChild(item);
+        });
+        revokeOthers.disabled = sessions.filter(function (x) { return !x.current; }).length === 0;
+      }).catch(function (e) { msg.textContent = e.message; });
+    }
+    revokeOthers.onclick = function () {
+      if (!window.confirm('Sign out every other device? They will need to sign in again.')) return;
+      revokeOthers.disabled = true;
+      fetch('/api/auth/sessions?others=1', { method: 'DELETE' }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || 'Could not revoke sessions'); return d; });
+      }).then(function (d) {
+        msg.textContent = d.revoked ? ('Revoked ' + d.revoked + ' other session' + (d.revoked === 1 ? '' : 's') + '.') : 'No other sessions to revoke.';
+        load();
+      }).catch(function (e) { msg.textContent = e.message; revokeOthers.disabled = false; });
+    };
+    everywhere.onclick = function () {
+      if (!window.confirm('Sign out every device, including this one?')) return;
+      everywhere.disabled = true;
+      fetch('/api/auth/sessions', { method: 'DELETE' }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || 'Could not revoke sessions'); return d; });
+      }).then(function () { window.location.href = '/auth'; }).catch(function (e) { msg.textContent = e.message; everywhere.disabled = false; });
+    };
+    load();
+    closeBtn.focus();
+  }
   var names = { youtube: 'YouTube', twitch: 'Twitch', iptv: 'Live TV', stremio: 'Stremio' };
   function fmtDur(s) {
     if (s == null) return '';

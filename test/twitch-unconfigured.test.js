@@ -8,6 +8,7 @@ const path = require('node:path');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-twitch-unconf-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
+process.env.AUTH_SESSIONS_STORE = path.join(tmp, 'auth-sessions.json');
 process.env.TWITCH_CLIENT_ID = '';
 process.env.TWITCH_CLIENT_SECRET = '';
 delete process.env.TWITCH_REDIRECT_URI;

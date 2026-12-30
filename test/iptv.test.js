@@ -32,6 +32,7 @@ fs.chmodSync(fakeFfprobe, 0o755);
 
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
+process.env.AUTH_SESSIONS_STORE = path.join(tmp, 'auth-sessions.json');
 process.env.IPTV_BASE_URL = 'http://provider.test:8080';
 process.env.IPTV_STREAM_BASE_URL = 'http://streams.provider.test:8090';
 process.env.IPTV_USERNAME = 'test-user';

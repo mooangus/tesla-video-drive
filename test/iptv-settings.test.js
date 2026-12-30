@@ -9,6 +9,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-iptv-settings-'));
 const storePath = path.join(tmp, 'iptv-settings.json');
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 process.env.IPTV_SETTINGS_STORE = storePath;
+process.env.AUTH_SESSIONS_STORE = path.join(tmp, 'auth-sessions.json');
 process.env.IPTV_M3U_STORE = path.join(tmp, 'iptv-m3u.json');
 // Blank (do not delete) so the repo's .env cannot seed IPTV settings.
 process.env.IPTV_BASE_URL = '';

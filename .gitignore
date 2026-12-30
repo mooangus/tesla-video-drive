@@ -12,3 +12,5 @@ iptv-m3u.json.*
 .ui-preview/
 iptv-settings.json
 iptv-settings.json.*
+auth-sessions.json
+auth-sessions.json.*
