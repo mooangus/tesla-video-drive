@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-remote-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
+process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
 delete process.env.AUTH_TOKEN;
 // Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
 process.env.GOOGLE_ALLOWED_EMAILS = '';

@@ -8,6 +8,7 @@ const WebSocket = require('ws');
 
 const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-auth-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
+process.env.IPTV_SETTINGS_STORE = path.join(probes, 'iptv-settings.json');
 process.env.AUTH_TOKEN = 's3cret-token';
 process.env.GOOGLE_ALLOWED_EMAILS = '';
 process.env.GOOGLE_ALLOWED_DOMAINS = '';
@@ -85,6 +86,17 @@ test('unauthenticated API and pages are blocked', async () => {
   assert.match(html, /AUTH_TOKEN/);
 
   r = await fetch(base + '/youtube/');
+  assert.equal(r.status, 401);
+
+  r = await fetch(base + '/api/iptv/settings');
+  assert.equal(r.status, 401);
+  r = await fetch(base + '/api/iptv/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ baseUrl: 'http://provider.test', username: 'u', password: 'p' }),
+  });
+  assert.equal(r.status, 401);
+  r = await fetch(base + '/api/iptv/settings', { method: 'DELETE' });
   assert.equal(r.status, 401);
 });
 

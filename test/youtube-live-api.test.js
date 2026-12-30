@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-youtube-live-api-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
+process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
 process.env.YOUTUBE_API_KEY = 'test-youtube-api-key';
 delete process.env.AUTH_TOKEN;
 // Blank (do not delete) so a developer's .env cannot enable Google app login in tests.

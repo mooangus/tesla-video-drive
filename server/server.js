@@ -98,20 +98,26 @@ const mobileAuthStates = new Map();
 const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || '';
 const YOUTUBE_REGION = process.env.YOUTUBE_REGION || 'US';
 
-// Xtream-compatible IPTV provider credentials stay server-side. The stream
-// host can be overridden when the provider uses a separate CDN hostname.
-const IPTV_BASE_URL = process.env.IPTV_BASE_URL || '';
-const IPTV_STREAM_BASE_URL = process.env.IPTV_STREAM_BASE_URL || '';
-const IPTV_USERNAME = process.env.IPTV_USERNAME || '';
-const IPTV_PASSWORD = process.env.IPTV_PASSWORD || '';
+// IPTV provider settings live in the web app (IPTV -> IPTV settings) and are
+// persisted server-side in a 0600 JSON file. Legacy environment variables are
+// migrated into that file once, on first boot, and are not read afterwards.
 // Some providers publish epg_channel_id values but their get_short_epg API
-// returns no data. For those channels the guide falls back to a public
-// XMLTV file; "{cc}" is replaced by the channel's country code (uk, us, ...).
-const IPTV_EPG_URL_TEMPLATE = (process.env.IPTV_EPG_URL_TEMPLATE || 'https://iptv-epg.org/files/epg-{cc}.xml.gz').trim();
-// Free public channels (iptv-org) used when no Xtream provider is configured
-// or the subscription has expired. The playlist is fetched and parsed
-// server-side only; clients reference channels by opaque ids.
-const IPTV_PUBLIC_URL = (process.env.IPTV_PUBLIC_PLAYLIST_URL || 'https://iptv-org.github.io/iptv/index.m3u').trim();
+// returns no data; for those channels the guide falls back to a public XMLTV
+// file ("{cc}" is replaced by the channel's country code). Free public
+// channels (iptv-org) are used when no provider is configured or it expires.
+const IPTV_DEFAULT_EPG_URL_TEMPLATE = 'https://iptv-epg.org/files/epg-{cc}.xml.gz';
+const IPTV_DEFAULT_PUBLIC_PLAYLIST_URL = 'https://iptv-org.github.io/iptv/index.m3u';
+const iptvSettingsFile = process.env.IPTV_SETTINGS_STORE || path.join(__dirname, '..', 'iptv-settings.json');
+const IPTV_ENV_SEED = {
+  provider: {
+    baseUrl: String(process.env.IPTV_BASE_URL || '').trim(),
+    streamBaseUrl: String(process.env.IPTV_STREAM_BASE_URL || '').trim(),
+    username: String(process.env.IPTV_USERNAME || '').trim(),
+    password: String(process.env.IPTV_PASSWORD || ''),
+  },
+  epgUrlTemplate: String(process.env.IPTV_EPG_URL_TEMPLATE || '').trim(),
+  publicPlaylistUrl: String(process.env.IPTV_PUBLIC_PLAYLIST_URL || '').trim(),
+};
 const IPTV_EPG_CACHE_MS = 6 * 60 * 60 * 1000;
 const iptvMediaSessions = new Map();
 const iptvXmltvCache = new Map();
@@ -2521,26 +2527,162 @@ app.get('/api/twitch/following', async function (req, res) {
 // IPTV: Xtream-compatible provider catalog, EPG and playback grants
 // Provider credentials and full stream URLs stay on the server.
 // ============================================================
-function iptvConfig() {
-  if (!IPTV_BASE_URL || !IPTV_USERNAME || !IPTV_PASSWORD) return null;
+// ---------- IPTV settings store (web app configuration) ----------
+let iptvStoreLoaded = false;
+let iptvStore = null;
+
+function iptvDefaultStore() {
+  return { version: 1, provider: null, epgUrlTemplate: '', publicPlaylistUrl: '', updatedAt: null };
+}
+
+function iptvHasControlChars(value) {
+  const s = String(value || '');
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function iptvBadRequest(message) {
+  const err = new Error(message);
+  err.httpStatus = 400;
+  return err;
+}
+
+// Validates and normalizes a URL typed into IPTV settings. Provider, stream,
+// public playlist and guide URLs must be public http(s) endpoints (no
+// localhost/private hosts, no embedded credentials) to avoid SSRF.
+function iptvCleanSettingUrl(raw, label) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (!s) return '';
+  if (s.length > 2048) throw iptvBadRequest(label + ' is too long');
+  if (iptvHasControlChars(s)) throw iptvBadRequest(label + ' contains invalid characters');
+  if (!isSafeRemoteUrl(s, { maxLength: 2048 })) {
+    throw iptvBadRequest(label + ' must be a public http(s) URL without embedded credentials');
+  }
+  return s;
+}
+
+function iptvSanitizeProvider(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   try {
-    const api = new URL(IPTV_BASE_URL);
+    const baseUrl = iptvCleanSettingUrl(raw.baseUrl, 'Provider URL');
+    const streamBaseUrl = iptvCleanSettingUrl(raw.streamBaseUrl, 'Stream base URL');
+    const username = String(raw.username == null ? '' : raw.username).trim();
+    const password = typeof raw.password === 'string' ? raw.password : '';
+    if (!baseUrl || !username || !password) return null;
+    if (username.length > 200 || iptvHasControlChars(username)) return null;
+    if (password.length > 500 || iptvHasControlChars(password)) return null;
+    return { baseUrl: baseUrl, streamBaseUrl: streamBaseUrl, username: username, password: password };
+  } catch (e) {
+    return null;
+  }
+}
+
+function iptvSanitizeStore(raw) {
+  const out = iptvDefaultStore();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  out.provider = iptvSanitizeProvider(raw.provider);
+  try { out.epgUrlTemplate = iptvCleanSettingUrl(raw.epgUrlTemplate, 'EPG guide URL template'); } catch (e) { out.epgUrlTemplate = ''; }
+  try { out.publicPlaylistUrl = iptvCleanSettingUrl(raw.publicPlaylistUrl, 'Public playlist URL'); } catch (e) { out.publicPlaylistUrl = ''; }
+  out.updatedAt = typeof raw.updatedAt === 'string' ? raw.updatedAt.slice(0, 40) : null;
+  return out;
+}
+
+function iptvWriteStore(store) {
+  fs.mkdirSync(path.dirname(iptvSettingsFile), { recursive: true });
+  const tmp = iptvSettingsFile + '.' + process.pid + '.' + Date.now() + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+  fs.renameSync(tmp, iptvSettingsFile);
+  try { fs.chmodSync(iptvSettingsFile, 0o600); } catch (e) {}
+}
+
+function iptvLoadStore() {
+  if (iptvStoreLoaded) return iptvStore;
+  iptvStoreLoaded = true;
+  let parsed;
+  try { parsed = JSON.parse(fs.readFileSync(iptvSettingsFile, 'utf8')); } catch (e) { parsed = null; }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    iptvStore = iptvSanitizeStore(parsed);
+    return iptvStore;
+  }
+  // One-time migration of legacy IPTV_* environment settings into the app
+  // store. A store file is written even when nothing is configured, so
+  // clearing the provider later never re-imports stale environment values.
+  const seeded = iptvSanitizeStore(IPTV_ENV_SEED);
+  if (seeded.provider || seeded.epgUrlTemplate || seeded.publicPlaylistUrl) {
+    seeded.updatedAt = new Date().toISOString();
+    try { iptvWriteStore(seeded); } catch (e) { console.error('Failed to migrate IPTV environment settings:', e.message); }
+    iptvStore = seeded;
+  } else {
+    iptvStore = iptvDefaultStore();
+  }
+  return iptvStore;
+}
+
+function iptvEffectiveConfig(store) {
+  const p = store && store.provider;
+  if (!p || !p.baseUrl || !p.username || !p.password) return null;
+  try {
+    const api = new URL(p.baseUrl);
     if ((api.protocol !== 'http:' && api.protocol !== 'https:') || api.username || api.password) return null;
     api.search = ''; api.hash = '';
     const apiRoot = api.href.replace(/\/+$/, '');
     const apiUrl = /\/player_api\.php$/i.test(apiRoot) ? apiRoot : apiRoot + '/player_api.php';
     const defaultStreamRoot = /\/player_api\.php$/i.test(apiRoot) ? apiRoot.replace(/\/player_api\.php$/i, '') : apiRoot;
-    const stream = new URL(IPTV_STREAM_BASE_URL || defaultStreamRoot);
+    const stream = new URL(p.streamBaseUrl || defaultStreamRoot);
     if ((stream.protocol !== 'http:' && stream.protocol !== 'https:') || stream.username || stream.password) return null;
     stream.search = ''; stream.hash = '';
-    return { apiUrl: apiUrl, streamBase: stream.href.replace(/\/+$/, ''), streamOrigin: stream.origin, username: IPTV_USERNAME, password: IPTV_PASSWORD };
+    return { apiUrl: apiUrl, streamBase: stream.href.replace(/\/+$/, ''), streamOrigin: stream.origin, username: p.username, password: p.password };
   } catch (e) { return null; }
+}
+
+function iptvConfig() {
+  return iptvEffectiveConfig(iptvLoadStore());
+}
+
+function iptvEpgUrlTemplate() {
+  return iptvLoadStore().epgUrlTemplate || IPTV_DEFAULT_EPG_URL_TEMPLATE;
+}
+
+function iptvPublicPlaylistUrl() {
+  return iptvLoadStore().publicPlaylistUrl || IPTV_DEFAULT_PUBLIC_PLAYLIST_URL;
+}
+
+function iptvClearCaches() {
+  iptvSearchCatalogCache.clear();
+  iptvEpgCache.clear();
+  iptvXmltvCache.clear();
+  iptvPublicCache = { expiresAt: 0, failedUntil: 0, pending: null, channels: [], byId: new Map(), categories: [] };
+}
+
+function iptvSettingsPublic() {
+  const store = iptvLoadStore();
+  const p = store.provider;
+  const configured = !!iptvEffectiveConfig(store);
+  return {
+    configured: configured,
+    source: configured ? 'app' : 'none',
+    baseUrl: p ? p.baseUrl : '',
+    streamBaseUrl: p ? p.streamBaseUrl : '',
+    username: p ? p.username : '',
+    hasPassword: !!(p && p.password),
+    epgUrlTemplate: store.epgUrlTemplate || IPTV_DEFAULT_EPG_URL_TEMPLATE,
+    epgUrlTemplateDefault: IPTV_DEFAULT_EPG_URL_TEMPLATE,
+    epgUrlTemplateCustom: !!store.epgUrlTemplate,
+    publicPlaylistUrl: store.publicPlaylistUrl || IPTV_DEFAULT_PUBLIC_PLAYLIST_URL,
+    publicPlaylistUrlDefault: IPTV_DEFAULT_PUBLIC_PLAYLIST_URL,
+    publicPlaylistUrlCustom: !!store.publicPlaylistUrl,
+    updatedAt: store.updatedAt || null,
+  };
 }
 
 function iptvReady(res) {
   const cfg = iptvConfig();
   if (!cfg) {
-    res.status(503).json({ error: 'Xtream IPTV is not configured. Set IPTV_BASE_URL, IPTV_USERNAME and IPTV_PASSWORD.' });
+    res.status(503).json({ error: 'Xtream IPTV is not configured. Add your provider in IPTV settings.' });
     return null;
   }
   return cfg;
@@ -2769,7 +2911,7 @@ function iptvPublicParsePlaylist(text) {
 }
 
 async function iptvPublicFetchOnce() {
-  const response = await fetch(IPTV_PUBLIC_URL, {
+  const response = await fetch(iptvPublicPlaylistUrl(), {
     headers: { 'User-Agent': 'tesla-video-drive (+https://github.com/mooangus/tesla-video-drive)' },
     signal: AbortSignal.timeout(45000),
   });
@@ -2816,6 +2958,73 @@ async function iptvPublicCatalog() {
 function iptvPublicListItem(item) {
   return { id: item.id, type: 'live', name: item.name, categoryId: item.categoryId, logo: item.logo, extension: item.extension, epgId: item.epgId };
 }
+
+function iptvValidateSettingsInput(body, existing) {
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const baseUrl = iptvCleanSettingUrl(b.baseUrl, 'Provider URL');
+  const streamBaseUrl = iptvCleanSettingUrl(b.streamBaseUrl, 'Stream base URL');
+  const username = String(b.username == null ? '' : b.username).trim();
+  let password = typeof b.password === 'string' ? b.password : '';
+  if (!baseUrl) throw iptvBadRequest('Provider URL is required');
+  if (!username) throw iptvBadRequest('Username is required');
+  if (username.length > 200 || iptvHasControlChars(username)) throw iptvBadRequest('Username is invalid or too long');
+  if (!password && existing && existing.provider && existing.provider.password) password = existing.provider.password;
+  if (!password) throw iptvBadRequest('Password is required');
+  if (password.length > 500 || iptvHasControlChars(password)) throw iptvBadRequest('Password is invalid or too long');
+  const epgInput = b.epgUrlTemplate === undefined
+    ? (existing ? existing.epgUrlTemplate : '')
+    : b.epgUrlTemplate;
+  const publicInput = b.publicPlaylistUrl === undefined
+    ? (existing ? existing.publicPlaylistUrl : '')
+    : b.publicPlaylistUrl;
+  const epgUrlTemplate = iptvCleanSettingUrl(epgInput, 'EPG guide URL template');
+  const publicPlaylistUrl = iptvCleanSettingUrl(publicInput, 'Public playlist URL');
+  return {
+    version: 1,
+    provider: { baseUrl: baseUrl, streamBaseUrl: streamBaseUrl, username: username, password: password },
+    epgUrlTemplate: epgUrlTemplate,
+    publicPlaylistUrl: publicPlaylistUrl,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+app.get('/api/iptv/settings', function (req, res) {
+  res.set('Cache-Control', 'no-store').json({ settings: iptvSettingsPublic() });
+});
+
+app.put('/api/iptv/settings', express.json({ limit: '16kb' }), function (req, res) {
+  let store;
+  try {
+    store = iptvValidateSettingsInput(req.body, iptvLoadStore());
+  } catch (e) {
+    return res.status(e.httpStatus || 400).json({ error: e.message || 'Invalid IPTV settings' });
+  }
+  try {
+    iptvWriteStore(store);
+  } catch (e) {
+    console.error('Failed to save IPTV settings:', e.message);
+    return res.status(500).json({ error: 'Could not save IPTV settings on the server' });
+  }
+  iptvStore = store;
+  iptvStoreLoaded = true;
+  iptvClearCaches();
+  res.set('Cache-Control', 'no-store').json({ ok: true, settings: iptvSettingsPublic() });
+});
+
+app.delete('/api/iptv/settings', function (req, res) {
+  const store = iptvDefaultStore();
+  store.updatedAt = new Date().toISOString();
+  try {
+    iptvWriteStore(store);
+  } catch (e) {
+    console.error('Failed to clear IPTV settings:', e.message);
+    return res.status(500).json({ error: 'Could not clear IPTV settings on the server' });
+  }
+  iptvStore = store;
+  iptvStoreLoaded = true;
+  iptvClearCaches();
+  res.set('Cache-Control', 'no-store').json({ ok: true, settings: iptvSettingsPublic() });
+});
 
 app.get('/api/iptv/account', async function (req, res) {
   const cfg = iptvReady(res);
@@ -3154,7 +3363,7 @@ async function iptvXmltvEnsure(country, wantedIds) {
   if (entry && entry.failedUntil > Date.now()) throw new Error('EPG guide source is temporarily unavailable');
   const merged = new Set(wanted);
   if (entry) for (const id of entry.wanted) merged.add(id);
-  const url = IPTV_EPG_URL_TEMPLATE.replace('{cc}', country);
+  const url = iptvEpgUrlTemplate().replace('{cc}', country);
   const pending = (async function () {
     let lastError = null;
     for (let attempt = 0; attempt < 2; attempt++) {

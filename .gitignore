@@ -10,3 +10,5 @@ stremio-addons.json.*
 iptv-m3u.json
 iptv-m3u.json.*
 .ui-preview/
+iptv-settings.json
+iptv-settings.json.*

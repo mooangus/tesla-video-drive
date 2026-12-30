@@ -67,6 +67,7 @@ process.env.FAKE_YTDLP_LOG = ytLog;
 process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.FAKE_YTDLP_COUNT = ytCount;
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
+process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
 delete process.env.AUTH_TOKEN;
 // Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
 process.env.GOOGLE_ALLOWED_EMAILS = '';

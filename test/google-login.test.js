@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-google-login-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
+process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
 process.env.GOOGLE_CLIENT_ID = 'login-client-id';
 process.env.GOOGLE_CLIENT_SECRET = 'login-client-secret';
 process.env.YOUTUBE_REDIRECT_URI = 'http://localhost:8742/api/youtube/callback';

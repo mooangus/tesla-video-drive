@@ -14,3 +14,5 @@ Dockerfile
 .dockerignore
 .github
 README.md
+iptv-settings.json
+iptv-settings.json.*

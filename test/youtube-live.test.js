@@ -30,6 +30,7 @@ fs.writeFileSync(fakeYtdlp, [
 fs.chmodSync(fakeYtdlp, 0o755);
 
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
+process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
 process.env.YT_DLP = fakeYtdlp;
 process.env.FAKE_YTDLP_LOG = log;
 process.env.YOUTUBE_API_KEY = '';

@@ -113,6 +113,18 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 .panel{margin:16px 0;padding:16px;background:#181818;border:1px solid #303030;border-radius:12px}
 .panel h2{margin:0 0 8px;font-size:18px;color:#f1f1f1}
 .panel .sub{color:#aaa;font-size:13px;line-height:1.5}
+.settings-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-top:16px}
+.settings-form label{display:flex;flex-direction:column;gap:6px;font-size:12.5px;font-weight:600;color:#aaa;min-width:0}
+.settings-form label .opt{font-weight:400;color:#717171}
+.settings-form input{width:100%;height:42px;padding:0 12px;border-radius:10px;border:1px solid #303030;background:#101010;color:#f1f1f1;font-size:14px;outline:none;-webkit-appearance:none;appearance:none}
+.settings-form input:focus{border-color:#7ce6c3}
+.settings-form input::placeholder{color:#5f5f5f}
+.settings-form details{grid-column:1/-1;border-top:1px solid #303030;padding-top:12px}
+.settings-form summary{cursor:pointer;font-size:13px;font-weight:600;color:#aaa;margin-bottom:12px}
+.settings-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.settings-actions{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:10px;margin-top:4px}
+.btn.danger{background:#3a1d22;color:#f0b4bf}
+.btn.danger:active{background:#4d242b}
 .eprow{display:flex;align-items:center;gap:12px;padding:12px 0;border-top:1px solid #303030}
 .eprow:first-of-type{border-top:none}
 .eprow .txt{flex:1;min-width:0}
@@ -283,6 +295,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       <button class="navitem" id="navVod" type="button"><span class="ic" data-icon="movies"></span><span class="lbl">Movies</span></button>
       <button class="navitem" id="navSeries" type="button"><span class="ic" data-icon="subscriptions"></span><span class="lbl">Series</span></button>
       <button class="navitem" id="navM3u" type="button"><span class="ic" data-icon="home"></span><span class="lbl">My playlists</span></button>
+      <button class="navitem" id="navSettings" type="button"><span class="ic" data-icon="settings"></span><span class="lbl">IPTV settings</span></button>
       <hr class="navhr">
       <div class="navsec">Library</div>
       <button class="navitem" id="navFav" type="button"><span class="ic" data-icon="bookmark"></span><span class="lbl">Favorites</span></button>
@@ -350,6 +363,38 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
         <div class="more"><button class="btn" id="m3uMoreBtn" type="button" hidden>Show more channels</button></div>
       </div>
       <div class="footer">Playlists are stored on the server only (iptv-m3u.json). Channels play through the same canvas pipeline with opaque tokens.</div>
+    </section>
+
+    <section id="settingsView" hidden>
+      <div class="listhead">
+        <h2>IPTV settings</h2>
+        <span class="meta" id="settingsMeta"></span>
+      </div>
+      <div class="msg" id="settingsNotice" hidden></div>
+      <section class="panel">
+        <h2>Xtream provider</h2>
+        <div class="sub">Connect an Xtream-compatible IPTV provider. Settings are saved on this server (file mode 0600) and take effect immediately without a restart. Your password is never sent back to this page. Leave the provider removed to use the free public iptv-org channels and M3U playlists.</div>
+        <form class="settings-form" id="settingsForm" autocomplete="off">
+          <label>Provider URL<input id="setBaseUrl" type="url" inputmode="url" spellcheck="false" placeholder="https://provider.example:8080" maxlength="2048"></label>
+          <label>Username<input id="setUsername" type="text" autocomplete="off" spellcheck="false" maxlength="200"></label>
+          <label>Password<input id="setPassword" type="password" autocomplete="new-password" maxlength="500"></label>
+          <label>Stream / CDN base URL <span class="opt">(optional)</span><input id="setStreamBase" type="url" inputmode="url" spellcheck="false" placeholder="Defaults to the provider URL" maxlength="2048"></label>
+          <details>
+            <summary>Advanced: public channel playlist &amp; fallback guide</summary>
+            <div class="settings-grid">
+              <label>Public channel playlist URL<input id="setPublic" type="url" inputmode="url" spellcheck="false" maxlength="2048"></label>
+              <label>XMLTV fallback guide template <span class="opt">({cc} = country code)</span><input id="setEpg" type="url" inputmode="url" spellcheck="false" maxlength="2048"></label>
+            </div>
+          </details>
+          <div class="settings-actions">
+            <button class="btn accent" id="settingsSave" type="submit">Save &amp; test</button>
+            <button class="btn" id="settingsTest" type="button">Test saved connection</button>
+            <button class="btn danger" id="settingsClear" type="button">Remove provider</button>
+          </div>
+        </form>
+        <div class="sub" id="settingsSource" style="margin-top:12px"></div>
+      </section>
+      <div class="footer">Only connect IPTV services and streams you are authorized to access. Provider credentials stay on the server; the browser only receives opaque playback tokens.</div>
     </section>
 
     <section id="playerView" hidden>
@@ -557,8 +602,8 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
   // ---------- navigation ----------
   function setActiveNav() {
-    ['navLive', 'navGuide', 'navVod', 'navSeries', 'navFav', 'navRecent', 'navM3u'].forEach(function (id) { $(id).classList.remove('active'); });
-    var id = state.view === 'guide' ? 'navGuide' : (state.view === 'm3u' ? 'navM3u' : (state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : ''))));
+    ['navLive', 'navGuide', 'navVod', 'navSeries', 'navFav', 'navRecent', 'navM3u', 'navSettings'].forEach(function (id) { $(id).classList.remove('active'); });
+    var id = state.view === 'settings' ? 'navSettings' : (state.view === 'guide' ? 'navGuide' : (state.view === 'm3u' ? 'navM3u' : (state.view === 'list' ? (state.type === 'live' ? 'navLive' : (state.type === 'vod' ? 'navVod' : 'navSeries')) : (state.view === 'favorites' ? 'navFav' : (state.view === 'recent' ? 'navRecent' : '')))));
     if (id) $(id).classList.add('active');
   }
   function closeDrawer() { document.body.classList.remove('nav-open'); }
@@ -649,7 +694,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var req = ++state.req;
     state.view = 'search'; state.q = q; state.category = '';
     state.items = []; state.offset = 0; state.hasMore = false;
-    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('categories').hidden = true;
+    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('settingsView').hidden = true; $('categories').hidden = true;
     $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true;
     $('listTitle').textContent = 'Searching Live TV, Movies and Series\u2026'; $('listMeta').textContent = '';
     setNotice(''); $('grid').innerHTML = '<div class="empty">Searching all sections\u2026</div>';
@@ -702,13 +747,13 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     stopPlayer();
     state.view = 'list'; state.type = publicMode ? 'live' : type; state.category = ''; state.q = '';
     $('search').value = ''; $('clearBtn').hidden = true;
-    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true;
+    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true; $('settingsView').hidden = true;
     setActiveNav();
     loadCategories().then(function () { loadList(false); });
   }
   function showLocal(view) {
     stopPlayer(); state.view = view; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
-    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('categories').hidden = true;
+    $('catalogView').hidden = false; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('settingsView').hidden = true; $('categories').hidden = true;
     $('seriesPanel').hidden = true; $('guidePanel').hidden = true; $('moreBtn').hidden = true; setNotice(''); setActiveNav();
     var items = view === 'favorites' ? favorites() : readList(LS_RECENT);
     $('listTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
@@ -880,7 +925,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   function showGuide() {
     stopPlayer(); current = null;
     state.view = 'guide'; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
-    $('catalogView').hidden = true; $('playerView').hidden = true; $('guideView').hidden = false; $('m3uView').hidden = true;
+    $('catalogView').hidden = true; $('playerView').hidden = true; $('guideView').hidden = false; $('m3uView').hidden = true; $('settingsView').hidden = true;
     setActiveNav();
     loadGuideCategories();
     loadGuide(false);
@@ -898,7 +943,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   function showM3u() {
     stopPlayer(); current = null;
     state.view = 'm3u'; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
-    $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = true;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = true; $('settingsView').hidden = true;
     $('m3uView').hidden = false;
     closeDrawer(); setActiveNav();
     m3uSetNotice('', false);
@@ -998,7 +1043,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var keepAttempt = false;
     stopPlayer(); current = item;
     if (!keepAttempt) reconnectAttempt = 0;
-    $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('playerView').hidden = false;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('settingsView').hidden = true; $('playerView').hidden = false;
     $('playerTitle').textContent = item.name;
     $('playerChannel').textContent = 'LIVE TV · Playlist';
     $('playerMeta').textContent = 'M3U channel';
@@ -1062,6 +1107,109 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       m3uSetNotice('Playlist removed.', false);
       loadM3uPlaylists();
     }).catch(function (err) { m3uSetNotice(err.message, true); });
+  };
+
+  // ---------- IPTV settings (provider configuration in the web app) ----------
+  var settingsState = { configured: false };
+  function setSettingsNotice(msg, isErr) { setNoticeById('settingsNotice', msg, isErr); }
+  function enterProviderMode(statusText) {
+    publicMode = false; publicNotice = '';
+    ['navGuide', 'navVod', 'navSeries'].forEach(function (id) { $(id).hidden = false; });
+    $('accountStatus').textContent = statusText || 'Connected';
+  }
+  function enterPublicMode(reason) {
+    publicMode = true; publicNotice = reason || '';
+    $('accountStatus').textContent = 'Free channels \u00b7 iptv-org';
+    ['navGuide', 'navVod', 'navSeries'].forEach(function (id) { $(id).hidden = true; });
+  }
+  function applySettingsToForm(d) {
+    d = d || {};
+    settingsState.configured = !!d.configured;
+    $('setBaseUrl').value = d.baseUrl || '';
+    $('setUsername').value = d.username || '';
+    $('setPassword').value = '';
+    $('setPassword').placeholder = d.hasPassword ? 'Saved \u2014 leave blank to keep current password' : 'Provider password';
+    $('setStreamBase').value = d.streamBaseUrl || '';
+    $('setPublic').value = d.publicPlaylistUrlCustom ? (d.publicPlaylistUrl || '') : '';
+    $('setPublic').placeholder = d.publicPlaylistUrlDefault || '';
+    $('setEpg').value = d.epgUrlTemplateCustom ? (d.epgUrlTemplate || '') : '';
+    $('setEpg').placeholder = d.epgUrlTemplateDefault || '';
+    $('settingsMeta').textContent = d.configured ? ('Configured \u00b7 ' + (d.username || 'Xtream')) : 'Not configured \u00b7 free public channels';
+    $('settingsClear').disabled = !d.configured && !d.epgUrlTemplateCustom && !d.publicPlaylistUrlCustom;
+    $('settingsTest').disabled = !d.configured;
+    $('settingsSource').textContent = d.configured
+      ? 'Provider credentials are saved on this server' + (d.updatedAt ? ' (updated ' + new Date(d.updatedAt).toLocaleString() + ')' : '') + '. Use Test saved connection to check them without changing anything.'
+      : 'No provider is connected. The app is using free public iptv-org channels' + (d.publicPlaylistUrlCustom ? ' from your custom playlist URL' : '') + '; Movies, Series and the provider guide need an Xtream provider.';
+  }
+  function loadSettings() {
+    return json('/api/iptv/settings').then(function (d) {
+      applySettingsToForm(d.settings || {});
+    }).catch(function (e) { setSettingsNotice(e.message, true); });
+  }
+  function showSettings() {
+    stopPlayer(); current = null;
+    state.view = 'settings'; state.q = ''; $('search').value = ''; $('clearBtn').hidden = true;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('playerView').hidden = true; $('m3uView').hidden = true; $('settingsView').hidden = false;
+    closeDrawer(); setActiveNav();
+    setSettingsNotice('', false);
+    loadSettings();
+  }
+  function testSavedConnection(showResult) {
+    return json('/api/iptv/account').then(function (a) {
+      if (a && a.connected && a.status !== 'Expired' && !(a.expiresAt && a.expiresAt <= Date.now())) {
+        enterProviderMode('Connected \u00b7 ' + (a.status || a.username || 'Xtream'));
+        if (showResult) setSettingsNotice('Connected to the provider' + (a.status ? ' \u2014 ' + a.status : '') + '.', false);
+        return true;
+      }
+      var why = a && a.connected ? 'The IPTV subscription has expired.' : 'The IPTV provider did not report an active subscription.';
+      enterPublicMode('The IPTV subscription has expired \u2014 showing free public channels from iptv-org.');
+      if (showResult) setSettingsNotice(why + ' Free public channels are active.', true);
+      return false;
+    }, function (e) {
+      if (showResult) setSettingsNotice('Connection test failed: ' + e.message, true);
+      return false;
+    });
+  }
+  $('navSettings').onclick = showSettings;
+  $('settingsForm').onsubmit = function (e) {
+    e.preventDefault();
+    var body = {
+      baseUrl: $('setBaseUrl').value.trim(),
+      username: $('setUsername').value.trim(),
+      password: $('setPassword').value,
+      streamBaseUrl: $('setStreamBase').value.trim(),
+      publicPlaylistUrl: $('setPublic').value.trim(),
+      epgUrlTemplate: $('setEpg').value.trim()
+    };
+    var btn = $('settingsSave');
+    btn.disabled = true; btn.textContent = 'Saving\u2026';
+    setSettingsNotice('', false);
+    json('/api/iptv/settings', { method: 'PUT', body: JSON.stringify(body) }).then(function (d) {
+      btn.disabled = false; btn.textContent = 'Save & test';
+      applySettingsToForm(d.settings || {});
+      setSettingsNotice('Settings saved. Testing the provider connection\u2026', false);
+      return testSavedConnection(true);
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Save & test';
+      setSettingsNotice('Could not save settings: ' + err.message, true);
+    });
+  };
+  $('settingsTest').onclick = function () {
+    setSettingsNotice('Testing the saved provider connection\u2026', false);
+    testSavedConnection(true);
+  };
+  $('settingsClear').onclick = function () {
+    if (!window.confirm('Remove the saved IPTV provider and go back to the free public channel list?')) return;
+    var btn = $('settingsClear');
+    btn.disabled = true;
+    json('/api/iptv/settings', { method: 'DELETE' }).then(function (d) {
+      applySettingsToForm(d.settings || {});
+      enterPublicMode('No IPTV provider is configured \u2014 showing free public channels from iptv-org.');
+      setSettingsNotice('Provider removed. Free public channels and your M3U playlists are still available.', false);
+    }).catch(function (err) {
+      btn.disabled = false;
+      setSettingsNotice(err.message, true);
+    });
   };
 
   // ---------- player state ----------
@@ -1328,7 +1476,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   // ---------- playback ----------
   function showCatalog() {
     stopPlayer(); current = null;
-    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true;
+    $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true; $('settingsView').hidden = true;
     setOverlay('', false, null); setActiveNav();
     renderRecentSide();
     if (state.view === 'list') { loadCategories().then(function () { loadList(false); }); }
@@ -1356,7 +1504,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var start = (item.type !== 'live' && opts.start > 0) ? Math.floor(opts.start) : 0;
     stopPlayer(); current = item; addRecent(item);
     if (!keepAttempt) reconnectAttempt = 0;
-    $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('playerView').hidden = false;
+    $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('settingsView').hidden = true; $('playerView').hidden = false;
     $('playerTitle').textContent = item.name || 'IPTV stream';
     $('playerChannel').textContent = item.type === 'live' ? 'LIVE TV' : (item.type === 'vod' ? 'Movie' : 'Series episode');
     $('playerMeta').textContent = item.year || item.extension || '';
@@ -1533,7 +1681,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     e.preventDefault();
     closeDrawer();
     if (state.view === 'm3u') { showCatalog(); return; }
-    if (current || !$('playerView').hidden || !$('guideView').hidden) { showCatalog(); return; }
+    if (current || !$('playerView').hidden || !$('guideView').hidden || !$('settingsView').hidden) { showCatalog(); return; }
     if (state.view !== 'list' || state.category || state.q) switchType(state.type);
   };
 
@@ -1565,15 +1713,12 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   updatePlayUi();
   var publicNotice = '';
   function usePublicChannels(reason) {
-    publicMode = true;
-    publicNotice = reason;
-    $('accountStatus').textContent = 'Free channels \u00b7 iptv-org';
+    enterPublicMode(reason);
     setNotice(reason, false);
-    ['navGuide', 'navVod', 'navSeries'].forEach(function (id) { $(id).hidden = true; });
   }
   json('/api/iptv/account').then(function (d) {
     if (d && d.connected && d.status !== 'Expired' && !(d.expiresAt && d.expiresAt <= Date.now())) {
-      $('accountStatus').textContent = 'Connected \u00b7 ' + (d.status || d.username || 'Xtream');
+      enterProviderMode('Connected \u00b7 ' + (d.status || d.username || 'Xtream'));
     } else if (d && d.connected) {
       usePublicChannels('The IPTV subscription has expired \u2014 showing free public channels from iptv-org.');
     } else {

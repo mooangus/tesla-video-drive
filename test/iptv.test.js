@@ -31,6 +31,7 @@ fs.writeFileSync(fakeFfprobe, [
 fs.chmodSync(fakeFfprobe, 0o755);
 
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
+process.env.IPTV_SETTINGS_STORE = path.join(tmp, 'iptv-settings.json');
 process.env.IPTV_BASE_URL = 'http://provider.test:8080';
 process.env.IPTV_STREAM_BASE_URL = 'http://streams.provider.test:8090';
 process.env.IPTV_USERNAME = 'test-user';
@@ -464,4 +465,33 @@ test('IPTV WebSocket with codec=h265 produces libx265 args', async () => {
   let args = ff[ff.length - 1];
   assert.match(args, /-c:v libx265/, 'H.265 WebSocket must use libx265 encoder');
   assert.match(args, /-f mpegts/, 'must still produce MPEG-TS');
+});
+
+test('legacy IPTV environment settings migrate once into the app settings store', async () => {
+  const r = await fetch(base + '/api/iptv/settings');
+  assert.equal(r.status, 200);
+  const raw = await r.text();
+  assert.ok(!raw.includes('test-password'), 'password must never be returned');
+  const d = JSON.parse(raw).settings;
+  assert.equal(d.configured, true);
+  assert.equal(d.source, 'app');
+  assert.equal(d.baseUrl, 'http://provider.test:8080');
+  assert.equal(d.streamBaseUrl, 'http://streams.provider.test:8090');
+  assert.equal(d.username, 'test-user');
+  assert.equal(d.hasPassword, true);
+  assert.equal(d.epgUrlTemplate, 'http://epg.test/xmltv-{cc}.xml.gz');
+  const stat = fs.statSync(process.env.IPTV_SETTINGS_STORE);
+  assert.equal(stat.mode & 0o777, 0o600);
+  const stored = JSON.parse(fs.readFileSync(process.env.IPTV_SETTINGS_STORE, 'utf8'));
+  assert.equal(stored.provider.password, 'test-password');
+
+  // Removing the provider writes an empty store instead of deleting it, so
+  // the legacy environment variables are not re-imported.
+  const del = await fetch(base + '/api/iptv/settings', { method: 'DELETE' });
+  assert.equal(del.status, 200);
+  assert.equal((await del.json()).settings.configured, false);
+  const after = await (await fetch(base + '/api/iptv/settings')).json();
+  assert.equal(after.settings.configured, false);
+  assert.equal(after.settings.username, '');
+  assert.ok(fs.existsSync(process.env.IPTV_SETTINGS_STORE));
 });

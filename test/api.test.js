@@ -8,6 +8,7 @@ const WebSocket = require('ws');
 
 const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
+process.env.IPTV_SETTINGS_STORE = path.join(probes, 'iptv-settings.json');
 process.env.PROBE_REPORT_MAX_FILES = '2';
 delete process.env.AUTH_TOKEN;
 // Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
