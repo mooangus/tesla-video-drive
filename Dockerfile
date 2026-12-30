@@ -8,19 +8,19 @@ LABEL org.opencontainers.image.source="https://github.com/mooangus/tesla-video-d
       org.opencontainers.image.title="tesla-video-drive" \
       org.opencontainers.image.description="Probe, Twitch live-stream client and YouTube browser/player for the Tesla browser."
 
-# ffmpeg  -> H.264/H.265 video + AAC audio transcoding to MPEG-TS (static build)
+# ffmpeg  -> H.264/H.265 video + AAC audio transcoding to MPEG-TS (system package with VA-API for AMD GPU)
 # tini    -> PID 1 init so `docker stop` reaches Node
 # python3 -> isolated venv for yt-dlp
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
+        ffmpeg \
+        mesa-va-drivers \
+        libva-drm2 \
         python3 \
         python3-venv \
         tini \
     && rm -rf /var/lib/apt/lists/*
-
-COPY --from=mwader/static-ffmpeg:7.1@sha256:a8090df5f5608daef387e1b2e93b98aaacb4d92153ad904e7d715c725724fca4 /ffmpeg /usr/local/bin/
-COPY --from=mwader/static-ffmpeg:7.1@sha256:a8090df5f5608daef387e1b2e93b98aaacb4d92153ad904e7d715c725724fca4 /ffprobe /usr/local/bin/
 
 # yt-dlp pinned in its own venv, exposed on PATH. Bump the version explicitly
 # when updating (the YouTube extractor changes frequently).
