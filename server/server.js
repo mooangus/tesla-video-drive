@@ -4363,18 +4363,54 @@ const FFMPEG_INPUT_SAFETY = ['-protocol_whitelist', 'http,https,tcp,tls,crypto']
 
 // Optional hardware-accelerated encoding for AMD GPUs.
 //   FFMPEG_HWACCEL=vaapi   -> use h264_vaapi / hevc_vaapi (Linux, mesa VA-API)
-//   FFMPEG_HW_DEVICE=/dev/dri/renderD128   -> the DRM render node to use
+//   FFMPEG_HWACCEL=amf            use h264_amf / hevc_amf (Windows, AMD AMF — not yet wired in code)
 // When FFMPEG_HWACCEL is unset (default), CPU encoding (libx264/libx265) is
 // used exactly as before, so nothing changes on systems without an AMD GPU.
 const FFMPEG_HWACCEL = String(process.env.FFMPEG_HWACCEL || '').toLowerCase();
-const FFMPEG_HW_DEVICE = String(process.env.FFMPEG_HW_DEVICE || '');
+
+let vaapiProbeResult = null; // null=unknown, true=works, false=failed
+
+async function probeVaapiSupport() {
+  if (vaapiProbeResult !== null) return vaapiProbeResult;
+  if (FFMPEG_HWACCEL !== 'vaapi') {
+    vaapiProbeResult = false;
+    return false;
+  }
+  // Probe by running a minimal ffmpeg VA-API initialization
+  const { spawn } = require('child_process');
+  const args = [
+    '-init_hw_device', 'vaapi=va',
+    '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=32x24:rate=1',
+    '-c:v', 'h264_vaapi', '-vaapi_device', 'va',
+    '-f', 'null', '-',
+  ];
+  try {
+    await new Promise(function (resolve, reject) {
+      const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let err = '';
+      proc.stderr.on('data', function (d) { err += d.toString(); });
+      proc.on('close', function (code) {
+        if (code === 0) resolve(true);
+        else reject(new Error(err.slice(-200) || 'VA-API probe failed with code ' + code));
+      });
+      proc.on('error', reject);
+    });
+    console.log('[VA-API] Hardware encoding probe succeeded');
+    vaapiProbeResult = true;
+    return true;
+  } catch (e) {
+    console.warn('[VA-API] Hardware encoding probe failed, falling back to CPU:', e.message);
+    vaapiProbeResult = false;
+    return false;
+  }
+}
 
 function hwaccelInputArgs() {
   // Input-side options (placed before -i) ask ffmpeg to decode/upload into
   // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi.
-  // Uses modern -init_hw_device (ffmpeg >= 4.4) instead of deprecated -hwaccel_device/-filter_hw_device.
-  if (FFMPEG_HWACCEL !== 'vaapi') return [];
-  const out = ['-init_hw_device', 'vaapi=va:' + (FFMPEG_HW_DEVICE || '/dev/dri/renderD128')];
+  // Uses modern -init_hw_device (ffmpeg >= 4.4).
+  if (FFMPEG_HWACCEL !== 'vaapi' || vaapiProbeResult === false) return [];
+  const out = ['-init_hw_device', 'vaapi=va'];
   // For input decoding, also request hwaccel so the decoder uses the VA-API device
   out.push('-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi', '-hwaccel_device', 'va');
   return out;
@@ -4546,7 +4582,7 @@ function probeHdrInfo(source, url, procs) {
 
 function h265VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
-  if (FFMPEG_HWACCEL === 'vaapi') {
+  if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult !== false) {
     // hevc_vaapi encodes from VA-API surfaces. Software-decoded frames are
     // scaled and uploaded to the GPU via the hwupload filter below.
     return [
@@ -4604,7 +4640,7 @@ function videoEncodeArgs(rate, scale, codec, audioInput, videoFilter) {
 
 function h264VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
-  if (FFMPEG_HWACCEL === 'vaapi') {
+  if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult !== false) {
     // h264_vaapi encodes from VA-API surfaces. Software-decoded frames are
     // scaled and uploaded to the GPU via the hwupload filter below.
     return [
@@ -5745,6 +5781,10 @@ function start(port, host, opts) {
   opts = opts || {};
   const listenPort = port != null ? port : PORT;
   const listenHost = host != null ? host : HOST;
+  // Probe VA-API support once at startup if enabled
+  if (FFMPEG_HWACCEL === 'vaapi') {
+    probeVaapiSupport().catch(function () { /* logged inside */ });
+  }
   return new Promise(function (resolve, reject) {
     const s = http.createServer(app);
     s.on('upgrade', handleUpgrade);
