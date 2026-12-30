@@ -8,6 +8,20 @@
 const crypto = require('crypto');
 const express = require('express');
 
+// Stream debug logging (server console), mirrors server.js helpers.
+const STREAM_DEBUG = String(process.env.STREAM_DEBUG || '1') !== '0';
+function streamLog(tag, message) {
+  if (STREAM_DEBUG) console.log('[stream:' + tag + '] ' + message);
+}
+function urlForLog(raw) {
+  try {
+    const u = new URL(String(raw));
+    return u.origin + u.pathname + (u.search ? '?…' : '');
+  } catch (e) {
+    return String(raw).slice(0, 120);
+  }
+}
+
 const DEFAULT_CINEMETA_MANIFEST = 'https://v3-cinemeta.strem.io/manifest.json';
 const MAX_ADDON_URL = 2048;
 const MAX_STREAM_URL = 8192;
@@ -1706,11 +1720,13 @@ function createStremio(userStore) {
 
   function streamOverWebSocket(ws, token, scale, codec, start, userId) {
     const session = lookupPlaybackSession(token);
+    streamLog('stremio', 'lookup token=' + token + ' userId=' + (userId || '-') + ' session=' + (session ? 'found' : 'missing'));
     const fail = function (message) {
       if (hooks.sendJson) hooks.sendJson(ws, { type: 'error', message: message });
       try { ws.close(); } catch (e) {}
     };
     if (!session || session.userId !== String(userId || '')) {
+      streamLog('stremio', 'session invalid: ' + (session ? 'user mismatch' : 'missing'));
       fail('Stremio playback session expired; choose the stream again');
       return;
     }
@@ -1718,6 +1734,7 @@ function createStremio(userStore) {
       fail('Streaming is not available on this server');
       return;
     }
+    streamLog('stremio', 'subscribing stremio stream: url=' + (session.url || '-') + ' live=' + (session.live ? '1' : '0'));
     const safe = safeUrl(session.url, { maxLength: MAX_STREAM_URL });
     if (!safe) {
       fail('Stream URL is not allowed');

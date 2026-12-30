@@ -1252,6 +1252,42 @@ function lastLine(text) {
   return redactSensitiveText(lines[lines.length - 1]).replace(/^ERROR:\s*/i, '').slice(0, 180);
 }
 
+// ============================================================
+// STREAM DEBUG LOGGING (server console)
+// ============================================================
+// Step-by-step playback tracing, on by default (STREAM_DEBUG=0
+// disables). Every playback path logs each lifecycle step so a
+// failed video can be followed end-to-end in the console:
+//   request -> yt-dlp resolve -> HDR probe -> ffmpeg spawn
+//   -> first data -> close/error
+// URLs print as host+path (query strings carry signed tokens and
+// IPTV credentials); ffmpeg/yt-dlp/ffprobe stderr lines print
+// verbatim — that is where "Server returned 403 Forbidden" and
+// friends actually surface.
+const STREAM_DEBUG = String(process.env.STREAM_DEBUG || '1') !== '0';
+
+function streamLog(tag, message) {
+  if (STREAM_DEBUG) console.log('[stream:' + tag + '] ' + message);
+}
+
+function urlForLog(raw) {
+  try {
+    const u = new URL(String(raw));
+    return u.origin + u.pathname + (u.search ? '?…' : '');
+  } catch (e) {
+    return String(raw).slice(0, 120);
+  }
+}
+
+function cmdForLog(cmd, args) {
+  return [cmd].concat(Array.prototype.slice.call(args || [])).map(function (a) {
+    const s = String(a);
+    if (/^https?:\/\//i.test(s)) return urlForLog(s);
+    if (/\r?\n/.test(s)) return JSON.stringify(s);
+    return s;
+  }).join(' ');
+}
+
 function parseYtdlpJsonLines(out) {
   const items = [];
   for (const line of String(out || '').split('\n')) {
@@ -4551,7 +4587,10 @@ function probeHdrInfo(source, url, procs) {
   const key = url + '\n' + (source.userAgent || '') + '\n' + (source.referrer || '');
   const now = Date.now();
   const cached = HDR_PROBE_CACHE.get(key);
-  if (cached && now - cached.at < HDR_PROBE_TTL_MS) return Promise.resolve(cached.hdr);
+  if (cached && now - cached.at < HDR_PROBE_TTL_MS) {
+    streamLog('probe', 'cache hit: ' + urlForLog(url));
+    return Promise.resolve(cached.hdr);
+  }
   if (cached) HDR_PROBE_CACHE.delete(key);
 
   return new Promise(function (resolve) {
@@ -4568,6 +4607,7 @@ function probeHdrInfo(source, url, procs) {
     if (source.userAgent) args.push('-user_agent', source.userAgent);
     if (source.referrer) args.push('-headers', 'Referer: ' + source.referrer + '\r\n');
     args.push(url);
+    streamLog('probe', 'ffprobe: ' + cmdForLog('ffprobe', args));
 
     let proc;
     try {
@@ -4578,6 +4618,7 @@ function probeHdrInfo(source, url, procs) {
     if (procs) procs.push(proc);
     let settled = false;
     let out = '';
+    let probeErr = '';
     const timer = setTimeout(function () { finish({ ok: false, hdr: null }); }, HDR_PROBE_TIMEOUT_MS);
 
     function finish(result) {
@@ -4589,6 +4630,7 @@ function probeHdrInfo(source, url, procs) {
         if (i >= 0) procs.splice(i, 1);
       }
       if (!result.ok) killProc(proc);
+      streamLog('probe', (result.ok ? 'ok' : 'failed') + (probeErr ? ' lastErr: ' + lastLine(probeErr) : '') + ' for ' + urlForLog(url));
       resolve(result);
     }
 
@@ -4596,7 +4638,7 @@ function probeHdrInfo(source, url, procs) {
       out += d.toString();
       if (out.length > 262144) out = out.slice(-131072);
     });
-    proc.stderr.on('data', function () {});
+    proc.stderr.on('data', function (d) { probeErr = (probeErr + d.toString()).slice(-2000); });
     proc.on('error', function () { finish({ ok: false, hdr: null }); });
     proc.on('close', function () {
       if (settled) return;
@@ -4735,6 +4777,7 @@ function createStreamJob(key, source, scale) {
   let pacer = null;
   let stopped = false;
   const job = { key: key, subs: new Set(), status: '', stop: stop, codec: codec };
+  streamLog(source.type || 'hub', 'new job key=' + key + ' url=' + (source.url ? urlForLog(source.url) : '-') + ' ua=' + JSON.stringify(source.userAgent || '') + (source.referrer ? ' ref=' + JSON.stringify(source.referrer) : ''));
 
   function broadcastObj(obj) {
     const str = JSON.stringify(obj);
@@ -4786,8 +4829,11 @@ function createStreamJob(key, source, scale) {
     args.push.apply(args, FFMPEG_INPUT_SAFETY);
     args.push('-i', streamUrl);
     args.push.apply(args, videoEncodeArgs(rate, scale, source.codec, 0, hdrVideoFilter(scale, hdr)));
+    streamLog(source.type || 'ffmpeg', 'ffmpeg spawn: ' + cmdForLog('ffmpeg', args));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
+    let ffErr = '';
+    let firstData = false;
     pacer = createStreamPacer({
       send: function (data) {
         if (stopped) return;
@@ -4802,9 +4848,15 @@ function createStreamJob(key, source, scale) {
       if (stopped) return;
       if (pacer) pacer.write(chunk);
       else for (const sub of job.subs) safeSend(sub.ws, chunk);
+      if (!firstData) { firstData = true; streamLog(source.type || 'ffmpeg', 'first data received'); }
     });
-    ffmpeg.stderr.on('data', function () {});
+    ffmpeg.stderr.on('data', function (d) {
+      const s = d.toString();
+      ffErr = (ffErr + s).slice(-2000);
+      streamLog(source.type || 'ffmpeg', 'ffmpeg stderr: ' + redactSensitiveText(s.trim()));
+    });
     ffmpeg.on('error', function (e) {
+      streamLog(source.type || 'ffmpeg', 'ffmpeg spawn error: ' + (e.message || e).slice(0, 200));
       if (source.type === 'iptv' && source.live) {
         try { ffmpeg.kill('SIGTERM'); } catch (err) {}
         return;
@@ -4812,6 +4864,7 @@ function createStreamJob(key, source, scale) {
       endAll('ffmpeg failed: ' + String(e.message || e).slice(0, 100));
     });
     ffmpeg.on('close', function (code) {
+      streamLog(source.type || 'ffmpeg', 'ffmpeg exited code=' + code + (ffErr ? ' lastErr: ' + lastLine(ffErr) : ''));
       const processIndex = procs.indexOf(ffmpeg);
       if (processIndex >= 0) procs.splice(processIndex, 1);
       if (stopped) return;
@@ -4847,19 +4900,28 @@ function createStreamJob(key, source, scale) {
   } else {
     job.status = 'Resolving ' + source.channel + '...';
     const maxHeight = parseInt(String(scale).split(':')[1], 10) || 720;
-    const ytdlp = spawn(YT_DLP, ['--format', 'best[height<=' + maxHeight + ']', '-g', 'https://www.twitch.tv/' + source.channel], {
+    // Twitch rejects requests whose User-Agent does not match the client that
+    // resolved the URL; replay the browser's UA on both sides (like YouTube).
+    const ytArgs = ['--format', 'best[height<=' + maxHeight + ']'];
+    if (source.userAgent) ytArgs.push('--user-agent', source.userAgent);
+    ytArgs.push('-g', 'https://www.twitch.tv/' + source.channel);
+    streamLog('twitch', 'yt-dlp: ' + cmdForLog(YT_DLP, ytArgs));
+    const ytdlp = spawn(YT_DLP, ytArgs, {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     procs.push(ytdlp);
     let out = '';
+    let ytErr = '';
     ytdlp.stdout.on('data', function (d) { out += d.toString(); if (out.length > 64000) out = out.slice(-32000); });
-    ytdlp.stderr.on('data', function () {});
+    ytdlp.stderr.on('data', function (d) { ytErr = (ytErr + d.toString()).slice(-2000); streamLog('twitch', 'yt-dlp stderr: ' + redactSensitiveText(d.toString().trim())); });
     ytdlp.on('error', function (e) {
+      streamLog('twitch', 'yt-dlp spawn error: ' + (e.message || e).slice(0, 200));
       endAll('yt-dlp failed: ' + String(e.message || e).slice(0, 100));
     });
     let ffmpegStarted = false;
     timers.push(setTimeout(function () {
       if (!stopped && !ffmpegStarted) {
+        streamLog('twitch', 'yt-dlp timed out resolving channel ' + source.channel);
         killProc(ytdlp);
         endAll('Timed out resolving channel');
       }
@@ -4867,6 +4929,7 @@ function createStreamJob(key, source, scale) {
     ytdlp.on('close', function (code) {
       if (stopped) return;
       const first = out.trim().split('\n')[0] || '';
+      streamLog('twitch', 'yt-dlp exited code=' + code + ' resolved=' + (first ? urlForLog(first) : '(none)') + (ytErr && !first ? ' lastErr: ' + lastLine(ytErr) : ''));
       if (code !== 0 || !first) return endAll('Channel offline or not found');
       if (!isAllowedStreamUrl(first)) return endAll('Stream URL not allowed');
       ffmpegStarted = true;
@@ -4892,9 +4955,12 @@ function subscribeStream(ws, source, scale) {
       try { ws.close(); } catch (e) {}
       return;
     }
+    streamLog(source.type, 'subscribe: new job key=' + key);
     job = createStreamJob(key, source, scale);
     streamHub.set(key, job);
     activeJobs.add(job);
+  } else {
+    streamLog(source.type, 'subscribe: joining existing job key=' + key + ' viewers=' + job.subs.size);
   }
   const sub = { ws: ws };
   job.subs.add(sub);
@@ -4910,15 +4976,18 @@ function subscribeStream(ws, source, scale) {
   ws.on('error', detach);
 }
 
-function streamChannelOrUrl(ws, channelOrUrl, scale, codec) {
+function streamChannelOrUrl(ws, channelOrUrl, scale, codec, req) {
   scale = scale || '1280:720';
+  // Replay the browser's User-Agent on both resolution and playback (like
+  // YouTube), so googlevideo/Twitch don't get a 403 for mismatched UAs.
+  const ua = String((req && req.headers && req.headers['user-agent']) || '').slice(0, 300);
   if (/^https?:\/\//i.test(channelOrUrl)) {
     if (!isAllowedStreamUrl(channelOrUrl)) {
       sendJson(ws, { type: 'error', message: 'Stream URL not allowed' });
       try { ws.close(); } catch (e) {}
       return;
     }
-    subscribeStream(ws, { type: 'url', url: channelOrUrl, codec: codec }, scale);
+    subscribeStream(ws, { type: 'url', url: channelOrUrl, codec: codec, userAgent: ua }, scale);
     return;
   }
   if (channelOrUrl.indexOf('://') >= 0) {
@@ -4932,7 +5001,7 @@ function streamChannelOrUrl(ws, channelOrUrl, scale, codec) {
     try { ws.close(); } catch (e) {}
     return;
   }
-  subscribeStream(ws, { type: 'twitch', channel: channel, codec: codec }, scale);
+  subscribeStream(ws, { type: 'twitch', channel: channel, codec: codec, userAgent: ua }, scale);
 }
 
 function streamIptv(ws, token, scale, codec, start, userId) {
@@ -4941,12 +5010,14 @@ function streamIptv(ws, token, scale, codec, start, userId) {
     sendJson(ws, { type: 'error', message: 'IPTV playback session expired; choose the channel again' });
     try { ws.close(); } catch (e) {}
   };
-  if (!session) { expired(); return; }
+  if (!session) { streamLog('iptv', 'session missing, rejecting token=' + token); expired(); return; }
   // Playback grants are bound to the user who minted them.
   if (!userId || !session.userId || session.userId !== String(userId)) { expired(); return; }
+  streamLog('iptv', 'session valid: userId=' + (userId || '-') + ' source=' + (session.source || '-') + ' live=' + (session.type === 'live' ? '1' : '0'));
   if (session.source === 'public' || session.source === 'm3u') {
     // The URL was validated when the playback token was minted (against the
     // cached iptv-org playlist, or from a stored M3U channel); both are live-only.
+    streamLog('iptv', 'subscribing IPTV live stream: ' + session.url);
     subscribeStream(ws, {
       type: 'iptv', url: session.url,
       live: true,
@@ -4962,6 +5033,7 @@ function streamIptv(ws, token, scale, codec, start, userId) {
   // Seeking applies to provider VOD files only; live channels always join at
   // the live edge regardless of any start parameter.
   const seekStart = session.type === 'live' ? 0 : parseStart(start);
+  streamLog('iptv', 'subscribing IPTV VOD/seek: url=' + session.url + ' start=' + seekStart);
   subscribeStream(ws, {
     type: 'iptv', url: session.url,
     live: session.type === 'live',
@@ -5442,8 +5514,8 @@ function videoFormat(q, live) {
 }
 const YT_AUDIO_FORMAT = 'bestaudio[protocol^=http]/bestaudio/best';
 
-function ytDirectKey(videoId, kind, quality, live) {
-  return videoId + '|' + kind + (kind === 'video' ? '|' + quality : '') + (live ? '|live' : '');
+function ytDirectKey(videoId, kind, quality, live, userAgent) {
+  return videoId + '|' + kind + (kind === 'video' ? '|' + quality : '') + (live ? '|live' : '') + '|' + (userAgent || '');
 }
 
 function invalidateYouTubeDirect(key, url) {
@@ -5456,28 +5528,46 @@ function invalidateYouTubeDirect(key, url) {
 // opts.forceJs: skip the fast path and use yt-dlp's JS challenge solver
 function resolveYouTubeDirect(videoId, kind, quality, opts) {
   opts = opts || {};
-  const key = ytDirectKey(videoId, kind, quality, !!opts.live);
+  const userAgent = String(opts.userAgent || '').slice(0, 300);
+  const key = ytDirectKey(videoId, kind, quality, !!opts.live, userAgent);
   if (opts.refresh) {
     ytDirectCache.delete(key);
   } else {
     const cached = ytDirectCache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return Promise.resolve({ url: cached.url, key: key });
+    if (cached && cached.expiresAt > Date.now()) {
+      streamLog('yt-dlp', 'cache hit for ' + kind + ': ' + urlForLog(cached.url));
+      return Promise.resolve({ url: cached.url, key: key });
+    }
     if (cached) ytDirectCache.delete(key);
     const inflight = ytDirectPending.get(key);
-    if (inflight) return inflight;
+    if (inflight) {
+      streamLog('yt-dlp', 'joining in-flight resolution for ' + kind);
+      return inflight;
+    }
   }
 
   const fmt = kind === 'audio' ? YT_AUDIO_FORMAT : videoFormat(quality, !!opts.live);
   const watchUrl = 'https://www.youtube.com/watch?v=' + videoId;
   async function get(withJs) {
     const args = (withJs ? YTDLP_YT_ARGS_JS : YTDLP_YT_ARGS).concat(['-g', '-f', fmt, watchUrl]);
+    // Googlevideo/CDN validates that the User-Agent used during resolution matches
+    // the one used during playback; pass the browser's UA so both sides agree.
+    if (userAgent) args.push('--user-agent', userAgent);
     // Give the no-runtime fast path a short leash: from datacenter IPs the
     // YouTube JS challenge can make it hang until timeout, while the Node
     // solver fallback resolves in a few seconds. Keep a longer budget for the
     // solver path itself (it may fetch/cache the EJS component first).
-    const out = await execFileP(YT_DLP, args, { timeout: withJs ? 45000 : 15000 });
+    streamLog('yt-dlp', cmdForLog(YT_DLP, args));
+    let out;
+    try {
+      out = await execFileP(YT_DLP, args, { timeout: withJs ? 45000 : 15000 });
+    } catch (e) {
+      streamLog('yt-dlp', 'FAILED (' + (withJs ? 'js-solver' : 'fast') + '): ' + lastLine(e.stderr || e.message));
+      throw e;
+    }
     const first = out.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean)[0] || '';
     if (!isAllowedStreamUrl(first)) throw new Error('Could not resolve a playable stream URL');
+    streamLog('yt-dlp', 'resolved ' + kind + ': ' + urlForLog(first));
     return first;
   }
 
@@ -5569,12 +5659,19 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec, userAge
     // Resolve video and audio concurrently: live streams can need yt-dlp's
     // slow JS-challenge solver, and extracting the two URLs sequentially
     // doubled the wait before ffmpeg could start.
+    opts = Object.assign({ userAgent: userAgent }, opts || {});
     const results = await Promise.allSettled([
       resolveYouTubeDirect(videoId, 'video', q, opts),
       resolveYouTubeDirect(videoId, 'audio', null, opts),
     ]);
-    if (results[0].status === 'rejected') throw results[0].reason;
+    if (results[0].status === 'rejected') {
+      streamLog('youtube', 'video resolve failed for ' + videoId + ': ' + lastLine(results[0].reason && results[0].reason.message));
+      throw results[0].reason;
+    }
     // A video without an audio track is still watchable; keep going.
+    if (results[1].status === 'rejected') {
+      streamLog('youtube', 'audio resolve failed (continuing without audio): ' + lastLine(results[1].reason && results[1].reason.message));
+    }
     const audio = results[1].status === 'fulfilled' ? results[1].value : null;
     return { video: results[0].value, audio: audio };
   }
@@ -5582,6 +5679,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec, userAge
   async function spawnStream(info, from, retried) {
     if (closed) return;
     const hdr = await probeHdrInfo(null, info.video.url, procs);
+    streamLog('youtube', 'HDR probe done for video=' + videoId + ' ok=' + !!(hdr && hdr.ok) + ' retried=' + retried);
     if (closed) return;
     const args = ['-hide_banner', '-loglevel', 'error', '-fflags', '+genpts+discardcorrupt', '-analyzeduration', '2000000', '-probesize', '2000000'];
     // Hardware decode/upload (VA-API) happens on the input side, before -i.
@@ -5599,6 +5697,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec, userAge
     addInput(info.video.url);
     if (info.audio) addInput(info.audio.url);
     args.push.apply(args, videoEncodeArgs(rate, scale, codec, info.audio ? 1 : 0, hdrVideoFilter(scale, hdr)));
+    streamLog('youtube', 'ffmpeg spawn: ' + cmdForLog('ffmpeg', args));
     const ffmpeg = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
     procs.push(ffmpeg);
     const a = { ffmpeg: ffmpeg, from: from, started: false, pacer: null };
@@ -5639,6 +5738,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec, userAge
         // Tell the client where this stream actually begins (N seconds in).
         sendJson(ws, { type: 'offset', offset: from });
         sendJson(ws, { type: 'status', message: 'Streaming' });
+        streamLog('youtube', 'first data received');
       }
       // Send only whole 188-byte MPEG-TS packets: a WebSocket message boundary
       // that splits a packet corrupts the client-side TS demux (it assumes
@@ -5654,12 +5754,14 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec, userAge
       }
       tsTail = whole < buf.length ? Buffer.from(buf.subarray(whole)) : null;
     });
-    ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); });
+    ffmpeg.stderr.on('data', function (d) { errText = (errText + d.toString()).slice(-2000); streamLog('youtube', 'ffmpeg stderr: ' + redactSensitiveText(d.toString().trim())); });
     ffmpeg.on('error', function (e) {
+      streamLog('youtube', 'ffmpeg spawn error: ' + (e.message || e).slice(0, 200));
       errText = e.message;
       try { ffmpeg.stdout.destroy(); } catch (err) {}
     });
     ffmpeg.on('close', function (code) {
+      streamLog('youtube', 'ffmpeg exited code=' + code + ' started=' + a.started);
       clearTimeout(startupWatchdog);
       if (closed || attempt !== a) return;
       if (a.pacer) { try { a.pacer.stop(); } catch (e) {} a.pacer = null; }
@@ -5768,6 +5870,7 @@ wss.on('connection', function (ws, req) {
   let url;
   try { url = new URL(req.url, 'http://localhost'); } catch (e) { try { ws.close(); } catch (err) {} return; }
   const channelOrUrl = String(url.searchParams.get('channel') || url.searchParams.get('url') || '');
+  const channelOrUrlForLog = /^https?:\/\//i.test(channelOrUrl) ? urlForLog(channelOrUrl) : channelOrUrl;
   const videoId = String(url.searchParams.get('video') || '');
   const iptvToken = String(url.searchParams.get('iptv') || '');
   const stremioToken = String(url.searchParams.get('stremio') || '');
@@ -5783,6 +5886,11 @@ wss.on('connection', function (ws, req) {
     try { ws.close(); } catch (e) {}
     return;
   }
+
+  streamLog('ws', 'request video=' + (videoId || '-') + ' channel=' + channelOrUrlForLog + ' iptv=' + (iptvToken ? 'token' : '-') +
+    ' stremio=' + (stremioToken ? 'token' : '-') + ' quality=' + quality + ' codec=' + codec +
+    ' start=' + (url.searchParams.get('start') || '0') + ' live=' + (url.searchParams.get('live') === '1' ? '1' : '0') +
+    ' ua=' + JSON.stringify(String(req.headers['user-agent'] || '')));
 
   if (stremioToken) {
     stremio.streamOverWebSocket(ws, stremioToken, scale, codec, parseStart(url.searchParams.get('start')), req.userId);
@@ -5811,7 +5919,7 @@ wss.on('connection', function (ws, req) {
     return;
   }
 
-  streamChannelOrUrl(ws, channelOrUrl, scale, codec);
+  streamChannelOrUrl(ws, channelOrUrl, scale, codec, req);
 });
 
 // ============================================================
