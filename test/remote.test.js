@@ -88,6 +88,22 @@ global.fetch = async function (input, init) {
       },
     };
   }
+  if (host === 'api.twitch.tv' && url.pathname === '/helix/streams') {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: function () { return null; } },
+      json: async function () {
+        return {
+          data: [{
+            user_login: 'somechannel', user_name: 'SomeChannel', title: 'Live from the test',
+            game_name: 'Just Chatting', viewer_count: 1234,
+            thumbnail_url: 'https://static-cdn.jtvnw.net/previews-ttv/live_user_{width}x{height}.jpg',
+          }],
+        };
+      },
+    };
+  }
   // Stremio Cinemeta manifest + search catalog (fetchJsonRemote reads .text())
   if (host === 'cinemeta.test' && url.pathname === '/manifest.json') {
     return {
@@ -110,6 +126,18 @@ global.fetch = async function (input, init) {
       status: 200,
       headers: { get: function () { return null; } },
       text: async function () { return JSON.stringify({ metas: [{ id: 'tt100', type: 'movie', name: 'A Test Movie', releaseInfo: '2024', poster: 'https://img.test/p.jpg' }] }); },
+    };
+  }
+  if (host === 'cinemeta.test' && url.pathname === '/catalog/movie/top.json') {
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: function () { return null; } },
+      text: async function () {
+        return JSON.stringify({
+          metas: [{ id: 'tt100', type: 'movie', name: 'A Test Movie', releaseInfo: '2024', poster: 'https://img.test/p.jpg', imdbRating: '8.1' }],
+        });
+      },
     };
   }
   // IPTV public playlist (iptv-org) — a couple of channels.
@@ -163,6 +191,35 @@ test('global search aggregates YouTube, Twitch, IPTV and Stremio with deep-link 
 test('global search requires at least 2 characters', async () => {
   const r = await fetch(base + '/api/search?q=a');
   assert.equal(r.status, 400);
+});
+
+test('top content aggregates YouTube, Twitch, IPTV and Stremio with playable deep links', async () => {
+  const r = await fetch(base + '/api/top');
+  assert.equal(r.status, 200);
+  const d = await r.json();
+  assert.deepEqual(Object.keys(d.results).sort(), ['iptv', 'stremio', 'twitch', 'youtube']);
+  assert.equal(d.results.youtube[0].path, '/youtube/#v=dQw4w9WgXcQ');
+  assert.equal(d.results.youtube[0].thumb, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg');
+  assert.equal(d.results.twitch[0].path, '/twitch-client/#c=somechannel');
+  assert.match(d.results.twitch[0].subtitle, /1,234 viewers/);
+  assert.match(d.results.iptv[0].path, /^\/iptv\/#type=live&id=[0-9a-f]{12}$/);
+  assert.equal(d.results.stremio[0].path, '/stremio/#type=movie&id=tt100');
+  assert.match(d.results.stremio[0].subtitle, /2024/);
+  const raw = JSON.stringify(d);
+  assert.ok(!raw.includes('stream.news.test'), 'stream URLs must not leak');
+  assert.ok(!raw.includes('cinemeta.test'), 'add-on URLs must not leak');
+  assert.ok(!raw.includes('jtvnw.net/previews-ttv/live_user_{width}'), 'thumbnail template is expanded');
+  assert.ok(d.results.youtube.every(function (x) { return !/^https?:/.test(x.path); }), 'paths stay same-origin');
+
+  // IPTV deep-link resolver returns the normalized channel for the shelf id.
+  const id = d.results.iptv[0].id;
+  const ch = await fetch(base + '/api/iptv/channel?type=live&id=' + id + '&source=public');
+  assert.equal(ch.status, 200);
+  const channel = await ch.json();
+  assert.equal(channel.item.name, 'News Channel');
+  assert.equal(channel.item.id, id);
+  assert.equal((await fetch(base + '/api/iptv/channel?type=live&id=bad&source=public')).status, 400);
+  assert.equal((await fetch(base + '/api/iptv/channel?type=bad&id=' + id + '&source=public')).status, 400);
 });
 
 test('phone remote pairs with a code, relays commands to the screen and rejects unsafe paths', async () => {

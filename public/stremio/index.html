@@ -2052,9 +2052,17 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
   // ---------- init ----------
   renderIcons();
-  // Deep link from the phone remote / global search: /stremio/#q=<text>
+  // Deep link from the hub top shelves: /stremio/#type=movie&id=tt...
   (function () {
-    var m = /(?:^|[#&])q=([^&]+)/i.exec(location.hash || '');
+    var hash = location.hash || '';
+    var mt = /(?:^|[#&])type=([A-Za-z0-9_-]{1,32})/.exec(hash);
+    var mi = /(?:^|[#&])id=([A-Za-z0-9][A-Za-z0-9._:-]{0,255})/.exec(hash);
+    if (mt && mi) {
+      setTimeout(function () { openDetails({ type: mt[1], id: mi[1], name: '' }); }, 600);
+      return;
+    }
+    // Deep link from the phone remote / global search: /stremio/#q=<text>
+    var m = /(?:^|[#&])q=([^&]+)/i.exec(hash);
     if (!m) return;
     var q = '';
     try { q = decodeURIComponent(m[1]).trim().slice(0, 80); } catch (e) { q = ''; }

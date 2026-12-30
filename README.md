@@ -388,6 +388,7 @@ When no provider is configured — or the account check reports an expired subsc
 | `GET` | `/api/iptv/account` | Provider connection status and account expiry/connections (never returns the password) |
 | `GET` | `/api/iptv/categories?type=live\|vod\|series` | Categories/groups for Live TV, Movies or Series |
 | `GET` | `/api/iptv/list?type=live\|vod\|series[&category_id=ID&q=TEXT&offset=0&limit=60]` | Paginated channel/movie/series catalog |
+| `GET` | `/api/iptv/channel?type=live\|vod\|series&id=ID[&source=public]` | Resolve one channel/movie/series by opaque id for deep links (returns the normalized item only; never URLs or headers) |
 | `GET` | `/api/iptv/series/ID` | Series seasons and episodes |
 | `GET` | `/api/iptv/epg?stream_id=ID` | Short now/next program guide for a live channel |
 | `POST` | `/api/iptv/play?type=live\|vod\|series&id=ID[&extension=EXT][&codec=h264\|h265]` | Create an opaque playback token; use it with `/ws/stream?iptv=TOKEN&quality=720` (audio is AAC) |
@@ -410,6 +411,7 @@ When no provider is configured — or the account check reports an expired subsc
 | `POST` | `/api/remote/command` | Phone sends `{"type":"open","path":"/youtube/#v=..."}` (same-origin paths only), `{"type":"control","cmd":"pause\|play\|reload\|back"}` or `{"type":"toast","text":"..."}` |
 | `POST` | `/api/remote/disconnect` | Either side revokes the pairing immediately |
 | `GET` | `/api/search?q=TEXT` | One search across YouTube, Twitch, IPTV (provider or free public channels) and Stremio add-ons; returns deep-link paths per result, per-source errors never fail the whole search |
+| `GET` | `/api/top` | Top picks for the hub shelves: trending YouTube videos, top live Twitch streams, IPTV live channels (provider or public list) and popular Stremio movies/series. Same item shape and deep links as `/api/search`; per-source errors never fail the response |
 | `GET` | `/api/twitch/chat?channel=LOGIN&after=SEQ` | Read-only Twitch chat relayed server-side from the public IRC WebSocket (anonymous `justinfan` join, 80-message ring buffer, idle connections closed after 5 minutes) |
 
 The remote button (📱) in each client's header opens the pairing QR. The channel lives in `sessionStorage`, so it survives the phone navigating the screen between pages. Player pause/play control uses the most recently created WebCodecs player; pages without an active player fall back to navigation-only commands.
@@ -453,7 +455,7 @@ For YouTube, `source` in catalog responses is `"api"` when `YOUTUBE_API_KEY` is 
 
 ### Hub (`/`)
 
-The landing page groups everything like an entertainment dashboard: a hero with direct entries into the clients, a **Watch** card grid (YouTube, Twitch, IPTV & Live TV, Stremio), a three-step **From your phone to your Tesla** section explaining the phone remote, a **one-search-everything** box wired to `/api/search` (results deep-link straight into the matching client), a **Built for the cabin** shelf (charge break, M3U playlists, Twitch chat, HDR/Dolby Vision, privacy, encrypted backups) and a passenger/parked-only safety footer.
+The landing page groups everything like an entertainment dashboard: a hero with direct entries into the clients, **Top right now** shelves loaded from `/api/top` with horizontal rails of trending YouTube videos, live Twitch streams, IPTV channels and popular Stremio titles (each card deep-links straight into the matching client, with posters for Stremio and 16:9 thumbnails elsewhere), a **Watch** card grid (YouTube, Twitch, IPTV & Live TV, Stremio), a three-step **From your phone to your Tesla** section explaining the phone remote, a **one-search-everything** box wired to `/api/search` (results deep-link straight into the matching client), a **Built for the cabin** shelf (charge break, M3U playlists, Twitch chat, HDR/Dolby Vision, privacy, encrypted backups) and a passenger/parked-only safety footer.
 
 ### Probe (`/probe/`)
 

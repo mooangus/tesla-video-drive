@@ -1539,6 +1539,17 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
   // ---------- init ----------
   renderIcons();
+  // Deep link from the hub top shelves: /iptv/#type=live&id=<id>
+  function playDeepLink() {
+    var hash = location.hash || '';
+    var mt = /(?:^|[#&])type=(live|vod|series)(?:&|$)/i.exec(hash);
+    var mi = /(?:^|[#&])id=([0-9a-f]{12}|\d{1,20})(?:&|$)/i.exec(hash);
+    if (!mt || !mi) return;
+    var qs = 'type=' + encodeURIComponent(mt[1]) + '&id=' + encodeURIComponent(mi[1]) + (publicMode ? '&source=public' : '');
+    json('/api/iptv/channel?' + qs).then(function (d) {
+      if (d && d.item) playItem(d.item);
+    }).catch(function (e) { setNotice(e.message || 'Channel unavailable.', true); });
+  }
   // Deep link from the phone remote / global search: /iptv/#q=<text>
   (function () {
     var m = /(?:^|[#&])q=([^&]+)/i.exec(location.hash || '');
@@ -1575,6 +1586,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     loadCategories().then(function () { loadList(false); }).then(function () {
       // loadList clears notices; re-show why free channels are being listed.
       if (publicMode && publicNotice) setNotice(publicNotice, false);
+      playDeepLink();
     });
   });
 })();

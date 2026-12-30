@@ -1177,6 +1177,68 @@ function createStremio() {
     return { query: q, items: items, searchAvailable: true, errors: errors };
   }
 
+  // Popular/top items across the configured add-ons, used by the hub's
+  // "top right now" shelves. Prefers movie/series catalogs named top/popular
+  // and never asks for catalogs that require a genre.
+  async function topItems(limit) {
+    const max = Math.max(1, Math.min(24, parseInt(limit, 10) || 12));
+    const records = await getAddonRecords();
+    const selected = [];
+    const seenCatalogs = new Set();
+    for (const record of records) {
+      if (!record.manifest || selected.length >= 6) continue;
+      const candidates = record.catalogs.filter(function (c) {
+        return !c.extraRequired.length && (c.type === 'movie' || c.type === 'series');
+      }).sort(function (a, b) {
+        const aTop = /(?:^|[^a-z])(top|popular|trending)(?:[^a-z]|$)/i.test(a.id + ' ' + a.name) ? 0 : 1;
+        const bTop = /(?:^|[^a-z])(top|popular|trending)(?:[^a-z]|$)/i.test(b.id + ' ' + b.name) ? 0 : 1;
+        return aTop - bTop;
+      });
+      for (const type of ['movie', 'series']) {
+        if (selected.length >= 6) break;
+        const catalog = candidates.find(function (c) { return c.type === type; });
+        if (!catalog) continue;
+        const key = record.key + ':' + catalog.type + ':' + catalog.id;
+        if (seenCatalogs.has(key)) continue;
+        seenCatalogs.add(key);
+        selected.push({ record: record, catalog: catalog });
+      }
+    }
+    if (!selected.length) return { items: [], errors: [] };
+    const settled = await Promise.allSettled(selected.map(function (task) {
+      return fetchCatalog(task.record, task.catalog, { skip: 0 });
+    }));
+    const lists = [];
+    const errors = [];
+    settled.forEach(function (result, i) {
+      if (result.status === 'rejected') {
+        errors.push({
+          addon: selected[i].record.name,
+          message: (result.reason && result.reason.message) || 'Could not load catalog',
+        });
+        return;
+      }
+      lists.push(result.value.metas || []);
+    });
+    const items = [];
+    const seen = new Set();
+    let progress = true;
+    for (let idx = 0; progress && items.length < max; idx++) {
+      progress = false;
+      for (const list of lists) {
+        const meta = list[idx];
+        if (!meta) continue;
+        progress = true;
+        const key = meta.type + ':' + meta.id;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        items.push(meta);
+        if (items.length >= max) break;
+      }
+    }
+    return { items: items, errors: errors };
+  }
+
   function attach(app, attachHooks) {
     hooks.subscribeStream = attachHooks && attachHooks.subscribeStream;
     hooks.parseStart = attachHooks && attachHooks.parseStart;
@@ -1686,6 +1748,7 @@ function createStremio() {
     attach: attach,
     streamOverWebSocket: streamOverWebSocket,
     searchAddons: function (q) { return searchAddons(q); },
+    topItems: function (limit) { return topItems(limit); },
   };
 }
 

@@ -2701,6 +2701,36 @@ app.get('/api/iptv/search', async function (req, res) {
   res.set('Cache-Control', 'private, max-age=15').json({ query: q, groups: groups, total: total, partial: errors.length > 0 });
 });
 
+// Resolve one channel/movie/series by opaque id for deep links (hub top
+// shelves, phone remote). Stream URLs and headers never leave the server.
+app.get('/api/iptv/channel', async function (req, res) {
+  const type = iptvType(String(req.query.type || 'live'));
+  if (!type) return res.status(400).json({ error: 'type must be live, vod or series' });
+  if (iptvPublicRequested(req)) {
+    let catalog;
+    try { catalog = await iptvPublicCatalog(); } catch (e) {
+      return res.status(502).json({ error: e.message || 'Could not load the public channel list' });
+    }
+    const id = String(req.query.id || '');
+    if (!/^[0-9a-f]{12}$/.test(id)) return res.status(400).json({ error: 'Invalid channel id' });
+    const item = catalog.byId.get(id);
+    if (!item) return res.status(404).json({ error: 'That channel is no longer in the public list \u2014 refresh and pick it again' });
+    return res.set('Cache-Control', 'private, max-age=60').json({ item: iptvPublicListItem(item) });
+  }
+  const cfg = iptvReady(res);
+  if (!cfg) return;
+  const id = iptvId(String(req.query.id || ''));
+  if (!id) return res.status(400).json({ error: 'Invalid channel id' });
+  try {
+    const items = await iptvSearchCatalog(cfg, type);
+    const item = items.find(function (x) { return x.id === id; });
+    if (!item) return res.status(404).json({ error: 'Channel not found' });
+    res.set('Cache-Control', 'private, max-age=60').json({ item: item });
+  } catch (e) {
+    res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load channel' });
+  }
+});
+
 app.get('/api/iptv/series/:id', async function (req, res) {
   const cfg = iptvReady(res);
   if (!cfg) return;
@@ -3955,6 +3985,83 @@ app.get('/api/search', async function (req, res) {
     }),
   ]);
   res.set('Cache-Control', 'no-store').json({ query: q, results: results, errors: errors });
+});
+
+// ============================================================
+// TOP RIGHT NOW: popular items from every supported source for the hub.
+// Same item shape and same-origin deep links as global search; each source
+// is independent and a failing source never fails the whole response.
+// ============================================================
+app.get('/api/top', async function (req, res) {
+  const results = {};
+  const errors = {};
+  function remember(source, promise, map) {
+    return promise.then(function (items) {
+      const list = (items || []).slice(0, 12).map(map).filter(Boolean);
+      if (list.length) results[source] = list;
+    }, function (e) {
+      const msg = redactSensitiveText(String((e && e.message) || 'Unavailable')).slice(0, 160);
+      errors[source] = msg || 'Unavailable';
+    });
+  }
+  await Promise.all([
+    remember('youtube', getCatalog(YOUTUBE_API_KEY ? 'trending' : 'music').then(function (d) { return d.items; }), function (v) {
+      if (!v || !isYouTubeId(v.id)) return null;
+      return {
+        source: 'youtube', kind: v.live ? 'live' : 'video', id: v.id,
+        title: v.title || v.id, subtitle: v.channel || '',
+        duration: (typeof v.duration === 'number' && isFinite(v.duration)) ? Math.round(v.duration) : null,
+        live: !!v.live, thumb: 'https://i.ytimg.com/vi/' + v.id + '/mqdefault.jpg',
+        path: '/youtube/#v=' + v.id,
+      };
+    }),
+    remember('twitch', (async function () {
+      const token = await twitchPublicToken(req);
+      const body = await twitchHelix('streams', new URLSearchParams({ first: '12' }), token);
+      return body.data || [];
+    })(), function (s) {
+      const login = String((s && s.user_login) || '').toLowerCase();
+      if (!/^[a-z0-9_]{1,25}$/.test(login)) return null;
+      const viewers = parseInt(s.viewer_count, 10) || 0;
+      return {
+        source: 'twitch', kind: 'channel', id: login,
+        title: s.title || s.user_name || login,
+        subtitle: [s.user_name || login, s.game_name || '', viewers > 0 ? viewers.toLocaleString('en-US') + ' viewers' : ''].filter(Boolean).join(' \u00b7 '),
+        live: true, thumb: twitchImageUrl(s.thumbnail_url, 640, 360),
+        path: '/twitch-client/#c=' + login,
+      };
+    }),
+    remember('iptv', (async function () {
+      const cfg = iptvConfig();
+      if (cfg) return iptvSearchCatalog(cfg, 'live');
+      return (await iptvPublicCatalog()).channels;
+    })(), function (ch) {
+      if (!ch || !ch.id || !ch.name) return null;
+      const group = (ch.groups && ch.groups[0]) || '';
+      return {
+        source: 'iptv', kind: 'channel', id: ch.id, title: ch.name,
+        subtitle: 'Live TV' + (group ? ' \u00b7 ' + group : ''),
+        live: true, thumb: ch.logo || '',
+        path: '/iptv/#type=live&id=' + encodeURIComponent(ch.id),
+      };
+    }),
+    remember('stremio', stremio.topItems(12).then(function (d) {
+      if (d.errors && d.errors.length && !(d.items || []).length) {
+        throw new Error(d.errors[0].addon + ': ' + d.errors[0].message);
+      }
+      return d.items;
+    }), function (m) {
+      if (!m || !m.id || !m.type) return null;
+      const label = m.type === 'series' ? 'Series' : (m.type === 'movie' ? 'Movie' : m.type);
+      return {
+        source: 'stremio', kind: m.type, id: m.id, title: m.name || m.id,
+        subtitle: [m.releaseInfo || '', label, m.imdbRating ? '\u2605 ' + m.imdbRating : ''].filter(Boolean).join(' \u00b7 '),
+        live: false, thumb: m.poster || '',
+        path: '/stremio/#type=' + encodeURIComponent(m.type) + '&id=' + encodeURIComponent(m.id),
+      };
+    }),
+  ]);
+  res.set('Cache-Control', 'no-store').json({ results: results, errors: errors });
 });
 
 // ============================================================
