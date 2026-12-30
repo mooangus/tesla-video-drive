@@ -56,6 +56,10 @@ global.fetch = async function (input, init) {
       status: 200, headers: { 'content-type': 'audio/x-mpegurl' },
     });
   }
+  // dpaste.com is unreachable in tests so backups fall back to server storage.
+  if (url.hostname === 'dpaste.com' || url.hostname.endsWith('.dpaste.com')) {
+    throw new Error('dpaste unavailable in tests');
+  }
   return realFetch(input, init);
 };
 
@@ -263,4 +267,106 @@ test('per-user data survives a server restart', async () => {
   assert.deepEqual((await r.json()).settings, {});
   r = await fetch(base + '/api/iptv/m3u', { headers: { Cookie: bobCookie } });
   assert.deepEqual((await r.json()).playlists, []);
+});
+
+test('profile backup and restore covers the entire user profile', async () => {
+  // Give alice a full profile: IPTV settings, M3U playlist, Stremio add-on,
+  // page settings and (via login) a YouTube account.
+  let r = await fetch(base + '/api/iptv/settings', {
+    method: 'PUT', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ baseUrl: 'http://provider.example:8080', username: 'alice', password: 'alice-iptv-secret' }),
+  });
+  assert.equal(r.status, 200);
+
+  r = await fetch(base + '/api/iptv/m3u', {
+    method: 'POST', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://iso-m3u.test/list.m3u', name: 'Alice TV' }),
+  });
+  assert.equal(r.status, 201);
+
+  r = await fetch(base + '/api/stremio/addons', {
+    method: 'POST', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://iso-addon.test/manifest.json' }),
+  });
+  assert.ok(r.status === 201 || r.status === 409, 'add-on added or already present');
+
+  r = await fetch(base + '/api/settings/youtube', {
+    method: 'PUT', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ settings: { yt_format: 'h265', yt_vol: '70' } }),
+  });
+  assert.equal(r.status, 200);
+
+  const meA = await (await fetch(base + '/api/auth/me', { headers: { Cookie: aliceCookie } })).json();
+
+  // Alice creates a profile backup. dpaste is unavailable so it is stored on
+  // this server; the key travels only in the link fragment.
+  r = await fetch(base + '/api/profile/backup', { method: 'POST', headers: { Cookie: aliceCookie } });
+  assert.equal(r.status, 201);
+  const backup = await r.json();
+  assert.equal(backup.storage, 'server');
+  assert.equal(backup.youtube, false, 'no YouTube account connected yet');
+  assert.equal(backup.twitch, false, 'no Twitch account connected yet');
+  assert.equal(backup.iptv, true, 'IPTV settings included');
+  assert.ok(backup.m3u >= 1, 'M3U playlist included');
+  assert.equal(backup.settings, 2, 'settings pages included');
+  assert.equal(backup.stremioAddons, 1, 'Stremio add-on included');
+  assert.match(backup.url, /#k=[A-Za-z0-9_-]{43}$/);
+  assert.ok(backup.url.indexOf('/api/profile/backup/') >= 0);
+
+  // Restoring alice's own server backup works and restores her profile data.
+  r = await fetch(base + '/api/profile/restore', {
+    method: 'POST', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: backup.url }),
+  });
+  assert.equal(r.status, 200);
+  const restored = await r.json();
+  assert.equal(restored.restoredProfile, true);
+  assert.equal(restored.youtube, 0, 'no YouTube account to restore');
+  assert.equal(restored.twitch, 0);
+  assert.equal(restored.iptv, 1);
+  assert.ok(restored.m3u >= 1, 'M3U playlists restored');
+  assert.equal(restored.settings, 2);
+  assert.equal(restored.stremioAddons, 1);
+
+  // Alice's settings came back from the restored profile.
+  r = await fetch(base + '/api/settings/youtube', { headers: { Cookie: aliceCookie } });
+  assert.deepEqual((await r.json()).settings, { yt_format: 'h265', yt_vol: '70' });
+
+  // Bob cannot restore alice's server-stored backup: backups are user-scoped.
+  r = await fetch(base + '/api/profile/restore', {
+    method: 'POST', headers: { Cookie: bobCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: backup.url }),
+  });
+  assert.equal(r.status, 404, "bob can't access alice's server backup");
+
+  // Bob's own profile is untouched by the failed restore.
+  r = await fetch(base + '/api/iptv/settings', { headers: { Cookie: bobCookie } });
+  assert.equal((await r.json()).settings.configured, false);
+  r = await fetch(base + '/api/auth/me', { headers: { Cookie: aliceCookie } });
+  assert.equal((await r.json()).userId, meA.userId);
+});
+
+test('profile backup/restore rejects invalid and missing links', async () => {
+  // Invalid link shape.
+  let r = await fetch(base + '/api/profile/restore', {
+    method: 'POST', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'not-a-link' }),
+  });
+  assert.equal(r.status, 400);
+
+  // Unknown server backup id.
+  r = await fetch(base + '/api/profile/restore', {
+    method: 'POST', headers: { Cookie: aliceCookie, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: base + '/api/profile/backup/' + 'a'.repeat(32) + '#k=' + 'b'.repeat(43) }),
+  });
+  assert.equal(r.status, 404);
+
+  // Restoring requires a signed-in user.
+  r = await fetch(base + '/api/profile/backup', { method: 'POST' });
+  assert.equal(r.status, 401);
+  r = await fetch(base + '/api/profile/restore', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'x' }),
+  });
+  assert.equal(r.status, 401);
 });

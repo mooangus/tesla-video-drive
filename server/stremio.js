@@ -109,7 +109,7 @@ function parseBackupLink(raw) {
     const hashIdx = text.indexOf('#');
     const pathPart = hashIdx >= 0 ? text.slice(0, hashIdx) : text;
     const hash = hashIdx >= 0 ? text.slice(hashIdx + 1) : '';
-    const m = /^\/api\/stremio\/backup\/([a-f0-9]{32})\/?$/.exec(pathPart);
+    const m = /^\/api\/(?:stremio|profile)\/backup\/([a-f0-9]{32})\/?$/.exec(pathPart);
     if (!m) return null;
     const key = keyFromHash(hash);
     return key ? { kind: 'server', id: m[1], key: key, href: '' } : null;
@@ -127,7 +127,7 @@ function parseBackupLink(raw) {
     return { kind: 'dpaste', id: m[1], key: key };
   }
   if (url.protocol === 'https:' || url.protocol === 'http:') {
-    const m = /^\/api\/stremio\/backup\/([a-f0-9]{32})\/?$/.exec(url.pathname);
+    const m = /^\/api\/(?:stremio|profile)\/backup\/([a-f0-9]{32})\/?$/.exec(url.pathname);
     if (!m) return null;
     return { kind: 'server', id: m[1], key: key, href: url.protocol + '//' + url.host + url.pathname };
   }
@@ -178,13 +178,122 @@ function decryptBackupEnvelope(envelope, key) {
     err.httpStatus = 400;
     throw err;
   }
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
-      || payload.format !== 'tvd-stremio-backup' || payload.version !== 1 || !Array.isArray(payload.addons)) {
-    const err = new Error('Backup data is not a supported Stremio settings backup');
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    const err = new Error('Backup data is not a supported backup');
     err.httpStatus = 400;
     throw err;
   }
-  return payload;
+  const format = String(payload.format || '');
+  const version = Number(payload.version || 0);
+  if ((format === 'tvd-stremio-backup' && version === 1)
+      || (format === 'tvd-profile-backup' && version === 2)) {
+    return payload;
+  }
+  const err = new Error('Backup data is not a supported backup format');
+  err.httpStatus = 400;
+  throw err;
+}
+
+
+// Backup/restore transport helpers (module-level so both the Stremio routes
+// and the profile routes can reuse them). They depend only on module-level
+// constants and globals, never on createStremio state.
+async function dpasteRequest(url, opts, timeoutMs) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, Object.assign({}, opts, {
+        redirect: 'error',
+        headers: Object.assign({ 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                              (opts && opts.headers) || {}),
+        signal: AbortSignal.timeout(timeoutMs || 10000),
+      }));
+    } catch (e) {
+      const err = new Error('Could not reach the backup service (dpaste.com)');
+      err.httpStatus = 502;
+      throw err;
+    }
+    if (res && res.status === 429 && attempt === 0) {
+      await new Promise(function (resolve) { setTimeout(resolve, 1500); });
+      continue;
+    }
+    return res;
+  }
+  return null;
+}
+
+async function uploadBackupToDpaste(envelopeText) {
+  const form = new URLSearchParams();
+  form.set('content', envelopeText);
+  form.set('syntax', 'json');
+  form.set('title', 'TVD profile backup');
+  form.set('expiry_days', String(BACKUP_EXPIRY_DAYS));
+  const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/api/v2/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'text/plain' },
+    body: form.toString(),
+  }, 10000);
+  if (!res || !res.ok) {
+    const err = new Error(res && res.status === 429
+      ? 'Backup service is rate limiting requests; try again in a moment'
+      : 'Backup service returned HTTP ' + ((res && res.status) || 'error'));
+    err.httpStatus = 502;
+    throw err;
+  }
+  const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '';
+  let pasteUrl = String(location || '').trim();
+  if (!pasteUrl && typeof res.text === 'function') {
+    try { pasteUrl = String(await res.text()).trim().split(/\s+/)[0]; } catch (e) {}
+  }
+  const match = /^https:\/\/dpaste\.com\/([A-Za-z0-9]{4,32})$/.exec(pasteUrl);
+  if (!match) {
+    const err = new Error('Backup service returned an invalid link');
+    err.httpStatus = 502;
+    throw err;
+  }
+  return 'https://' + BACKUP_PASTE_HOST + '/' + match[1];
+}
+
+async function downloadBackupFromDpaste(id) {
+  const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/' + id + '.txt', {
+    method: 'GET',
+    headers: { Accept: 'text/plain' },
+  }, 10000);
+  if (res && res.status === 429) {
+    const err = new Error('Backup service is rate limiting requests; try again in a moment');
+    err.httpStatus = 502;
+    throw err;
+  }
+  if (res && res.status === 404) {
+    const err = new Error('Backup not found or expired');
+    err.httpStatus = 404;
+    throw err;
+  }
+  if (!res || !res.ok) {
+    const err = new Error('Backup service returned HTTP ' + ((res && res.status) || 'error'));
+    err.httpStatus = 502;
+    throw err;
+  }
+  const contentLength = res.headers && typeof res.headers.get === 'function'
+    ? Number(res.headers.get('content-length')) : 0;
+  if (contentLength && contentLength > MAX_BACKUP_REMOTE_BYTES) {
+    const err = new Error('Backup file is too large');
+    err.httpStatus = 502;
+    throw err;
+  }
+  let text;
+  try { text = await res.text(); } catch (e) {
+    const err = new Error('Could not read the backup file');
+    err.httpStatus = 502;
+    throw err;
+  }
+  text = String(text || '');
+  if (text.length > MAX_BACKUP_REMOTE_BYTES) {
+    const err = new Error('Backup file is too large');
+    err.httpStatus = 502;
+    throw err;
+  }
+  return text;
 }
 
 function cleanOneLine(value, max) {
@@ -593,105 +702,7 @@ function createStremio(userStore) {
     return '';
   }
 
-  async function dpasteRequest(url, opts, timeoutMs) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let res;
-      try {
-        res = await fetch(url, Object.assign({}, opts, {
-          redirect: 'error',
-          headers: Object.assign({ 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36', 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                            (opts && opts.headers) || {}),
-          signal: AbortSignal.timeout(timeoutMs || 10000),
-        }));
-      } catch (e) {
-        const err = new Error('Could not reach the backup service (dpaste.com)');
-        err.httpStatus = 502;
-        throw err;
-      }
-      if (res && res.status === 429 && attempt === 0) {
-        await new Promise(function (resolve) { setTimeout(resolve, 1500); });
-        continue;
-      }
-      return res;
-    }
-    return null;
-  }
-
-  async function uploadBackupToDpaste(envelopeText) {
-    const form = new URLSearchParams();
-    form.set('content', envelopeText);
-    form.set('syntax', 'json');
-    form.set('title', 'TVD Stremio backup');
-    form.set('expiry_days', String(BACKUP_EXPIRY_DAYS));
-    const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/api/v2/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8', Accept: 'text/plain' },
-      body: form.toString(),
-    }, 10000);
-    if (!res || !res.ok) {
-      const err = new Error(res && res.status === 429
-        ? 'Backup service is rate limiting requests; try again in a moment'
-        : 'Backup service returned HTTP ' + ((res && res.status) || 'error'));
-      err.httpStatus = 502;
-      throw err;
-    }
-    const location = res.headers && typeof res.headers.get === 'function' ? res.headers.get('location') : '';
-    let pasteUrl = String(location || '').trim();
-    if (!pasteUrl && typeof res.text === 'function') {
-      try { pasteUrl = String(await res.text()).trim().split(/\s+/)[0]; } catch (e) {}
-    }
-    const match = /^https:\/\/dpaste\.com\/([A-Za-z0-9]{4,32})$/.exec(pasteUrl);
-    if (!match) {
-      const err = new Error('Backup service returned an invalid link');
-      err.httpStatus = 502;
-      throw err;
-    }
-    return 'https://' + BACKUP_PASTE_HOST + '/' + match[1];
-  }
-
-  async function downloadBackupFromDpaste(id) {
-    const res = await dpasteRequest('https://' + BACKUP_PASTE_HOST + '/' + id + '.txt', {
-      method: 'GET',
-      headers: { Accept: 'text/plain' },
-    }, 10000);
-    if (res && res.status === 429) {
-      const err = new Error('Backup service is rate limiting requests; try again in a moment');
-      err.httpStatus = 502;
-      throw err;
-    }
-    if (res && res.status === 404) {
-      const err = new Error('Backup not found or expired');
-      err.httpStatus = 404;
-      throw err;
-    }
-    if (!res || !res.ok) {
-      const err = new Error('Backup service returned HTTP ' + ((res && res.status) || 'error'));
-      err.httpStatus = 502;
-      throw err;
-    }
-    const contentLength = res.headers && typeof res.headers.get === 'function'
-      ? Number(res.headers.get('content-length')) : 0;
-    if (contentLength && contentLength > MAX_BACKUP_REMOTE_BYTES) {
-      const err = new Error('Backup file is too large');
-      err.httpStatus = 502;
-      throw err;
-    }
-    let text;
-    try { text = await res.text(); } catch (e) {
-      const err = new Error('Could not read the backup file');
-      err.httpStatus = 502;
-      throw err;
-    }
-    text = String(text || '');
-    if (text.length > MAX_BACKUP_REMOTE_BYTES) {
-      const err = new Error('Backup file is too large');
-      err.httpStatus = 502;
-      throw err;
-    }
-    return text;
-  }
-
-  function configuredEntries(userId) {
+    function configuredEntries(userId) {
     const entries = [];
     const seen = new Set();
     function add(raw, source) {
@@ -1737,3 +1748,14 @@ module.exports.isSafeRemoteUrl = isSafeRemoteUrl;
 module.exports.normalizeAddonInput = normalizeAddonInput;
 module.exports.hostBlocked = hostBlocked;
 module.exports.validateManifest = validateManifest;
+module.exports.encryptBackupPayload = encryptBackupPayload;
+module.exports.decryptBackupEnvelope = decryptBackupEnvelope;
+module.exports.parseBackupLink = parseBackupLink;
+module.exports.dpasteRequest = dpasteRequest;
+module.exports.uploadBackupToDpaste = uploadBackupToDpaste;
+module.exports.downloadBackupFromDpaste = downloadBackupFromDpaste;
+module.exports.MAX_BACKUP_PAYLOAD_BYTES = MAX_BACKUP_PAYLOAD_BYTES;
+module.exports.MAX_BACKUP_REMOTE_BYTES = MAX_BACKUP_REMOTE_BYTES;
+module.exports.BACKUP_EXPIRY_DAYS = BACKUP_EXPIRY_DAYS;
+module.exports.SERVER_BACKUP_ID_RE = SERVER_BACKUP_ID_RE;
+

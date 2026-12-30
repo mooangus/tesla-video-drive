@@ -11,6 +11,27 @@ const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { createStreamPacer } = require('./stream-pacer');
 const createStremio = require('./stremio');
+const {
+  encryptBackupPayload,
+  decryptBackupEnvelope,
+  parseBackupLink,
+  uploadBackupToDpaste,
+  downloadBackupFromDpaste,
+  normalizeAddonInput,
+  MAX_BACKUP_PAYLOAD_BYTES,
+  MAX_BACKUP_REMOTE_BYTES,
+  BACKUP_EXPIRY_DAYS,
+  SERVER_BACKUP_ID_RE,
+} = require('./stremio');
+
+function serverOrigin(req) {
+  const origin = (req.headers && req.headers.origin) || '';
+  if (/^https?:\/\/[^\s/]+$/.test(origin)) return origin.replace(/\/+$/, '');
+  const host = (req.headers && req.headers.host) || '';
+  const proto = ((req.headers && req.headers['x-forwarded-proto']) || '').split(',')[0].trim() || 'http';
+  if (host && /^[\w.-]+(:\d+)?$/.test(host)) return proto + '://' + host;
+  return '';
+}
 const createRemote = require('./remote');
 const createTwitchChat = require('./twitch-chat');
 const { isSafeRemoteUrl } = require('./stremio');
@@ -4817,6 +4838,277 @@ stremio.attach(app, {
   subscribeStream: subscribeStream,
   parseStart: parseStart,
   sendJson: sendJson,
+});
+
+// ============================================================
+// PER-USER PROFILE BACKUP / RESTORE
+// Encrypted backup of the signed-in user's entire profile: app login
+// identity, YouTube/Twitch OAuth tokens, IPTV settings and M3U playlists,
+// per-page settings and Stremio add-ons. The payload is encrypted with a
+// random AES-256-GCM key; the key lives only in the backup link fragment
+// and never reaches the server, so IPTV credentials and OAuth refresh
+// tokens are never exposed. Links are valid for 365 days.
+// ============================================================
+
+function profileBackupPayload(store, userId) {
+  const user = store.getUser(userId) || {};
+  const youtube = store.getYouTubeAccount(userId) || null;
+  const twitch = store.getTwitchAccount(userId) || null;
+  const iptv = store.getIptvSettings(userId) || null;
+  const m3u = store.getM3uPlaylists(userId) || [];
+  const settings = store.getAllSettings(userId) || {};
+  const addons = store.getStremioAddons(userId) || [];
+  return {
+    format: 'tvd-profile-backup',
+    version: 2,
+    createdAt: new Date().toISOString(),
+    user: {
+      kind: user.kind || '',
+      googleSub: user.googleSub || '',
+      email: user.email || '',
+      name: user.name || '',
+      picture: user.picture || '',
+    },
+    youtube: youtube ? {
+      refreshToken: youtube.refreshToken || '',
+      accessToken: youtube.accessToken || '',
+      expiresAt: youtube.expiresAt || 0,
+      scope: youtube.scope || '',
+      user: youtube.user || {},
+    } : null,
+    twitch: twitch ? { accessToken: twitch.accessToken || '', user: twitch.user || {} } : null,
+    iptv: iptv,
+    m3u: m3u,
+    settings: settings,
+    stremio: { addons: addons },
+  };
+}
+
+async function createProfileBackup(store, userId, req) {
+  const payload = profileBackupPayload(store, userId);
+  const size = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (size > MAX_BACKUP_PAYLOAD_BYTES) {
+    const e = new Error('Backup is too large to upload');
+    e.httpStatus = 400;
+    throw e;
+  }
+  const encrypted = encryptBackupPayload(payload);
+  const envelopeText = JSON.stringify(encrypted.envelope);
+  let linkUrl;
+  let storage = 'dpaste';
+  try {
+    linkUrl = await uploadBackupToDpaste(envelopeText);
+  } catch (e) {
+    const id = crypto.randomBytes(16).toString('hex');
+    store.insertStremioBackup(userId, id, envelopeText, Date.now());
+    linkUrl = serverOrigin(req) + '/api/profile/backup/' + id;
+    storage = 'server';
+  }
+  const expiresAt = new Date(Date.now() + BACKUP_EXPIRY_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  return {
+    url: linkUrl + '#k=' + encrypted.key.toString('base64url'),
+    storage: storage,
+    user: true,
+    youtube: !!payload.youtube,
+    twitch: !!payload.twitch,
+    iptv: !!payload.iptv,
+    m3u: payload.m3u.length,
+    settings: Object.keys(payload.settings).length,
+    stremioAddons: payload.stremio.addons.length,
+    expiresInDays: BACKUP_EXPIRY_DAYS,
+    expiresAt: expiresAt,
+  };
+}
+
+async function fetchProfileRemote(rawUrl) {
+  const u = isSafeRemoteUrl(rawUrl, { maxLength: 2048 });
+  if (!u) throw new Error('Backup URL is not allowed');
+  const res = await fetch(u.toString(), {
+    method: 'GET', redirect: 'manual',
+    headers: { Accept: 'application/json', 'User-Agent': 'TeslaVideoDrive/1.0' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res || !res.ok) throw new Error('Could not download the backup file');
+  const contentLength = res.headers && typeof res.headers.get === 'function'
+    ? Number(res.headers.get('content-length')) : 0;
+  if (contentLength && contentLength > MAX_BACKUP_REMOTE_BYTES) throw new Error('Backup file is too large');
+  const body = await res.text().catch(function (e) {
+    const err = new Error('Could not read the backup file');
+    err.cause = e;
+    throw err;
+  });
+  const text = String(body || '');
+  if (text.length > MAX_BACKUP_REMOTE_BYTES) throw new Error('Backup file is too large');
+  return text;
+}
+
+function restoreProfilePayload(store, userId, payload) {
+  const restored = { user: 0, youtube: 0, twitch: 0, iptv: 0, m3u: 0, settings: 0, stremioAddons: 0 };
+  if (payload.user) {
+    store.ensureUser({
+      id: userId,
+      kind: payload.user.kind || 'local',
+      googleSub: payload.user.googleSub || null,
+      email: payload.user.email || '',
+      name: payload.user.name || '',
+      picture: payload.user.picture || '',
+    });
+    restored.user = 1;
+  }
+  if (payload.youtube) {
+    store.upsertYouTubeAccount(userId, {
+      refreshToken: payload.youtube.refreshToken || '',
+      accessToken: payload.youtube.accessToken || '',
+      expiresAt: Number(payload.youtube.expiresAt) || 0,
+      scope: payload.youtube.scope || '',
+      user: payload.youtube.user || {},
+      createdAt: payload.youtube.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    });
+    restored.youtube = 1;
+  }
+  if (payload.twitch) {
+    store.upsertTwitchAccount(userId, {
+      accessToken: payload.twitch.accessToken || '',
+      user: payload.twitch.user || {},
+      createdAt: payload.twitch.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    });
+    restored.twitch = 1;
+  }
+  if (payload.iptv) {
+    store.setIptvSettings(userId, payload.iptv);
+    restored.iptv = 1;
+  }
+  if (Array.isArray(payload.m3u)) {
+    store.setM3uPlaylists(userId, payload.m3u);
+    restored.m3u = payload.m3u.length;
+  }
+  if (payload.settings && typeof payload.settings === 'object' && !Array.isArray(payload.settings)) {
+    const pages = Object.keys(payload.settings);
+    for (const page of pages) {
+      store.deletePageSettings(userId, page);
+      const values = payload.settings[page] || {};
+      if (typeof values === 'object' && !Array.isArray(values)) {
+        const clean = {};
+        for (const key of Object.keys(values)) clean[key] = String(values[key]);
+        if (Object.keys(clean).length) store.putPageSettings(userId, page, clean);
+      }
+    }
+    restored.settings = pages.length;
+  }
+  if (payload.stremio && Array.isArray(payload.stremio.addons)) {
+    store.setStremioAddons(userId, payload.stremio.addons);
+    restored.stremioAddons = payload.stremio.addons.length;
+  }
+  return { ok: true, restoredProfile: true, ...restored };
+}
+
+async function restoreProfileBackup(store, userId, rawUrl) {
+  const parsed = parseBackupLink(rawUrl);
+  if (!parsed) {
+    const e = new Error('Enter a valid backup link (dpaste.com or this server) including the # key');
+    e.httpStatus = 400;
+    throw e;
+  }
+  let text;
+  if (parsed.kind === 'dpaste') {
+    text = await downloadBackupFromDpaste(parsed.id);
+  } else {
+    const row = store.getStremioBackup(userId, parsed.id);
+    text = row ? row.envelope : null;
+    if (text == null && parsed.href) {
+      try { text = await fetchProfileRemote(parsed.href); } catch (e) { text = null; }
+    }
+    if (text == null) {
+      const e = new Error('Backup not found on this server (it may have been created elsewhere or expired)');
+      e.httpStatus = 404;
+      throw e;
+    }
+  }
+  let envelope;
+  try { envelope = JSON.parse(text.replace(/^\uFEFF/, '')); } catch (e) {
+    const err = new Error('Backup file is not valid encrypted data');
+    err.httpStatus = 400;
+    throw err;
+  }
+  const payload = decryptBackupEnvelope(envelope, parsed.key);
+  if (payload.format === 'tvd-profile-backup' && payload.version === 2) {
+    return restoreProfilePayload(store, userId, payload);
+  }
+  // Legacy tvd-stremio-backup (version 1): restore add-ons + settings only.
+  const settings = {};
+  if (payload.settings && typeof payload.settings === 'object' && !Array.isArray(payload.settings)) {
+    for (const page of Object.keys(payload.settings)) {
+      const pageSettings = payload.settings[page];
+      if (pageSettings && typeof pageSettings === 'object' && !Array.isArray(pageSettings)) {
+        settings[page] = {};
+        for (const key of Object.keys(pageSettings)) settings[page][key] = String(pageSettings[key]);
+      }
+    }
+  }
+  const maxUserAddons = Math.max(1, Math.min(100, parseInt(process.env.STREMIO_MAX_ADDONS, 10) || 20));
+  const userAddons = [];
+  const seen = new Set();
+  let invalidAddons = 0;
+  let limitSkipped = 0;
+  for (const raw of (payload.addons || []).slice(0, 1000)) {
+    const manifestUrl = normalizeAddonInput(typeof raw === 'string' ? raw : '');
+    if (!manifestUrl) { invalidAddons++; continue; }
+    if (seen.has(manifestUrl)) continue;
+    seen.add(manifestUrl);
+    if (userAddons.length >= maxUserAddons) { limitSkipped++; continue; }
+    userAddons.push(manifestUrl);
+  }
+  store.setStremioAddons(userId, userAddons);
+  for (const page of Object.keys(settings || {})) {
+    store.deletePageSettings(userId, page);
+    const values = settings[page] || {};
+    if (typeof values === 'object' && !Array.isArray(values)) {
+      const clean = {};
+      for (const key of Object.keys(values)) clean[key] = String(values[key]);
+      if (Object.keys(clean).length) store.putPageSettings(userId, page, clean);
+    }
+  }
+  return {
+    ok: true,
+    restoredProfile: false,
+    addonsRestored: userAddons.length,
+    invalidAddons: invalidAddons,
+    limitSkipped: limitSkipped,
+    settings: settings,
+    settingsRestored: Object.keys(settings).length,
+  };
+}
+
+app.post('/api/profile/backup', express.json({ limit: '1mb' }), async function (req, res) {
+  if (!req.userId) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const backup = await createProfileBackup(dbStore(), req.userId, req);
+    res.status(201).set('Cache-Control', 'no-store').json(backup);
+  } catch (e) {
+    res.status(e.httpStatus || 500).json({ error: e.message || 'Could not create backup' });
+  }
+});
+
+app.get('/api/profile/backup/:id', function (req, res) {
+  if (!req.userId) return res.status(401).json({ error: 'Unauthorized' });
+  const id = String(req.params && req.params.id || '');
+  if (!SERVER_BACKUP_ID_RE.test(id)) return res.status(400).json({ error: 'Invalid backup id' });
+  const row = dbStore().getStremioBackup(req.userId, id);
+  if (!row) return res.status(404).json({ error: 'Backup not found or expired' });
+  res.set('Cache-Control', 'no-store').type('application/json').send(row.envelope);
+});
+
+app.post('/api/profile/restore', express.json({ limit: '16kb' }), async function (req, res) {
+  if (!req.userId) return res.status(401).json({ error: 'Unauthorized' });
+  try {
+    const rawUrl = req.body && typeof req.body.url === 'string' ? req.body.url : '';
+    const result = await restoreProfileBackup(dbStore(), req.userId, rawUrl);
+    res.set('Cache-Control', 'no-store').json(result);
+  } catch (e) {
+    res.status(e.httpStatus || 500).json({ error: e.message || 'Could not restore backup' });
+  }
 });
 
 // Phone remote (QR pairing + command relay) and the read-only Twitch chat
