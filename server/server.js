@@ -4370,18 +4370,21 @@ const FFMPEG_HWACCEL = String(process.env.FFMPEG_HWACCEL || '').toLowerCase();
 
 let vaapiProbeResult = null; // null=unknown, true=works, false=failed
 
+// VA-API device path (can be overridden via env var)
+const VA_API_DEVICE = String(process.env.FFMPEG_HW_DEVICE || '/dev/dri/renderD128');
+
 async function probeVaapiSupport() {
   if (vaapiProbeResult !== null) return vaapiProbeResult;
   if (FFMPEG_HWACCEL !== 'vaapi') {
     vaapiProbeResult = false;
     return false;
   }
-  // Probe by running a minimal ffmpeg VA-API initialization
+  // Probe by running a minimal ffmpeg VA-API initialization with explicit device path
   const { spawn } = require('child_process');
   const args = [
-    '-init_hw_device', 'vaapi=va',
+    '-init_hw_device', 'vaapi=va:' + VA_API_DEVICE,
     '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=32x24:rate=1',
-    '-c:v', 'h264_vaapi', '-vaapi_device', 'va',
+    '-c:v', 'h264_vaapi', '-vaapi_device', VA_API_DEVICE,
     '-f', 'null', '-',
   ];
   try {
@@ -4408,9 +4411,9 @@ async function probeVaapiSupport() {
 function hwaccelInputArgs() {
   // Input-side options (placed before -i) ask ffmpeg to decode/upload into
   // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi.
-  // Uses modern -init_hw_device (ffmpeg >= 4.4).
+  // Uses modern -init_hw_device with explicit device path.
   if (FFMPEG_HWACCEL !== 'vaapi' || vaapiProbeResult === false) return [];
-  const out = ['-init_hw_device', 'vaapi=va'];
+  const out = ['-init_hw_device', 'vaapi=va:' + VA_API_DEVICE];
   // For input decoding, also request hwaccel so the decoder uses the VA-API device
   out.push('-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi', '-hwaccel_device', 'va');
   return out;
@@ -4589,7 +4592,7 @@ function h265VideoArgs(rate, scale, audioInput, videoFilter) {
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
       '-c:v', 'hevc_vaapi',
-      '-vaapi_device', 'va',
+      '-vaapi_device', VA_API_DEVICE,
       '-usage', '2',
       '-low_power', '0',
       '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
@@ -4647,7 +4650,7 @@ function h264VideoArgs(rate, scale, audioInput, videoFilter) {
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
       '-c:v', 'h264_vaapi',
-      '-vaapi_device', 'va',
+      '-vaapi_device', VA_API_DEVICE,
       '-usage', '2', // low-latency / constant quality target-usage
       '-low_power', '0',
       '-bf', '0',
