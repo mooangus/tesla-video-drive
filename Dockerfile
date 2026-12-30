@@ -17,6 +17,7 @@ RUN apt-get update \
         ffmpeg \
         mesa-va-drivers \
         libva-drm2 \
+        vainfo \
         python3 \
         python3-venv \
         tini \

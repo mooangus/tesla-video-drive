@@ -4373,14 +4373,26 @@ let vaapiProbeResult = null; // null=unknown, true=works, false=failed
 // VA-API device path (can be overridden via env var)
 const VA_API_DEVICE = String(process.env.FFMPEG_HW_DEVICE || '/dev/dri/renderD128');
 
+function listDriDevices() {
+  try {
+    const fs = require('fs');
+    const files = fs.readdirSync('/dev/dri').sort().join(', ');
+    return '/dev/dri: ' + files;
+  } catch (e) {
+    return '/dev/dri: ' + e.message;
+  }
+}
+
 async function probeVaapiSupport() {
   if (vaapiProbeResult !== null) return vaapiProbeResult;
   if (FFMPEG_HWACCEL !== 'vaapi') {
     vaapiProbeResult = false;
     return false;
   }
-  // First, check if the VA-API device file exists and is accessible
+  // First, check if the VA-API device file exists and is accessible, and log
+  // what actually exists under /dev/dri for diagnosing GPU passthrough issues.
   const fs = require('fs');
+  console.log('[VA-API] Checking device ' + VA_API_DEVICE + ' (' + listDriDevices() + ')');
   try {
     await fs.promises.access(VA_API_DEVICE, fs.constants.R_OK | fs.constants.W_OK);
   } catch (e) {
@@ -4389,16 +4401,14 @@ async function probeVaapiSupport() {
     return false;
   }
 
-  // Probe by running a minimal ffmpeg VA-API initialization with explicit device path
-  // The testsrc produces software frames that must be uploaded to GPU via hwupload
-  // Device name is "va" per FFmpeg VA-API documentation
+  // Probe using the simple -vaapi_device <path> form (works without
+  // -init_hw_device and matches most AMD/VA-API guides).
   const { spawn } = require('child_process');
   const args = [
-    '-init_hw_device', 'vaapi=va:' + VA_API_DEVICE,
-    '-filter_hw_device', 'va',
+    '-vaapi_device', VA_API_DEVICE,
     '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=32x24:rate=1',
-    '-vf', 'hwupload=device=va',
-    '-c:v', 'h264_vaapi', '-vaapi_device', 'va',
+    '-vf', 'format=nv12,hwupload',
+    '-c:v', 'h264_vaapi',
     '-f', 'null', '-',
   ];
   try {
@@ -4408,7 +4418,7 @@ async function probeVaapiSupport() {
       proc.stderr.on('data', function (d) { err += d.toString(); });
       proc.on('close', function (code) {
         if (code === 0) resolve(true);
-        else reject(new Error(err.slice(-200) || 'VA-API probe failed with code ' + code));
+        else reject(new Error(err.slice(-300) || 'VA-API probe failed with code ' + code));
       });
       proc.on('error', reject);
     });
@@ -4417,6 +4427,17 @@ async function probeVaapiSupport() {
     return true;
   } catch (e) {
     console.warn('[VA-API] Hardware encoding probe failed, falling back to CPU:', e.message);
+    // Try vainfo for a clearer diagnostic on why the VA display could not be created.
+    try {
+      const v = spawn('vainfo', ['--display', 'drm', '--device', VA_API_DEVICE], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let vout = '';
+      v.stdout.on('data', function (d) { vout += d.toString(); });
+      v.stderr.on('data', function (d) { vout += d.toString(); });
+      v.on('close', function () {
+        console.warn('[VA-API] vainfo diagnostic:\n' + vout.trim().slice(0, 1200));
+      });
+      v.on('error', function () { /* vainfo not installed */ });
+    } catch (e2) { /* ignore */ }
     vaapiProbeResult = false;
     return false;
   }
@@ -4425,14 +4446,9 @@ async function probeVaapiSupport() {
 function hwaccelInputArgs() {
   // Input-side options (placed before -i) ask ffmpeg to decode/upload into
   // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi AND probe succeeded.
-  // Uses modern -init_hw_device (ffmpeg >= 4.4). Creates device named "va".
-  // -filter_hw_device va makes it the default for filters like hwupload.
+  // Use the simple path-based device form (no -init_hw_device needed).
   if (FFMPEG_HWACCEL !== 'vaapi' || vaapiProbeResult !== true) return [];
-  const out = ['-init_hw_device', 'vaapi=va:' + VA_API_DEVICE];
-  out.push('-filter_hw_device', 'va');
-  // For input decoding, also request hwaccel so the decoder uses the VA-API device
-  out.push('-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi', '-hwaccel_device', 'va');
-  return out;
+  return ['-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi', '-hwaccel_device', VA_API_DEVICE];
 }
 
 // Xtream live endpoints restart the stream from the beginning on HTTP
@@ -4608,10 +4624,10 @@ function h265VideoArgs(rate, scale, audioInput, videoFilter) {
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
       '-c:v', 'hevc_vaapi',
-      '-vaapi_device', 'va',
+      '-vaapi_device', VA_API_DEVICE,
       '-usage', '2',
       '-low_power', '0',
-      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload=device=va',
+      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
       '-b:v', rate.bitrate,
       '-maxrate', rate.maxrate,
       '-bufsize', rate.bufsize,
@@ -4666,11 +4682,11 @@ function h264VideoArgs(rate, scale, audioInput, videoFilter) {
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
       '-c:v', 'h264_vaapi',
-      '-vaapi_device', 'va',
+      '-vaapi_device', VA_API_DEVICE,
       '-usage', '2', // low-latency / constant quality target-usage
       '-low_power', '0',
       '-bf', '0',
-      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload=device=va',
+      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
       '-b:v', rate.bitrate,
       '-maxrate', rate.maxrate,
       '-bufsize', rate.bufsize,
