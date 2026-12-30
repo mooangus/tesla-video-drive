@@ -167,6 +167,17 @@ a{color:inherit;text-decoration:none}
 .foot .safety b{color:#ff6b81}
 .foot small{color:var(--faint);font-size:11.5px;line-height:1.6;max-width:640px}
 @media (max-width:640px){.hero{padding:46px 0 40px}.section{padding:38px 0 6px}.mast .wrap{height:56px}}
+
+/* backup / restore forms */
+.msg{font-size:12.5px;margin-top:10px;line-height:1.5}
+.msg.error{color:#a77}
+.addonform{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+.addonform input{flex:1;min-width:240px;height:52px;padding:0 20px;border-radius:26px;border:1px solid var(--line2);background:var(--card);color:var(--text);font-size:15px;outline:none}
+.addonform input:focus{border-color:var(--accent)}
+.btn{display:inline-flex;align-items:center;gap:8px;height:38px;padding:0 18px;border-radius:19px;border:none;background:var(--card2);color:var(--text);font-size:13px;font-weight:600;cursor:pointer}
+.btn:active{background:#1c1c2a}
+.btn.accent{background:var(--grad);color:#fff;border:none;box-shadow:0 4px 20px #8b5cf644}
+.btn.accent:active{transform:scale(.97)}
 </style>
 </head>
 <body>
@@ -329,7 +340,44 @@ a{color:inherit;text-decoration:none}
         <div class="feature">
           <div class="fic">💾</div>
           <h3>Encrypted backups</h3>
-          <p>Back up Stremio add-ons and settings to a short encrypted link; restore on any install in one paste.</p>
+          <p>Back up your entire profile — logins, IPTV, settings, Stremio add-ons — to a short encrypted link; restore on any install.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="backup">
+      <div class="sechead">
+        <span class="kicker">Account</span>
+        <h2>Backup &amp; restore your profile</h2>
+        <p>Create an encrypted backup of your entire profile on this server: YouTube/Twitch account tokens, IPTV settings and playlists, per-page settings (favorites, recents, codec, volume) and Stremio add-ons. The backup is encrypted with a key that lives only in the link fragment and never reaches the server.</p>
+      </div>
+      <div class="grid">
+        <div class="card">
+          <div class="tile violet">💾</div>
+          <h3>Create backup</h3>
+          <p>Generate an encrypted backup link containing your full profile. Stored at dpaste.com when reachable, otherwise on this server. Links are valid for 365 days.</p>
+          <form class="addonform" id="backupForm">
+            <button class="btn accent" id="backupBtn" type="submit">Create backup link</button>
+          </form>
+          <div id="backupResult" hidden style="margin-top:12px">
+            <div class="sub" id="backupSummary"></div>
+            <div class="addonform">
+              <input id="backupUrl" type="text" readonly aria-label="Backup link">
+              <button class="btn" id="backupCopyBtn" type="button">Copy link</button>
+            </div>
+            <div class="sub" style="margin-top:6px"><a id="backupLink" href="#" target="_blank" rel="noopener noreferrer">Open encrypted backup</a></div>
+          </div>
+          <div id="backupNotice" class="msg" hidden></div>
+        </div>
+        <div class="card">
+          <div class="tile cyan">♻️</div>
+          <h3>Restore backup</h3>
+          <p>Paste an encrypted backup link to restore your profile on this server. Restoring replaces your current profile data.</p>
+          <form class="addonform" id="restoreForm">
+            <input id="restoreUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://dpaste.com/XXXX#k=…" aria-label="Backup link to restore">
+            <button class="btn accent" id="restoreBtn" type="submit">Restore backup</button>
+          </form>
+          <div id="restoreNotice" class="msg" hidden></div>
         </div>
       </div>
     </section>
@@ -663,6 +711,109 @@ a{color:inherit;text-decoration:none}
   }
   $('searchBtn').onclick = search;
   $('q').addEventListener('keydown', function (e) { if (e.key === 'Enter') search(); });
+
+  // ---------- profile backup / restore ----------
+  function json(url, options) {
+    return fetch(url, options || {}).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) { var e = new Error(d.error || ('Request failed (' + r.status + ')')); e.status = r.status; throw e; }
+        return d;
+      });
+    });
+  }
+  function setNotice(id, text, error) {
+    var n = $(id);
+    if (!n) return;
+    n.textContent = text || '';
+    n.hidden = !text;
+    n.className = 'msg' + (error ? ' error' : '');
+  }
+  var toastTimer = null;
+  function toast(msg) {
+    var t = $('toast');
+    if (!t) {
+      t = document.createElement('div');
+      t.id = 'toast';
+      t.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:#101019;border:1px solid var(--line2);color:#f0f0f6;padding:10px 16px;border-radius:12px;font-size:13px;box-shadow:0 12px 40px #000b;z-index:150;';
+      document.body.appendChild(t);
+    }
+    t.textContent = msg;
+    t.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, 2400);
+  }
+  function copyBackupLink() {
+    var input = $('backupUrl');
+    if (!input.value) return;
+    input.focus(); input.select();
+    try { input.setSelectionRange(0, input.value.length); } catch (e) {}
+    var copied = false;
+    try { copied = document.execCommand('copy'); } catch (e) {}
+    if (copied) { toast('Backup link copied'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(input.value).then(function () { toast('Backup link copied'); }, function () { toast('Copy the selected link'); });
+    } else toast('Copy the selected link');
+  }
+  $('backupCopyBtn').onclick = copyBackupLink;
+
+  $('backupForm').onsubmit = function (e) {
+    e.preventDefault();
+    var btn = $('backupBtn');
+    setNotice('backupNotice', '', false);
+    btn.disabled = true; btn.textContent = 'Creating backup…';
+    json('/api/profile/backup', { method: 'POST' }).then(function (d) {
+      var link = d.url || '';
+      $('backupUrl').value = link;
+      $('backupLink').href = link || '#';
+      var where = d.storage === 'server' ? 'stored encrypted on this server' : 'stored encrypted at dpaste.com';
+      var parts = ['Backed up your full profile ' + where];
+      if (d.youtube) parts.push('YouTube account');
+      if (d.twitch) parts.push('Twitch account');
+      if (d.iptv) parts.push('IPTV settings');
+      if (d.m3u) parts.push(d.m3u + ' M3U playlist' + (d.m3u === 1 ? '' : 's'));
+      if (d.settings) parts.push(d.settings + ' settings page' + (d.settings === 1 ? '' : 's'));
+      if (d.stremioAddons) parts.push(d.stremioAddons + ' Stremio add-on' + (d.stremioAddons === 1 ? '' : 's'));
+      $('backupSummary').textContent = parts.join(', ');
+      $('backupResult').hidden = false;
+      $('backupUrl').focus(); $('backupUrl').select();
+      btn.disabled = false; btn.textContent = 'Create backup link';
+      toast('Backup link created');
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Create backup link';
+      setNotice('backupNotice', err.message, true);
+    });
+  };
+
+  $('restoreForm').onsubmit = function (e) {
+    e.preventDefault();
+    var input = $('restoreUrl'), btn = $('restoreBtn');
+    var url = input.value.trim();
+    if (!url) { setNotice('restoreNotice', 'Enter a backup link including the # key.', true); input.focus(); return; }
+    setNotice('restoreNotice', '', false);
+    btn.disabled = true; btn.textContent = 'Restoring…';
+    json('/api/profile/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: url })
+    }).then(function (d) {
+      input.value = '';
+      var parts = ['Restored your profile ' + (d.restoredProfile ? 'from a full-profile backup' : 'from a legacy Stremio backup')];
+      if (d.youtube) parts.push('YouTube account');
+      if (d.twitch) parts.push('Twitch account');
+      if (d.iptv) parts.push('IPTV settings');
+      if (d.m3u) parts.push(d.m3u + ' M3U playlist' + (d.m3u === 1 ? '' : 's'));
+      if (d.settings) parts.push(d.settings + ' settings page' + (d.settings === 1 ? '' : 's'));
+      if (d.stremioAddons) parts.push(d.stremioAddons + ' Stremio add-on' + (d.stremioAddons === 1 ? '' : 's'));
+      if (d.invalidAddons) parts.push(d.invalidAddons + ' invalid add-on' + (d.invalidAddons === 1 ? '' : 's') + ' skipped');
+      if (d.limitSkipped) parts.push(d.limitSkipped + ' over the add-on limit skipped');
+      setNotice('restoreNotice', parts.join(', '), false);
+      toast('Backup restored');
+      setTimeout(function () { location.reload(); }, 600);
+    }).catch(function (err) {
+      btn.disabled = false; btn.textContent = 'Restore backup';
+      setNotice('restoreNotice', err.message, true);
+    });
+  };
 })();
 </script>
 </body>

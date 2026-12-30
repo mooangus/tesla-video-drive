@@ -347,25 +347,6 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
           <button class="btn accent" id="addonImportBtn" type="submit">Import add-ons</button>
         </form>
       </div>
-      <div class="panel">
-        <h2>Backup &amp; restore</h2>
-        <div class="sub">Create an encrypted backup link containing your entire profile on this server: your YouTube/Twitch account tokens, IPTV settings and playlists, per-page settings (favorites, recents, codec, volume) and Stremio add-ons. The backup is encrypted with a key that lives only in the link fragment and is stored at dpaste.com when reachable, otherwise on this server &mdash; the result says where. Links are valid for 365 days and anyone with one can restore the backup, so keep it private. Restoring replaces your current profile data on the server where you restore it.</div>
-        <form class="addonform" id="backupForm">
-          <button class="btn accent" id="backupBtn" type="submit">Create backup link</button>
-        </form>
-        <div id="backupResult" hidden style="margin-top:12px">
-          <div class="sub" id="backupSummary"></div>
-          <div class="addonform">
-            <input id="backupUrl" type="text" readonly aria-label="Backup link">
-            <button class="btn" id="backupCopyBtn" type="button">Copy link</button>
-          </div>
-          <div class="sub" style="margin-top:6px"><a id="backupLink" href="#" target="_blank" rel="noopener noreferrer">Open encrypted backup</a></div>
-        </div>
-        <form class="addonform" id="restoreForm">
-          <input id="restoreUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://dpaste.com/XXXX#k=…" aria-label="Backup link to restore">
-          <button class="btn accent" id="restoreBtn" type="submit">Restore backup</button>
-        </form>
-      </div>
       <div class="panel" id="addonListPanel">
         <h2>Configured add-ons</h2>
         <div id="addonList"></div>
@@ -1918,91 +1899,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       setNotice('addonsNotice', err.message, true);
     });
   };
-  function copyBackupLink() {
-    var input = $('backupUrl');
-    if (!input.value) return;
-    input.focus(); input.select();
-    try { input.setSelectionRange(0, input.value.length); } catch (e) {}
-    var copied = false;
-    try { copied = document.execCommand('copy'); } catch (e) {}
-    if (copied) { toast('Backup link copied'); return; }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(input.value).then(function () { toast('Backup link copied'); }, function () { toast('Copy the selected link'); });
-    } else toast('Copy the selected link');
-  }
-  $('backupCopyBtn').onclick = copyBackupLink;
-  $('backupForm').onsubmit = function (e) {
-    e.preventDefault();
-    var btn = $('backupBtn');
-    setNotice('addonsNotice', '', false);
-    btn.disabled = true; btn.textContent = 'Creating backup\u2026';
-    json('/api/profile/backup', { method: 'POST' }).then(function (d) {
-      var link = d.url || '';
-      $('backupUrl').value = link;
-      $('backupLink').href = link || '#';
-      var date = '';
-      if (d.expiresAt) {
-        var parsed = new Date(d.expiresAt);
-        if (!isNaN(parsed.getTime())) date = parsed.toLocaleDateString();
-      }
-      var where = d.storage === 'server' ? 'stored encrypted on this server' : 'stored encrypted at dpaste.com';
-      var parts = ['Backed up your full profile ' + where];
-      if (d.youtube) parts.push('YouTube account');
-      if (d.twitch) parts.push('Twitch account');
-      if (d.iptv) parts.push('IPTV settings');
-      if (d.m3u) parts.push(d.m3u + ' M3U playlist' + (d.m3u === 1 ? '' : 's'));
-      if (d.settings) parts.push(d.settings + ' settings page' + (d.settings === 1 ? '' : 's'));
-      if (d.stremioAddons) parts.push(d.stremioAddons + ' Stremio add-on' + (d.stremioAddons === 1 ? '' : 's'));
-      $('backupSummary').textContent = parts.join(', ');
-        + (date ? '. Link expires ' + date + '.' : '. Link expires in ' + (d.expiresInDays || 365) + ' days.')
-        + ' Keep this link private.';
-      $('backupResult').hidden = false;
-      $('backupUrl').focus(); $('backupUrl').select();
-      btn.disabled = false; btn.textContent = 'Create backup link';
-      toast('Backup link created');
-    }).catch(function (err) {
-      btn.disabled = false; btn.textContent = 'Create backup link';
-      setNotice('addonsNotice', err.message, true);
-    });
-  };
-  $('restoreForm').onsubmit = function (e) {
-    e.preventDefault();
-    var input = $('restoreUrl'), btn = $('restoreBtn');
-    var url = input.value.trim();
-    if (!url) { setNotice('addonsNotice', 'Enter a dpaste.com backup link including the # key.', true); input.focus(); return; }
-    setNotice('addonsNotice', '', false);
-    btn.disabled = true; btn.textContent = 'Restoring\u2026';
-    var summaryText = '';
-    json('/api/profile/restore', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: url })
-    }).then(function (d) {
-      input.value = '';
-      var parts = ['Restored your profile ' + (d.restoredProfile ? 'from a full-profile backup' : 'from a legacy Stremio backup')];
-      if (d.youtube) parts.push('YouTube account');
-      if (d.twitch) parts.push('Twitch account');
-      if (d.iptv) parts.push('IPTV settings');
-      if (d.m3u) parts.push(d.m3u + ' M3U playlist' + (d.m3u === 1 ? '' : 's'));
-      if (d.settings) parts.push(d.settings + ' settings page' + (d.settings === 1 ? '' : 's'));
-      if (d.stremioAddons) parts.push(d.stremioAddons + ' Stremio add-on' + (d.stremioAddons === 1 ? '' : 's'));
-      if (d.invalidAddons) parts.push(d.invalidAddons + ' invalid add-on' + (d.invalidAddons === 1 ? '' : 's') + ' skipped');
-      if (d.limitSkipped) parts.push(d.limitSkipped + ' over the add-on limit skipped');
-      summaryText = parts.join(', ');
-      toast('Backup restored');
-      return loadAddons();
-    }).then(function () {
-      btn.disabled = false; btn.textContent = 'Restore backup';
-      renderAddons();
-      // Reload so per-page settings synced from the restored profile take effect.
-      setTimeout(function () { location.reload(); }, 600);
-      if (summaryText) setNotice('addonsNotice', summaryText, false);
-    }).catch(function (err) {
-      btn.disabled = false; btn.textContent = 'Restore backup';
-      setNotice('addonsNotice', err.message, true);
-    });
-  };
-  $('searchForm').onsubmit = function (e) {
+$('searchForm').onsubmit = function (e) {
     e.preventDefault();
     var q = $('search').value.trim();
     if (q.length < 2) {

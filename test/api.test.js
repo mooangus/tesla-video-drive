@@ -17,6 +17,16 @@ process.env.GOOGLE_ALLOWED_EMAILS = '';
 process.env.GOOGLE_ALLOWED_DOMAINS = '';
 delete process.env.MAX_STREAMS;
 
+// Mock dpaste.com as unreachable so profile backups fall back to server storage.
+const realFetch = global.fetch;
+global.fetch = async function (input, init) {
+  const url = new URL(String(input));
+  if (url.hostname === 'dpaste.com' || url.hostname.endsWith('.dpaste.com')) {
+    throw new Error('dpaste unavailable in tests');
+  }
+  return realFetch(input, init);
+};
+
 const srv = require('../server/server');
 let server, base, wsBase;
 
@@ -68,6 +78,35 @@ test('serves the home page with baseline security headers', async () => {
   assert.match(r.headers.get('content-security-policy') || '', /default-src 'self'/);
   assert.match(r.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
   assert.equal(r.headers.get('x-powered-by'), null);
+});
+
+test('home page serves the profile backup and restore UI', async () => {
+  const r = await fetch(base + '/');
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.match(html, /Backup &amp; restore your profile/);
+  assert.match(html, /id="backupForm"/);
+  assert.match(html, /id="restoreForm"/);
+  assert.match(html, /id="backupUrl"/);
+  assert.match(html, /id="restoreUrl"/);
+});
+
+test('profile backup creates a server-stored encrypted link', async () => {
+  const r = await fetch(base + '/api/profile/backup', { method: 'POST' });
+  assert.equal(r.status, 201);
+  const d = await r.json();
+  assert.equal(d.storage, 'server');
+  assert.match(d.url, /#k=[A-Za-z0-9_-]{43}$/);
+  assert.ok(d.url.indexOf('/api/profile/backup/') >= 0);
+});
+
+test('profile restore rejects invalid links', async () => {
+  const r = await fetch(base + '/api/profile/restore', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'not-a-link' }),
+  });
+  assert.equal(r.status, 400);
 });
 
 test('probe report saves a JSON object and never reveals the file path', async () => {

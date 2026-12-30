@@ -382,9 +382,6 @@ test('Stremio client page is served and contains the canvas player and add-on co
   assert.match(html, /Manage add-ons/);
   assert.match(html, /Import add-ons from a list/);
   assert.match(html, /id="addonImportForm"/);
-  assert.match(html, /Backup &amp; restore/);
-  assert.match(html, /id="backupForm"/);
-  assert.match(html, /id="restoreForm"/);
   assert.match(html, /stremio=/);
   assert.match(html, /Torrent streams need a debrid\/proxy add-on/);
   assert.ok(!html.includes(secretStreamUrl));
