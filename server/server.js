@@ -4413,9 +4413,11 @@ async function probeVaapiSupport() {
 function hwaccelInputArgs() {
   // Input-side options (placed before -i) ask ffmpeg to decode/upload into
   // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi.
-  // Uses modern -init_hw_device with explicit device path.
+  // Uses modern -init_hw_device (ffmpeg >= 4.4). Creates device named "va".
+  // -filter_hw_device va makes it the default for filters like hwupload.
   if (FFMPEG_HWACCEL !== 'vaapi' || vaapiProbeResult === false) return [];
   const out = ['-init_hw_device', 'vaapi=va:' + VA_API_DEVICE];
+  out.push('-filter_hw_device', 'va');
   // For input decoding, also request hwaccel so the decoder uses the VA-API device
   out.push('-hwaccel', 'vaapi', '-hwaccel_output_format', 'vaapi', '-hwaccel_device', 'va');
   return out;
@@ -4594,7 +4596,7 @@ function h265VideoArgs(rate, scale, audioInput, videoFilter) {
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
       '-c:v', 'hevc_vaapi',
-      '-vaapi_device', VA_API_DEVICE,
+      '-vaapi_device', 'va',
       '-usage', '2',
       '-low_power', '0',
       '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload=device=va',
@@ -4652,7 +4654,7 @@ function h264VideoArgs(rate, scale, audioInput, videoFilter) {
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
       '-c:v', 'h264_vaapi',
-      '-vaapi_device', VA_API_DEVICE,
+      '-vaapi_device', 'va',
       '-usage', '2', // low-latency / constant quality target-usage
       '-low_power', '0',
       '-bf', '0',
