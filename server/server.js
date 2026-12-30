@@ -4384,9 +4384,10 @@ async function probeVaapiSupport() {
   const { spawn } = require('child_process');
   const args = [
     '-init_hw_device', 'vaapi=va:' + VA_API_DEVICE,
+    '-filter_hw_device', 'va',
     '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=32x24:rate=1',
     '-vf', 'hwupload=device=va',
-    '-c:v', 'h264_vaapi', '-vaapi_device', VA_API_DEVICE,
+    '-c:v', 'h264_vaapi', '-vaapi_device', 'va',
     '-f', 'null', '-',
   ];
   try {
