@@ -4662,6 +4662,9 @@ function h265VideoArgs(rate, scale, audioInput, videoFilter) {
   if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult === true) {
     // hevc_vaapi encodes from VA-API surfaces. Software-decoded frames are
     // scaled and uploaded to the GPU via the hwupload filter below.
+    const vf = videoFilter
+      ? videoFilter + ',scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload'
+      : 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload';
     return [
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
@@ -4669,7 +4672,7 @@ function h265VideoArgs(rate, scale, audioInput, videoFilter) {
       '-vaapi_device', VA_API_DEVICE,
       '-usage', '2',
       '-low_power', '0',
-      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
+      '-vf', vf,
       '-b:v', rate.bitrate,
       '-maxrate', rate.maxrate,
       '-bufsize', rate.bufsize,
@@ -4720,6 +4723,9 @@ function h264VideoArgs(rate, scale, audioInput, videoFilter) {
   if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult === true) {
     // h264_vaapi encodes from VA-API surfaces. Software-decoded frames are
     // scaled and uploaded to the GPU via the hwupload filter below.
+    const vf = videoFilter
+      ? videoFilter + ',scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload'
+      : 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload';
     return [
       '-map', '0:v:0',
       '-map', audioInput + ':a:0?',
@@ -4728,7 +4734,7 @@ function h264VideoArgs(rate, scale, audioInput, videoFilter) {
       '-usage', '2', // low-latency / constant quality target-usage
       '-low_power', '0',
       '-bf', '0',
-      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
+      '-vf', vf,
       '-b:v', rate.bitrate,
       '-maxrate', rate.maxrate,
       '-bufsize', rate.bufsize,
