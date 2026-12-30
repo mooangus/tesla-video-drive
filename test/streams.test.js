@@ -197,7 +197,10 @@ test('YouTube live mode uses HLS-safe inputs without VOD seeking or realtime thr
   // ffmpeg's -reconnect* options make googlevideo HLS live inputs loop on
   // "End of file" without producing output; HLS renews its own playlists.
   assert.ok(!args.includes('-reconnect') && !args.includes('-reconnect_at_eof') && !args.includes('-reconnect_streamed'));
-  assert.match(args, /-rw_timeout 15000000 -protocol_whitelist http,https,tcp,tls,crypto -i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+ -rw_timeout 15000000 -protocol_whitelist http,https,tcp,tls,crypto -i https:\/\/rr1---sn\.googlevideo\.com\/videoplayback\?token=\d+/);
+  // Each input (video, then audio) carries the browser's User-Agent so
+  // googlevideo does not 403 requests that lack a browser-like UA.
+  assert.equal((args.match(/-user_agent /g) || []).length, 2, 'both inputs carry the user agent');
+  assert.ok(args.includes('-user_agent Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'));
   assert.ok(!/(^| )-re( |$)/.test(args));
   assert.ok(!args.includes('-ss'), 'live video must not receive VOD offsets');
   assert.match(args, /-map 0:v:0 -map 1:a:0\? -c:v libx264/);

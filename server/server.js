@@ -5507,7 +5507,11 @@ function resolveYouTubeDirect(videoId, kind, quality, opts) {
 // them into one MPEG-TS (H.264/H.265 video + AAC audio). The browser gets a
 // single canvas/audio stream and the client keeps A/V in sync from one clock.
 // ============================================================
-async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
+async function streamYouTube(ws, videoId, quality, startAt, live, codec, userAgent) {
+  // googlevideo CDN URLs can reject requests whose User-Agent does not match
+  // the client that resolved them ("Server returned 403 Forbidden"), so replay
+  // the browser's UA (yt-dlp's own downloads do the same).
+  userAgent = String(userAgent || '').slice(0, 300);
   const q = ({ 360: 360, 480: 480, 720: 720, 1080: 1080 })[quality] || 720;
   const scale = ({ 360: '640:360', 480: '854:480', 720: '1280:720', 1080: '1920:1080' })[q];
   const rate = scaleBitrate(scale);
@@ -5588,6 +5592,7 @@ async function streamYouTube(ws, videoId, quality, startAt, live, codec) {
         if (from > 0) args.push('-ss', String(from));
         args.push('-re');
       }
+      if (userAgent) args.push('-user_agent', userAgent);
       args.push.apply(args, FFMPEG_INPUT_SAFETY);
       args.push('-i', url);
     }
@@ -5795,7 +5800,8 @@ wss.on('connection', function (ws, req) {
       try { ws.close(); } catch (e) {}
       return;
     }
-    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1', codec);
+    const ua = String(req.headers['user-agent'] || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36').slice(0, 300);
+    streamYouTube(ws, videoId, quality, url.searchParams.get('start'), url.searchParams.get('live') === '1', codec, ua);
     return;
   }
 
