@@ -4412,10 +4412,10 @@ async function probeVaapiSupport() {
 
 function hwaccelInputArgs() {
   // Input-side options (placed before -i) ask ffmpeg to decode/upload into
-  // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi.
+  // VA-API surfaces. Only meaningful when FFMPEG_HWACCEL=vaapi AND probe succeeded.
   // Uses modern -init_hw_device (ffmpeg >= 4.4). Creates device named "va".
   // -filter_hw_device va makes it the default for filters like hwupload.
-  if (FFMPEG_HWACCEL !== 'vaapi' || vaapiProbeResult === false) return [];
+  if (FFMPEG_HWACCEL !== 'vaapi' || vaapiProbeResult !== true) return [];
   const out = ['-init_hw_device', 'vaapi=va:' + VA_API_DEVICE];
   out.push('-filter_hw_device', 'va');
   // For input decoding, also request hwaccel so the decoder uses the VA-API device
@@ -4589,7 +4589,7 @@ function probeHdrInfo(source, url, procs) {
 
 function h265VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
-  if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult !== false) {
+  if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult === true) {
     // hevc_vaapi encodes from VA-API surfaces. Software-decoded frames are
     // scaled and uploaded to the GPU via the hwupload filter below.
     return [
@@ -4647,7 +4647,7 @@ function videoEncodeArgs(rate, scale, codec, audioInput, videoFilter) {
 
 function h264VideoArgs(rate, scale, audioInput, videoFilter) {
   audioInput = audioInput || 0;
-  if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult !== false) {
+  if (FFMPEG_HWACCEL === 'vaapi' && vaapiProbeResult === true) {
     // h264_vaapi encodes from VA-API surfaces. Software-decoded frames are
     // scaled and uploaded to the GPU via the hwupload filter below.
     return [
@@ -5788,11 +5788,11 @@ function start(port, host, opts) {
   opts = opts || {};
   const listenPort = port != null ? port : PORT;
   const listenHost = host != null ? host : HOST;
-  // Probe VA-API support once at startup if enabled
-  if (FFMPEG_HWACCEL === 'vaapi') {
-    probeVaapiSupport().catch(function () { /* logged inside */ });
-  }
-  return new Promise(function (resolve, reject) {
+  // Probe VA-API support once at startup if enabled, and wait for it to complete
+  // so that the first request doesn't race with the probe.
+  const probePromise = (FFMPEG_HWACCEL === 'vaapi') ? probeVaapiSupport() : Promise.resolve();
+  return probePromise.then(function () {
+    return new Promise(function (resolve, reject) {
     const s = http.createServer(app);
     s.on('upgrade', handleUpgrade);
     function onError(err) {
@@ -5813,6 +5813,7 @@ function start(port, host, opts) {
     s.once('error', onError);
     s.once('listening', onListening);
     s.listen(listenPort, listenHost);
+  });
   });
 }
 
