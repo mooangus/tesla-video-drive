@@ -4380,10 +4380,12 @@ async function probeVaapiSupport() {
     return false;
   }
   // Probe by running a minimal ffmpeg VA-API initialization with explicit device path
+  // The testsrc produces software frames that must be uploaded to GPU via hwupload
   const { spawn } = require('child_process');
   const args = [
     '-init_hw_device', 'vaapi=va:' + VA_API_DEVICE,
     '-f', 'lavfi', '-i', 'testsrc=duration=0.1:size=32x24:rate=1',
+    '-vf', 'hwupload=device=va',
     '-c:v', 'h264_vaapi', '-vaapi_device', VA_API_DEVICE,
     '-f', 'null', '-',
   ];
