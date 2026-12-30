@@ -4379,6 +4379,16 @@ async function probeVaapiSupport() {
     vaapiProbeResult = false;
     return false;
   }
+  // First, check if the VA-API device file exists and is accessible
+  const fs = require('fs');
+  try {
+    await fs.promises.access(VA_API_DEVICE, fs.constants.R_OK | fs.constants.W_OK);
+  } catch (e) {
+    console.warn('[VA-API] Device ' + VA_API_DEVICE + ' not accessible, falling back to CPU:', e.message);
+    vaapiProbeResult = false;
+    return false;
+  }
+
   // Probe by running a minimal ffmpeg VA-API initialization with explicit device path
   // The testsrc produces software frames that must be uploaded to GPU via hwupload
   // Device name is "va" per FFmpeg VA-API documentation
