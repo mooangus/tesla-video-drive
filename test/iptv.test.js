@@ -39,6 +39,9 @@ process.env.IPTV_EPG_URL_TEMPLATE = 'http://epg.test/xmltv-{cc}.xml.gz';
 process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.PATH = bin + path.delimiter + (process.env.PATH || '');
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 
 const realFetch = global.fetch;
 const upstreamCalls = [];

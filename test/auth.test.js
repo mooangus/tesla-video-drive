@@ -9,6 +9,8 @@ const WebSocket = require('ws');
 const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-auth-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
 process.env.AUTH_TOKEN = 's3cret-token';
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 process.env.TWITCH_CLIENT_ID = 'auth-test-twitch-id';
 process.env.TWITCH_CLIENT_SECRET = 'auth-test-twitch-secret';
 

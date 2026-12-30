@@ -14,6 +14,9 @@ process.env.YOUTUBE_REDIRECT_URI = 'http://localhost:8742/api/youtube/callback';
 process.env.YOUTUBE_OAUTH_STORE = storePath;
 process.env.YOUTUBE_FEED_CHANNELS = '2';
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 delete process.env.YOUTUBE_API_KEY;
 
 // ---- Fake Google OAuth + YouTube Data API (no network) ----

@@ -11,6 +11,9 @@ process.env.TWITCH_CLIENT_ID = '';
 process.env.TWITCH_CLIENT_SECRET = '';
 delete process.env.TWITCH_REDIRECT_URI;
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 delete process.env.YOUTUBE_API_KEY;
 
 const srv = require('../server/server');

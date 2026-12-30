@@ -27,7 +27,8 @@ a{color:inherit;text-decoration:none}
 .pillbtn:active{background:#1c1c2a}
 .pillbtn.accent{background:var(--grad);border:none;box-shadow:0 4px 20px #8b5cf644}
 .who{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--dim);min-width:0}
-.who img{width:28px;height:28px;border-radius:50%;object-fit:cover;flex:none;border:1px solid var(--line2)}
+.who .avatar{width:28px;height:28px;border-radius:50%;flex:none;border:1px solid var(--line2);display:flex;align-items:center;justify-content:center;background:var(--grad);color:#fff;font-size:12px;font-weight:800;overflow:hidden}
+.who .avatar img{display:block;width:100%;height:100%;object-fit:cover;border-radius:50%}
 .who span{max-width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .who a{color:#b9a6ff;font-weight:700;white-space:nowrap}
 @media (max-width:720px){.who span{display:none}}
@@ -329,13 +330,22 @@ a{color:inherit;text-decoration:none}
     if (!d || !d.loginRequired || !d.user) return;
     var who = $('who');
     who.replaceChildren();
+    var label = d.user.name || d.user.email || 'Signed in';
+    // Initial-letter avatar is always shown first, so a blocked/failed Google
+    // profile photo can never leave a broken-image icon in the header.
+    var av = document.createElement('span');
+    av.className = 'avatar';
+    av.textContent = (label.trim().charAt(0) || 'U').toUpperCase();
+    who.appendChild(av);
     if (d.user.picture) {
       var img = document.createElement('img');
-      img.src = d.user.picture; img.alt = ''; img.referrerPolicy = 'no-referrer';
-      who.appendChild(img);
+      img.alt = ''; img.referrerPolicy = 'no-referrer';
+      img.onload = function () { av.replaceChildren(img); };
+      img.onerror = function () { img.remove(); };
+      img.src = d.user.picture;
     }
     var name = document.createElement('span');
-    name.textContent = d.user.name || d.user.email || 'Signed in';
+    name.textContent = label;
     who.appendChild(name);
     var out = document.createElement('a');
     out.href = '/auth/logout'; out.textContent = 'Sign out';

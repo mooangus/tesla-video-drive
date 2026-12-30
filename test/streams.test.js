@@ -68,6 +68,9 @@ process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.FAKE_YTDLP_COUNT = ytCount;
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 delete process.env.MAX_STREAMS;
 process.env.YOUTUBE_API_KEY = '';
 

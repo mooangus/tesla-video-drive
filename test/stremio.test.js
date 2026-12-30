@@ -43,6 +43,9 @@ process.env.STREMIO_ADDONS_STORE = storeFile;
 process.env.STREMIO_MAX_ADDONS = '5';
 delete process.env.STREMIO_ALLOW_PRIVATE_HOSTS;
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 
 const stremioLib = require('../server/stremio');
 const realFetch = global.fetch;

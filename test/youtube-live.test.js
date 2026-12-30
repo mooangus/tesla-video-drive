@@ -34,6 +34,9 @@ process.env.YT_DLP = fakeYtdlp;
 process.env.FAKE_YTDLP_LOG = log;
 process.env.YOUTUBE_API_KEY = '';
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 
 const srv = require('../server/server');
 let server, base;

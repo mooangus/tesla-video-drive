@@ -10,6 +10,9 @@ const probes = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-probe-'));
 process.env.PROBE_REPORTS_DIR = probes;
 process.env.PROBE_REPORT_MAX_FILES = '2';
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 delete process.env.MAX_STREAMS;
 
 const srv = require('../server/server');

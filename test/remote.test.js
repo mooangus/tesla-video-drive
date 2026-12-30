@@ -8,6 +8,9 @@ const path = require('node:path');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-remote-'));
 process.env.PROBE_REPORTS_DIR = path.join(tmp, 'probes');
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 process.env.YOUTUBE_API_KEY = 'test-key';
 process.env.TWITCH_CLIENT_ID = 'test-client';
 process.env.TWITCH_CLIENT_SECRET = 'test-secret';

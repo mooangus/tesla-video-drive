@@ -25,6 +25,9 @@ process.env.FAKE_FFMPEG_LOG = ffLog;
 process.env.PATH = bin + path.delimiter + (process.env.PATH || '');
 process.env.IPTV_M3U_STORE = path.join(tmp, 'iptv-m3u.json');
 delete process.env.AUTH_TOKEN;
+// Blank (do not delete) so a developer's .env cannot enable Google app login in tests.
+process.env.GOOGLE_ALLOWED_EMAILS = '';
+process.env.GOOGLE_ALLOWED_DOMAINS = '';
 // Blank (do not delete) provider env vars so the repo's .env cannot refill them.
 process.env.IPTV_BASE_URL = '';
 process.env.IPTV_USERNAME = '';
