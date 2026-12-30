@@ -4556,7 +4556,7 @@ function h265VideoArgs(rate, scale, audioInput, videoFilter) {
       ...(FFMPEG_HW_DEVICE ? ['-vaapi_device', FFMPEG_HW_DEVICE] : []),
       '-usage', '2',
       '-low_power', '0',
-      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12|vaapi,hwupload',
+      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
       '-b:v', rate.bitrate,
       '-maxrate', rate.maxrate,
       '-bufsize', rate.bufsize,
@@ -4615,7 +4615,7 @@ function h264VideoArgs(rate, scale, audioInput, videoFilter) {
       '-usage', '2', // low-latency / constant quality target-usage
       '-low_power', '0',
       '-bf', '0',
-      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12|vaapi,hwupload',
+      '-vf', (videoFilter ? videoFilter + ',' : '') + 'scale=' + scale + ':flags=fast_bilinear,format=nv12,hwupload',
       '-b:v', rate.bitrate,
       '-maxrate', rate.maxrate,
       '-bufsize', rate.bufsize,
