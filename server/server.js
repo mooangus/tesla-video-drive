@@ -781,9 +781,6 @@ function mayUseMobileAuthRoute(req) {
   if (req.method === 'GET' && (req.path === '/api/youtube/callback' || req.path === '/api/twitch/callback')) {
     return !!mobileOAuthStateFor(req);
   }
-  // Trakt PKCE callback is authenticated by its single-use server-side state
-  // (the same-site session cookie is not sent on a cross-site redirect).
-  if (req.method === 'GET' && req.path === '/api/trakt/callback') return true;
   return false;
 }
 

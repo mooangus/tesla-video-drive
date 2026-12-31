@@ -348,7 +348,7 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 
 Trakt is optional and works in the signed-in IPTV and Stremio clients. It shows what you have watched and paused on Movies/Series (badges, progress bars, watched episodes and **Resume** buttons), adds a **Continue watching** shelf, and scrobbles playback start/pause/stop back to Trakt.
 
-1. Create an API application at [trakt.tv/oauth/applications](https://trakt.tv/oauth/applications) and add the Redirect URI `https://YOUR_SERVER/api/trakt/callback` (the exact path; for local development `http://localhost:8742/api/trakt/callback` is accepted by Trakt Development apps). Use `https://` for any public deployment.
+1. Create an API application at [trakt.tv/oauth/applications](https://trakt.tv/oauth/applications). No redirect URI is required — sign-in uses Trakt's device-code flow (TV code).
 2. Put `TRAKT_CLIENT_ID` in `.env` and restart the server. Only `TRAKT_CLIENT_ID` is required; no client secret is needed.
 3. Open `/iptv/` or `/stremio/` and click **Trakt** in the sidebar, then **Use TV code instead**. Scan the QR code or open the Trakt activation link, enter the user code on your phone or computer, approve access, and keep the dialog open until it completes.
 4. Once approved, the dialog shows your Trakt account and the page refreshes with your history and progress. **Disconnect** revokes both tokens at Trakt and deletes the local account.
@@ -508,11 +508,9 @@ Trakt enrichment is attached to IPTV Movies/Series (`/api/iptv/list`, `/api/iptv
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/api/trakt/status` | Whether Trakt is configured and connected, plus the public account profile (never tokens) |
-| `POST` | `/api/trakt/auth/start` | Start a PKCE login; returns an opaque flow state, Trakt authorize URL, redirect URI and QR data URL (the `code_verifier` stays server-side) |
-| `GET` | `/api/trakt/auth/status?id=ID` | Poll a PKCE login: `pending`, `connected` or `failed` |
-| `POST` | `/api/trakt/auth/cancel` | Cancel a pending PKCE login |
-| `GET` | `/api/trakt/callback` | Trakt OAuth redirect target; validates single-use state, exchanges the code with the server-side verifier and stores tokens server-side |
 | `POST` | `/api/trakt/device/start` | Start a device-code login fallback; returns an opaque flow id, user code, verification URL and QR data URL |
+| `GET` | `/api/trakt/device/status?id=ID` | Poll a device login: `pending`, `connected`, `expired`, `denied` or `failed` |
+| `POST` | `/api/trakt/device/cancel` | Cancel a pending device login |
 | `GET` | `/api/trakt/device/status?id=ID` | Poll a device login: `pending`, `connected`, `expired`, `denied` or `failed` |
 | `POST` | `/api/trakt/device/cancel` | Cancel a pending device login |
 | `POST` | `/api/trakt/disconnect` | Revoke tokens at Trakt and delete the local account |

@@ -1,7 +1,7 @@
 (function () {
   'use strict';
 
-  // Shared Trakt client: server-side PKCE (and device-code fallback) OAuth,
+  // Shared Trakt client: server-side device-code OAuth flow,
   // connection status, Continue-watching shelves and playback scrobbles.
   // Tokens never reach the browser; only the account summary and normalized
   // progress are returned.
@@ -181,8 +181,7 @@
     var flow = activeFlow;
     activeFlow = null;
     if (!flow || !flow.id) return;
-    var path = flow.kind === 'pkce' ? '/api/trakt/auth/cancel' : '/api/trakt/device/cancel';
-    req(path, { method: 'POST', body: { id: flow.id } }).catch(function () {});
+    req('/api/trakt/device/cancel', { method: 'POST', body: { id: flow.id } }).catch(function () {});
   }
 
   function closeDialog() {
@@ -259,7 +258,7 @@
       row.appendChild(dis);
       return;
     }
-    p.textContent = 'Connect your Trakt account to see watched badges, resume partially watched titles, and keep watch history in sync across IPTV and Stremio. Sign-in uses PKCE, so no password is shared with this app.';
+    p.textContent = 'Connect your Trakt account to see watched badges, resume partially watched titles, and keep watch history in sync across IPTV and Stremio.';
     var tv = document.createElement('button');
     tv.type = 'button'; tv.className = 'tkt-btn'; tv.textContent = 'Use TV code instead';
     tv.onclick = function () { startDeviceFlow(tv); };
@@ -307,8 +306,8 @@
     var link = document.createElement('a');
     link.className = 'tkt-btn accent';
     link.href = d.verificationUrl || 'https://auth.trakt.tv/activate';
-    // Same reason as the PKCE link above: Trakt's activation/consent forms
-    // fail with MISSING_OR_NULL_ORIGIN if this navigation carries no-referrer.
+    // Trakt's activation/consent forms fail with MISSING_OR_NULL_ORIGIN
+    // if this navigation carries no-referrer.
     link.target = '_blank'; link.rel = 'noopener';
     link.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
     link.textContent = 'Open Trakt activation page';

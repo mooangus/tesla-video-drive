@@ -1,12 +1,11 @@
 'use strict';
 
 // ============================================================
-// TRAKT: PKCE + device-code OAuth, watch history and playback progress
+// TRAKT: device-code OAuth, watch history and playback progress
 // All Trakt tokens stay on the server (SQLite, per signed-in user).
 // The browser only receives account summary, normalized history/progress
-// and playback progress flips. PKCE authorization codes are exchanged with
-// a server-side code_verifier; the device-code flow remains available for
-// TVs and limited-input devices. Access tokens are refreshed automatically;
+// and playback progress flips. The device-code flow works for TVs and
+// limited-input devices. Access tokens are refreshed automatically;
 // Trakt refresh tokens are single-use and rotated on every refresh.
 // ============================================================
 const crypto = require('crypto');
@@ -19,8 +18,6 @@ const USER_AGENT = 'TeslaVideoDrive/1.0';
 const SNAPSHOT_TTL_MS = 60 * 1000;
 const DEVICE_FLOW_MAX = 100;
 const DEVICE_FLOW_TTL_MS = 15 * 60 * 1000;
-const PKCE_FLOW_MAX = 100;
-const PKCE_FLOW_TTL_MS = 10 * 60 * 1000;
 const SEARCH_TTL_MS = 24 * 60 * 60 * 1000;
 const SEARCH_MISS_TTL_MS = 5 * 60 * 1000;
 const MAX_WATCHED_PROGRESS_PAGES = 10;
@@ -101,23 +98,6 @@ function responseJson(res) {
   return Promise.resolve(null);
 }
 
-function cleanRedirectUri(value) {
-  const s = String(value == null ? '' : value).trim();
-  if (!s) return '';
-  try {
-    const u = new URL(s);
-    if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password || u.hash) return '';
-    return s;
-  } catch (e) {
-    return '';
-  }
-}
-
-function escapeHtml(value) {
-  return String(value == null ? '' : value)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-}
 
 function createTrakt(options) {
   options = options || {};
@@ -131,12 +111,9 @@ function createTrakt(options) {
   }
   const clientId = options.clientId != null ? String(options.clientId) : String(process.env.TRAKT_CLIENT_ID || '').trim();
   const clientSecret = options.clientSecret != null ? String(options.clientSecret) : String(process.env.TRAKT_CLIENT_SECRET || '').trim();
-  const configuredRedirectUri = cleanRedirectUri(options.redirectUri || process.env.TRAKT_REDIRECT_URI || '');
-  const legacyRedirectUri = configuredRedirectUri || 'urn:ietf:wg:oauth:2.0:oob';
   const fetchImpl = options.fetch || function (url, init) { return fetch(url, init); };
   const hooks = { getIptvCatalog: null };
 
-  const pkceFlows = new Map(); // state -> pending/completed PKCE flow
   const deviceFlows = new Map(); // id -> pending device flow
   const refreshPending = new Map(); // userId -> refresh promise
   const snapshotCache = new Map(); // userId -> { expiresAt, promise }
@@ -193,70 +170,6 @@ function createTrakt(options) {
     // public Trakt media IDs. Pending flows are dropped when disconnecting.
   }
 
-  function originFromRequest(req) {
-    const headers = (req && req.headers) || {};
-    const origin = String(headers.origin || '').trim().replace(/\/+$/, '');
-    if (/^https?:\/\/[^\s/]+$/i.test(origin)) {
-      try {
-        const u = new URL(origin);
-        if (!u.username && !u.password && !u.search && !u.hash && u.pathname === '/') return u.origin;
-      } catch (e) {}
-    }
-    const rawHost = String(headers['x-forwarded-host'] || headers.host || '').split(',')[0].trim();
-    if (!rawHost || /[\s/\\@?#]/.test(rawHost)) return '';
-    let proto = String(headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    if (proto !== 'https' && proto !== 'http') proto = req && req.secure ? 'https' : 'http';
-    try {
-      const u = new URL(proto + '://' + rawHost);
-      if (u.username || u.password || u.pathname !== '/' || u.search || u.hash) return '';
-      return u.origin;
-    } catch (e) {
-      return '';
-    }
-  }
-
-  function redirectUriForRequest(req) {
-    if (configuredRedirectUri) return configuredRedirectUri;
-    const origin = originFromRequest(req);
-    if (!origin) return '';
-    const uri = cleanRedirectUri(origin + '/api/trakt/callback');
-    if (!uri) return '';
-    // Trakt/PKCE guidance requires https outside local development.
-    if (/^https:/i.test(uri)) return uri;
-    if (/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\//i.test(uri)) return uri;
-    return '';
-  }
-
-  function prunePkceFlows() {
-    const now = Date.now();
-    for (const [state, flow] of pkceFlows) {
-      if (!flow || flow.expiresAt <= now) pkceFlows.delete(state);
-    }
-    while (pkceFlows.size >= PKCE_FLOW_MAX) {
-      const oldest = pkceFlows.keys().next().value;
-      if (oldest == null) break;
-      pkceFlows.delete(oldest);
-    }
-  }
-
-  function callbackPage(title, message, linkPath) {
-    const safeTitle = escapeHtml(title);
-    const safeMessage = escapeHtml(message);
-    const link = linkPath === '/iptv/' || linkPath === '/stremio/' ? linkPath : '/';
-    const label = link === '/iptv/' ? 'Open IPTV' : (link === '/stremio/' ? 'Open Stremio' : 'Open Tesla Video Drive');
-    return '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
-      + '<meta name="viewport" content="width=device-width,initial-scale=1">'
-      + '<title>' + safeTitle + ' \u2014 Tesla Video Drive</title>'
-      + '<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:22px;'
-      + 'background:#07070d;color:#f0f0f6;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif}'
-      + '.card{width:min(420px,100%);background:#101019;border:1px solid #22222e;border-radius:22px;padding:28px 24px}'
-      + 'h1{font-size:22px;margin:0 0 10px}p{color:#a8a8bc;font-size:14px;line-height:1.55;margin:0 0 20px}'
-      + 'a{display:inline-flex;align-items:center;justify-content:center;height:46px;padding:0 22px;border-radius:23px;'
-      + 'background:linear-gradient(135deg,#8b5cf6,#c26bff);color:#fff;font-weight:700;text-decoration:none}</style>'
-      + '</head><body><main class="card"><h1>' + safeTitle + '</h1><p>' + safeMessage + '</p>'
-      + '<a href="' + link + '">' + label + '</a></main></body></html>';
-  }
-
   function deleteAccount(userId) {
     const uid = String(userId || '');
     if (!uid) return;
@@ -294,7 +207,6 @@ function createTrakt(options) {
       const body = {
         refresh_token: rec.refreshToken,
         client_id: clientId,
-        redirect_uri: cleanRedirectUri(rec.user && rec.user.redirectUri) || legacyRedirectUri,
         grant_type: 'refresh_token',
       };
       if (clientSecret) body.client_secret = clientSecret;
@@ -400,11 +312,9 @@ function createTrakt(options) {
     };
   }
 
-  function storeTokens(userId, tokenData, profile, usedRedirectUri) {
+  function storeTokens(userId, tokenData, profile) {
     const expiresAt = Date.now() + (Number(tokenData.expires_in) > 0 ? Number(tokenData.expires_in) : 7 * 24 * 3600) * 1000;
     const user = Object.assign({}, profile || {});
-    const storedRedirect = cleanRedirectUri(usedRedirectUri);
-    if (storedRedirect) user.redirectUri = storedRedirect;
     store.upsertAccount(userId, {
       accessToken: tokenData.access_token,
       refreshToken: tokenData.refresh_token || '',
@@ -1301,163 +1211,6 @@ function createTrakt(options) {
       });
     });
 
-    // PKCE authorization-code flow (recommended by Trakt). The verifier and
-    // state live only in server memory; the browser only gets the authorize URL
-    // and polls status until the callback exchanges the code server-side.
-    app.post('/api/trakt/auth/start', express.json({ limit: '4kb' }), async function (req, res) {
-      try {
-        if (!configured()) {
-          return res.status(503).json({ error: 'Trakt is not configured. Set TRAKT_CLIENT_ID on the server.' });
-        }
-        const targetRedirect = redirectUriForRequest(req);
-        if (!targetRedirect) {
-          return res.status(400).json({
-            error: 'Could not determine a secure Trakt redirect URI. Set TRAKT_REDIRECT_URI to your https://.../api/trakt/callback URL.',
-          });
-        }
-        prunePkceFlows();
-        const source = String((req.body && req.body.source) || '').toLowerCase();
-        const returnTo = source === 'iptv' ? '/iptv/' : (source === 'stremio' ? '/stremio/' : '/');
-        const verifier = crypto.randomBytes(32).toString('base64url');
-        const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-        const state = crypto.randomBytes(24).toString('hex');
-        const flow = {
-          id: state,
-          userId: String(req.userId || ''),
-          verifier: verifier,
-          redirectUri: targetRedirect,
-          returnTo: returnTo,
-          expiresAt: Date.now() + PKCE_FLOW_TTL_MS,
-          status: 'pending',
-          error: '',
-        };
-        pkceFlows.set(state, flow);
-        const authorizeUrl = AUTH_BASE + '/oauth/authorize?' + new URLSearchParams({
-          response_type: 'code',
-          client_id: clientId,
-          redirect_uri: targetRedirect,
-          state: state,
-          code_challenge: challenge,
-          code_challenge_method: 'S256',
-        }).toString();
-        let qr = null;
-        try {
-          qr = await QRCode.toDataURL(authorizeUrl, {
-            errorCorrectionLevel: 'M', margin: 2, width: 260,
-            color: { dark: '#111111', light: '#ffffff' },
-          });
-        } catch (e) { qr = null; }
-        res.set('Cache-Control', 'no-store').json({
-          id: state,
-          authorizeUrl: authorizeUrl,
-          redirectUri: targetRedirect,
-          qr: qr,
-          expiresIn: Math.floor(PKCE_FLOW_TTL_MS / 1000),
-        });
-      } catch (e) {
-        sendTraktError(res, e);
-      }
-    });
-
-    app.get('/api/trakt/auth/status', function (req, res) {
-      const id = String(req.query.id || '');
-      const flow = pkceFlows.get(id);
-      if (!flow || flow.userId !== String(req.userId || '')) {
-        return res.status(404).json({ status: 'failed', error: 'Sign-in request not found or expired' });
-      }
-      if (flow.expiresAt <= Date.now()) {
-        pkceFlows.delete(id);
-        return res.set('Cache-Control', 'no-store').json({ status: 'expired', error: 'Sign-in expired. Start again.' });
-      }
-      if (flow.status === 'pending' || flow.status === 'processing') {
-        return res.set('Cache-Control', 'no-store').json({ status: 'pending' });
-      }
-      if (flow.status === 'connected') {
-        const rec = store.getAccount(flow.userId);
-        pkceFlows.delete(id);
-        return res.set('Cache-Control', 'no-store').json({ status: 'connected', account: publicAccount(rec) });
-      }
-      const error = flow.error || 'Trakt sign-in failed.';
-      pkceFlows.delete(id);
-      return res.set('Cache-Control', 'no-store').json({ status: 'failed', error: error });
-    });
-
-    app.post('/api/trakt/auth/cancel', express.json({ limit: '4kb' }), function (req, res) {
-      const id = String((req.body && req.body.id) || req.query.id || '');
-      const flow = pkceFlows.get(id);
-      if (flow && flow.userId === String(req.userId || '')) pkceFlows.delete(id);
-      res.set('Cache-Control', 'no-store').json({ ok: true });
-    });
-
-    app.get('/api/trakt/callback', async function (req, res) {
-      const state = String((req.query && req.query.state) || '');
-      const flow = pkceFlows.get(state);
-      function fail(statusCode, message) {
-        if (flow) {
-          flow.status = 'failed';
-          flow.error = message;
-          flow.verifier = '';
-          flow.expiresAt = Date.now() + 5 * 60 * 1000;
-        }
-        res.status(statusCode).type('html').send(callbackPage(
-          'Trakt sign-in failed',
-          message,
-          flow ? flow.returnTo : '/'
-        ));
-      }
-      if (!flow || flow.expiresAt <= Date.now()) {
-        if (flow) pkceFlows.delete(state);
-        return res.status(400).type('html').send(callbackPage(
-          'Trakt sign-in expired',
-          'This Trakt sign-in link expired or is invalid. Return to the app and start again.',
-          '/'
-        ));
-      }
-      if (flow.status !== 'pending') {
-        return res.status(400).type('html').send(callbackPage(
-          'Trakt sign-in already handled',
-          'This Trakt sign-in link was already used. Return to the app to check your connection.',
-          flow.returnTo
-        ));
-      }
-      if (req.query && req.query.error) {
-        const denied = String(req.query.error) === 'access_denied';
-        return fail(400, denied ? 'Trakt access was denied.' : 'Trakt sign-in was cancelled or failed.');
-      }
-      const code = String((req.query && req.query.code) || '');
-      if (!code) return fail(400, 'Trakt did not return an authorization code.');
-      flow.status = 'processing';
-      try {
-        const r = await request(AUTH_BASE + '/oauth/token', {
-          method: 'POST',
-          headers: authHeaders(),
-          body: JSON.stringify({
-            code: code,
-            client_id: clientId,
-            redirect_uri: flow.redirectUri,
-            grant_type: 'authorization_code',
-            code_verifier: flow.verifier,
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-        const data = await responseJson(r);
-        if (!r.ok || !data || !data.access_token) {
-          return fail(r.status === 400 ? 400 : 502, 'Could not complete Trakt sign-in. Try again.');
-        }
-        let profile = {};
-        try { profile = await fetchTraktProfile(data.access_token); } catch (e) { profile = {}; }
-        storeTokens(flow.userId, data, profile, flow.redirectUri);
-        flow.status = 'connected';
-        flow.error = '';
-        flow.verifier = '';
-        flow.expiresAt = Date.now() + 5 * 60 * 1000;
-        res.set('Cache-Control', 'no-store');
-        res.redirect(302, flow.returnTo || '/');
-      } catch (e) {
-        return fail(502, 'Could not complete Trakt sign-in. Try again.');
-      }
-    });
-
     app.post('/api/trakt/device/start', express.json({ limit: '4kb' }), async function (req, res) {
       try {
         if (!configured()) {
@@ -1598,9 +1351,6 @@ function createTrakt(options) {
       }
       deviceFlows.forEach(function (flow, id) {
         if (flow && flow.userId === uid) deviceFlows.delete(id);
-      });
-      pkceFlows.forEach(function (flow, id) {
-        if (flow && flow.userId === uid) pkceFlows.delete(id);
       });
       if (uid) deleteAccount(uid);
       res.set('Cache-Control', 'no-store').json({ ok: true });
