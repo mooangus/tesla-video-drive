@@ -1857,7 +1857,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   $('navRecent').onclick = function () { showLocal('recent'); };
   $('navTrakt').onclick = function () {
     closeDrawer();
-    Trakt.openDialog({ onChanged: function () { refreshTraktContinue(); } });
+    Trakt.openDialog({ source: 'stremio', onChanged: function () { refreshTraktContinue(); } });
   };
   $('navAddons').onclick = showAddons;
   $('detailsBackBtn').onclick = showReturnView;

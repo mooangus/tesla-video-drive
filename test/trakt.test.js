@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 const express = require('express');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tvd-trakt-'));
@@ -441,6 +442,265 @@ test('device-code flow returns a QR code and maps Trakt polling outcomes', async
     r = await fetch(app.base + '/api/trakt/device/status?id=' + encodeURIComponent(data.id));
     assert.equal(r.status, 404);
     assert.equal((await r.json()).status, 'failed');
+  } finally {
+    await app.close();
+  }
+});
+
+test('PKCE flow authorizes with S256 challenge, exchanges with verifier and refreshes with stored redirect URI', async () => {
+  const store = makeStore();
+  const tokenCalls = [];
+  const mock = makeMockFetch(async function (info) {
+    if (info.method === 'GET' && info.url.hostname === 'api.trakt.tv' && info.url.pathname === '/users/settings') {
+      return jsonRes({
+        user: {
+          username: 'pkce-user', name: 'PKCE User',
+          joined_at: '2021-02-03T00:00:00.000Z', ids: { slug: 'pkce-user' },
+        },
+      });
+    }
+    if (info.method === 'POST' && info.url.hostname === 'auth.trakt.tv' && info.url.pathname === '/oauth/token') {
+      tokenCalls.push(info);
+      if (info.body && info.body.grant_type === 'authorization_code') {
+        return jsonRes({
+          access_token: 'pkce-access-1', refresh_token: 'pkce-refresh-1',
+          expires_in: 3600, scope: 'public',
+        });
+      }
+      if (info.body && info.body.grant_type === 'refresh_token') {
+        return jsonRes({
+          access_token: 'pkce-access-2', refresh_token: 'pkce-refresh-2',
+          expires_in: 3600, scope: 'public',
+        });
+      }
+      return jsonRes({ error: 'unsupported_grant_type' }, 400);
+    }
+    return null;
+  });
+  const redirect = 'https://drive.example/api/trakt/callback';
+  const trakt = createTrakt({
+    store: store,
+    clientId: 'test-trakt-client',
+    clientSecret: '',
+    redirectUri: redirect,
+    fetch: mock.fetch,
+  });
+  const app = await startTraktApp(trakt);
+  try {
+    let r = await fetch(app.base + '/api/trakt/auth/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-user-id': 'u1' },
+      body: JSON.stringify({ source: 'stremio' }),
+    });
+    assert.equal(r.status, 200);
+    const start = await r.json();
+    assert.equal(typeof start.id, 'string');
+    assert.equal(start.redirectUri, redirect);
+    assert.equal(start.expiresIn, 600);
+    assert.match(start.qr, /^data:image\/png;base64,/);
+    const authorize = new URL(start.authorizeUrl);
+    assert.equal(authorize.origin, 'https://auth.trakt.tv');
+    assert.equal(authorize.pathname, '/oauth/authorize');
+    assert.equal(authorize.searchParams.get('response_type'), 'code');
+    assert.equal(authorize.searchParams.get('client_id'), 'test-trakt-client');
+    assert.equal(authorize.searchParams.get('redirect_uri'), redirect);
+    assert.equal(authorize.searchParams.get('state'), start.id);
+    assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+    const challenge = authorize.searchParams.get('code_challenge');
+    assert.match(challenge, /^[A-Za-z0-9_-]{43}$/);
+    assert.ok(!start.authorizeUrl.includes('client_secret'));
+
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(start.id), {
+      headers: { 'x-user-id': 'u1' },
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), { status: 'pending' });
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(start.id), {
+      headers: { 'x-user-id': 'someone-else' },
+    });
+    assert.equal(r.status, 404);
+
+    // The callback is handled by server-side state (no browser cookie needed)
+    // and does not trust any request user header.
+    r = await fetch(app.base + '/api/trakt/callback?code=auth-code-1&state=' + encodeURIComponent(start.id), {
+      redirect: 'manual',
+      headers: { 'x-user-id': 'attacker' },
+    });
+    assert.equal(r.status, 302);
+    assert.equal(r.headers.get('location'), '/stremio/');
+    const tokenCall = tokenCalls.find(function (c) { return c.body.grant_type === 'authorization_code'; });
+    assert.ok(tokenCall);
+    assert.equal(tokenCall.body.code, 'auth-code-1');
+    assert.equal(tokenCall.body.client_id, 'test-trakt-client');
+    assert.equal(tokenCall.body.redirect_uri, redirect);
+    assert.equal(tokenCall.body.code_verifier.length, 43);
+    assert.equal(tokenCall.body.client_secret, undefined, 'PKCE exchange must not send client_secret');
+    const computed = crypto.createHash('sha256').update(tokenCall.body.code_verifier).digest('base64url');
+    assert.equal(computed, challenge, 'code_verifier matches the authorize code_challenge');
+    assert.equal(tokenCall.headers['trakt-api-key'], 'test-trakt-client');
+    assert.equal(tokenCall.headers['trakt-api-version'], '2');
+
+    const stored = store.getAccount('u1');
+    assert.equal(stored.accessToken, 'pkce-access-1');
+    assert.equal(stored.refreshToken, 'pkce-refresh-1');
+    assert.equal(stored.user.username, 'pkce-user');
+    assert.equal(stored.user.redirectUri, redirect);
+    assert.equal(store.getAccount('attacker'), null);
+
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(start.id), {
+      headers: { 'x-user-id': 'u1' },
+    });
+    assert.equal(r.status, 200);
+    const done = await r.json();
+    assert.equal(done.status, 'connected');
+    assert.equal(done.account.username, 'pkce-user');
+    assert.ok(!JSON.stringify(done).includes('pkce-access-1'));
+    assert.ok(!JSON.stringify(done).includes('pkce-refresh-1'));
+    // Terminal status is single-read.
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(start.id), {
+      headers: { 'x-user-id': 'u1' },
+    });
+    assert.equal(r.status, 404);
+    // A replayed callback cannot be exchanged twice.
+    r = await fetch(app.base + '/api/trakt/callback?code=auth-code-1&state=' + encodeURIComponent(start.id), {
+      redirect: 'manual',
+    });
+    assert.equal(r.status, 400);
+    assert.equal(tokenCalls.filter(function (c) { return c.body.grant_type === 'authorization_code'; }).length, 1);
+
+    // Refreshing uses the redirect URI stored with the PKCE sign-in.
+    store.accounts.get('u1').expiresAt = Date.now() - 1000;
+    r = await fetch(app.base + '/api/trakt/continue?source=stremio&type=movie', {
+      headers: { 'x-user-id': 'u1' },
+    });
+    assert.equal(r.status, 200);
+    const refreshCall = tokenCalls.find(function (c) { return c.body.grant_type === 'refresh_token'; });
+    assert.ok(refreshCall);
+    assert.equal(refreshCall.body.refresh_token, 'pkce-refresh-1');
+    assert.equal(refreshCall.body.redirect_uri, redirect);
+    assert.equal(refreshCall.body.client_secret, undefined, 'no secret configured, no secret sent');
+    const rotated = store.getAccount('u1');
+    assert.equal(rotated.accessToken, 'pkce-access-2');
+    assert.equal(rotated.refreshToken, 'pkce-refresh-2');
+  } finally {
+    await app.close();
+  }
+});
+
+test('PKCE callback handles denial, bad state and failed token exchange', async () => {
+  const store = makeStore();
+  let exchangeResponse = null;
+  const mock = makeMockFetch(async function (info) {
+    if (info.method === 'POST' && info.url.hostname === 'auth.trakt.tv' && info.url.pathname === '/oauth/token') {
+      return exchangeResponse || jsonRes({ error: 'invalid_grant' }, 400);
+    }
+    return null;
+  });
+  const trakt = createTrakt({
+    store: store,
+    clientId: 'test-trakt-client',
+    clientSecret: '',
+    redirectUri: 'https://drive.example/api/trakt/callback',
+    fetch: mock.fetch,
+  });
+  const app = await startTraktApp(trakt);
+  try {
+    async function startFlow() {
+      const r = await fetch(app.base + '/api/trakt/auth/start', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'iptv' }),
+      });
+      assert.equal(r.status, 200);
+      return r.json();
+    }
+
+    // Unknown state.
+    let r = await fetch(app.base + '/api/trakt/callback?code=x&state=not-a-flow', { redirect: 'manual' });
+    assert.equal(r.status, 400);
+    assert.match(await r.text(), /expired or is invalid/i);
+
+    // User denies access.
+    let flow = await startFlow();
+    r = await fetch(app.base + '/api/trakt/callback?error=access_denied&state=' + encodeURIComponent(flow.id), { redirect: 'manual' });
+    assert.equal(r.status, 400);
+    assert.match(await r.text(), /denied/i);
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(flow.id));
+    let st = await r.json();
+    assert.equal(st.status, 'failed');
+    assert.match(st.error, /denied/i);
+    assert.equal(store.getAccount('u1'), null);
+
+    // Token exchange rejected by Trakt.
+    flow = await startFlow();
+    r = await fetch(app.base + '/api/trakt/callback?code=bad-code&state=' + encodeURIComponent(flow.id), { redirect: 'manual' });
+    assert.equal(r.status, 400);
+    assert.match(await r.text(), /Could not complete Trakt sign-in/i);
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(flow.id));
+    st = await r.json();
+    assert.equal(st.status, 'failed');
+    assert.match(st.error, /Could not complete/i);
+    assert.equal(store.getAccount('u1'), null);
+
+    // Successful exchange stores tokens for the flow owner.
+    flow = await startFlow();
+    exchangeResponse = jsonRes({
+      access_token: 'ok-access', refresh_token: 'ok-refresh',
+      expires_in: 3600, scope: 'public',
+    });
+    r = await fetch(app.base + '/api/trakt/callback?code=good-code&state=' + encodeURIComponent(flow.id), { redirect: 'manual' });
+    assert.equal(r.status, 302);
+    assert.equal(r.headers.get('location'), '/iptv/');
+    assert.equal(store.getAccount('u1').accessToken, 'ok-access');
+
+    // Cancel removes a pending flow.
+    flow = await startFlow();
+    r = await fetch(app.base + '/api/trakt/auth/cancel', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: flow.id }),
+    });
+    assert.equal(r.status, 200);
+    r = await fetch(app.base + '/api/trakt/auth/status?id=' + encodeURIComponent(flow.id));
+    assert.equal(r.status, 404);
+  } finally {
+    await app.close();
+  }
+});
+
+test('PKCE validates redirect URI setup and accepts derived loopback origin in development', async () => {
+  const store = makeStore();
+  const trakt = createTrakt({
+    store: store, clientId: 'test-trakt-client', clientSecret: '',
+    fetch: async function () { throw new Error('no upstream needed'); },
+  });
+  const app = await startTraktApp(trakt);
+  try {
+    // Loopback HTTP is allowed for local development and derived from the request.
+    let r = await fetch(app.base + '/api/trakt/auth/start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    assert.equal(r.status, 200);
+    let data = await r.json();
+    assert.equal(data.redirectUri, app.base + '/api/trakt/callback');
+    assert.ok(data.authorizeUrl.includes(encodeURIComponent(app.base + '/api/trakt/callback')));
+
+    // Plain HTTP on a non-local host is rejected for PKCE hygiene.
+    r = await fetch(app.base + '/api/trakt/auth/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-host': 'drive.example', 'x-forwarded-proto': 'http' },
+      body: '{}',
+    });
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /TRAKT_REDIRECT_URI/);
+
+    // HTTPS reverse-proxy origin derives the callback automatically.
+    r = await fetch(app.base + '/api/trakt/auth/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-host': 'drive.example', 'x-forwarded-proto': 'https' },
+      body: JSON.stringify({ source: 'iptv' }),
+    });
+    assert.equal(r.status, 200);
+    data = await r.json();
+    assert.equal(data.redirectUri, 'https://drive.example/api/trakt/callback');
   } finally {
     await app.close();
   }
@@ -923,6 +1183,7 @@ test('server wiring serves Trakt UI, status, IPTV and Stremio enrichment', async
   const script = await fetch(base + '/shared/trakt.js');
   assert.equal(script.status, 200);
   const scriptText = await script.text();
+  assert.match(scriptText, /\/api\/trakt\/auth\/start/);
   assert.match(scriptText, /\/api\/trakt\/device\/start/);
   assert.match(scriptText, /TVDTrakt/);
 

@@ -1673,7 +1673,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   $('navRecent').onclick = function () { closeDrawer(); showLocal('recent'); };
   $('navTrakt').onclick = function () {
     closeDrawer();
-    Trakt.openDialog({ onChanged: function () { refreshTraktContinue(); } });
+    Trakt.openDialog({ source: 'iptv', onChanged: function () { refreshTraktContinue(); } });
   };
   $('backBtn').onclick = showCatalog;
   $('restartBtn').onclick = function () { if (current) playItem(current, { start: 0 }); };
