@@ -1183,7 +1183,6 @@ test('server wiring serves Trakt UI, status, IPTV and Stremio enrichment', async
   const script = await fetch(base + '/shared/trakt.js');
   assert.equal(script.status, 200);
   const scriptText = await script.text();
-  assert.match(scriptText, /\/api\/trakt\/auth\/start/);
   assert.match(scriptText, /\/api\/trakt\/device\/start/);
   assert.match(scriptText, /TVDTrakt/);
 

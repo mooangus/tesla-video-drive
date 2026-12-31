@@ -260,118 +260,12 @@
       return;
     }
     p.textContent = 'Connect your Trakt account to see watched badges, resume partially watched titles, and keep watch history in sync across IPTV and Stremio. Sign-in uses PKCE, so no password is shared with this app.';
-    var con = document.createElement('button');
-    con.type = 'button'; con.className = 'tkt-btn accent'; con.textContent = 'Connect Trakt';
-    con.onclick = function () { startPkceFlow(con); };
-    row.appendChild(con);
     var tv = document.createElement('button');
     tv.type = 'button'; tv.className = 'tkt-btn'; tv.textContent = 'Use TV code instead';
     tv.onclick = function () { startDeviceFlow(tv); };
     row.appendChild(tv);
   }
 
-  function startPkceFlow(btn) {
-    cancelActiveFlow();
-    if (btn) { btn.disabled = true; btn.textContent = 'Starting\u2026'; }
-    renderMessage('Starting Trakt sign-in\u2026', false);
-    var source = activeOpts && activeOpts.source ? activeOpts.source : '';
-    req('/api/trakt/auth/start', { method: 'POST', body: { source: source } }).then(function (d) {
-      activeFlow = {
-        kind: 'pkce',
-        id: d.id,
-        expiresAt: Date.now() + (parseInt(d.expiresIn, 10) || 600) * 1000
-      };
-      renderPkce(d);
-      schedulePkcePoll(activeFlow);
-    }).catch(function (e) {
-      if (btn) { btn.disabled = false; btn.textContent = 'Connect Trakt'; }
-      renderMessage(e.message || 'Could not start Trakt sign-in', true);
-    });
-  }
-
-  function renderPkce(d) {
-    var b = bodyEl();
-    b.innerHTML = '';
-    var p = document.createElement('div');
-    p.className = 'tkt-sub';
-    p.textContent = 'Scan the QR code or open the Trakt sign-in link, approve access, and keep this dialog open until it completes.';
-    b.appendChild(p);
-    if (d.qr) {
-      var qr = document.createElement('img');
-      qr.className = 'tkt-qr'; qr.alt = 'Trakt sign-in QR code'; qr.src = d.qr;
-      b.appendChild(qr);
-    }
-    var linkRow = document.createElement('div');
-    linkRow.className = 'tkt-row';
-    var link = document.createElement('a');
-    link.className = 'tkt-btn accent';
-    link.href = d.authorizeUrl || 'https://auth.trakt.tv/oauth/authorize';
-    link.target = '_blank'; link.rel = 'noopener noreferrer';
-    link.textContent = 'Open Trakt sign-in';
-    linkRow.appendChild(link);
-    var cancel = document.createElement('button');
-    cancel.type = 'button'; cancel.className = 'tkt-btn'; cancel.textContent = 'Cancel';
-    cancel.onclick = function () { closeDialog(); renderAccount(status()); openDialog(activeOpts); };
-    linkRow.appendChild(cancel);
-    b.appendChild(linkRow);
-    var st = document.createElement('div');
-    st.className = 'tkt-status'; st.id = 'tktPkceStatus';
-    st.textContent = 'Waiting for Trakt approval\u2026';
-    b.appendChild(st);
-    var altRow = document.createElement('div');
-    altRow.className = 'tkt-row';
-    var tv = document.createElement('button');
-    tv.type = 'button'; tv.className = 'tkt-btn'; tv.textContent = 'Use TV code instead';
-    tv.onclick = function () { startDeviceFlow(tv); };
-    altRow.appendChild(tv);
-    b.appendChild(altRow);
-  }
-
-  function setPkceStatus(text, err) {
-    var n = document.getElementById('tktPkceStatus');
-    if (!n) return;
-    n.textContent = text;
-    n.className = 'tkt-status' + (err ? ' err' : '');
-  }
-
-  function schedulePkcePoll(flow) {
-    stopPolling();
-    pollTimer = setTimeout(function () {
-      pollTimer = null;
-      if (!activeFlow || activeFlow !== flow) return;
-      if (flow.expiresAt <= Date.now()) { setPkceStatus('Sign-in expired. Close and try again.', true); return; }
-      req('/api/trakt/auth/status?id=' + encodeURIComponent(flow.id)).then(function (d) {
-        if (!activeFlow || activeFlow !== flow) return;
-        if (d.status === 'pending') {
-          setPkceStatus('Waiting for Trakt approval\u2026');
-          schedulePkcePoll(flow);
-          return;
-        }
-        if (d.status === 'connected') {
-          finishConnected();
-          return;
-        }
-        activeFlow = null;
-        setPkceStatus(d.error || 'Trakt sign-in failed.', true);
-        var row = bodyEl().querySelector('.tkt-row');
-        if (row) {
-          var again = document.createElement('button');
-          again.type = 'button'; again.className = 'tkt-btn accent'; again.textContent = 'Try again';
-          again.onclick = function () { startPkceFlow(again); };
-          row.replaceChild(again, row.querySelector('a') || row.firstChild);
-        }
-      }).catch(function (e) {
-        if (!activeFlow || activeFlow !== flow) return;
-        if (e && (e.status === 404 || e.status === 410)) {
-          activeFlow = null;
-          setPkceStatus(e.message || 'Sign-in expired. Try again.', true);
-          return;
-        }
-        setPkceStatus(e.message || 'Waiting for Trakt approval\u2026', true);
-        schedulePkcePoll(flow);
-      });
-    }, 2000);
-  }
 
   function startDeviceFlow(btn) {
     cancelActiveFlow();
@@ -413,7 +307,10 @@
     var link = document.createElement('a');
     link.className = 'tkt-btn accent';
     link.href = d.verificationUrl || 'https://auth.trakt.tv/activate';
-    link.target = '_blank'; link.rel = 'noopener noreferrer';
+    // Same reason as the PKCE link above: Trakt's activation/consent forms
+    // fail with MISSING_OR_NULL_ORIGIN if this navigation carries no-referrer.
+    link.target = '_blank'; link.rel = 'noopener';
+    link.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
     link.textContent = 'Open Trakt activation page';
     linkRow.appendChild(link);
     var cancel = document.createElement('button');
