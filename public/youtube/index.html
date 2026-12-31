@@ -2272,6 +2272,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (current) { if (!current.live) clearPos(current.id); startPlayback(current, 0); }
   };
   $('playBtn').onclick = togglePlayPause;
+  canvas.onclick = togglePlayPause;
   $('back10Btn').onclick = function () { skipBy(-10); };
   $('fwd10Btn').onclick = function () { skipBy(10); };
   qualitySel.onchange = function () {

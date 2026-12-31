@@ -1953,6 +1953,7 @@ body.nav-collapsed .acctbox{justify-content:center;padding:4px 0}
     if (current) startPlayback(current);
   };
   $('playBtn').onclick = togglePlayPause;
+  canvas.onclick = togglePlayPause;
   qualitySel.onchange = function () {
     quality = parseInt(this.value, 10) || 720;
     lsSet('tc_quality', String(quality));
