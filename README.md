@@ -240,6 +240,7 @@ Google login is enabled only when both the Google client credentials **and** an 
 **Access token**
 
 - Set `AUTH_TOKEN` in `.env` (or pass `-e AUTH_TOKEN=...`) to also enable the token form on `/auth`; the submitted token is exchanged for the same long-lived, revocable `HttpOnly`, `SameSite=Strict` session cookie (marked `Secure` over HTTPS). Changing `AUTH_TOKEN` invalidates existing token sessions.
+- With the token form shown, **Scan QR code** on the `/auth` page lets you type the token on a phone instead: the screen generates a QR, the phone opens the pairing link, submits the token there, and the screen polls with its private secret to auto-fill the token form and sign in. The value crosses the network only once (phone → server → screen poll response) and is never stored on the server.
 - Opening `https://your-server/?auth=TOKEN` once creates a session cookie and redirects to the same URL with the token removed, so you can bookmark a one-click link on the Tesla browser.
 - APIs return `401 {"error":"Unauthorized"}` without a valid session cookie, `X-Auth-Token` header or `?auth=TOKEN`; WebSocket upgrades are rejected with `401` unless the session cookie or `?auth=TOKEN` is present. Google sessions also authenticate WebSocket upgrades via the same-origin cookie.
 - WebSocket clients on the Tesla browser send the same-origin cookie automatically, so playback keeps working with no URL changes.
