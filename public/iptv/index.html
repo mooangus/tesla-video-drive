@@ -300,6 +300,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       <div class="navsec">Library</div>
       <button class="navitem" id="navFav" type="button"><span class="ic" data-icon="bookmark"></span><span class="lbl">Favorites</span></button>
       <button class="navitem" id="navRecent" type="button"><span class="ic" data-icon="clock"></span><span class="lbl">Recently watched</span></button>
+      <button class="navitem" id="navTrakt" type="button"><span class="ic" data-icon="playCircle"></span><span class="lbl">Trakt</span></button>
       <hr class="navhr">
       <div class="sidefoot">Technical research project — watching video while driving is dangerous and illegal in most jurisdictions.</div>
     </nav>
@@ -309,6 +310,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   <main class="main">
     <section id="catalogView">
       <div class="chips" id="categories"></div>
+      <div id="traktContinue" hidden></div>
       <div class="listhead">
         <h2 id="listTitle">Live TV</h2>
         <span class="meta" id="listMeta"></span>
@@ -463,6 +465,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261230"></script>
 <script src="/shared/tvd-core.js?v=1"></script>
+<script src="/shared/trakt.js?v=1"></script>
 <script src="/shared/user-settings.js?v=1"></script>
 <script src="/shared/remote-screen.js?v=1"></script>
 <script>
@@ -479,6 +482,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   var iconHtml = TVDCore.iconHtml;
   var readList = TVDCore.storageListGet;
   var writeList = TVDCore.storageListSet;
+  var Trakt = window.TVDTrakt;
 
   var UserSettings = window.TVDUserSettings.forPage('iptv', ["iptv_format", "iptv_vol", "iptv_favorites", "iptv_recent"]);
   function lsGet(k, d) { return UserSettings.get(k, d); }
@@ -588,6 +592,18 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     else thumb.classList.add('noimg');
     if (item.type === 'live') thumb.appendChild(el('span', 'badgelive', 'LIVE'));
     else if (item.duration) thumb.appendChild(el('span', 'badge', fmtDur(item.duration)));
+    if (item.type !== 'live') {
+      var tr = Trakt.traktInfo(item);
+      var trLabel = Trakt.badgeLabel(item);
+      var trPct = Trakt.progressOf(tr);
+      if (trLabel) thumb.appendChild(el('span', 'tkt-thumb-badge', trLabel));
+      if (trPct > 0) {
+        var prog = el('div', 'tkt-thumb-prog');
+        var fill = el('i'); fill.style.width = trPct.toFixed(1) + '%';
+        prog.appendChild(fill);
+        thumb.appendChild(prog);
+      }
+    }
     card.appendChild(thumb);
     var body = el('div', 'cbody');
     var text = el('div', 'ctext');
@@ -595,7 +611,10 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     text.appendChild(el('div', 'cchan', cardSub(item)));
     body.appendChild(text);
     card.appendChild(body);
-    card.onclick = function () { if (item.type === 'series') openSeries(item); else playItem(item); };
+    card.onclick = function () {
+      if (item.type === 'series') openSeries(item);
+      else playItem(item, { start: Trakt.resumeSeconds(item) });
+    };
     card.title = item.name || '';
     wrap.appendChild(card);
     var fav = el('button', 'cardq' + (isFavorite(item) ? ' on' : ''));
@@ -618,6 +637,24 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var grid = $('grid'); grid.innerHTML = '';
     if (!items || !items.length) { grid.appendChild(el('div', 'empty', 'No items found.')); return; }
     items.forEach(function (item) { grid.appendChild(makeCard(item)); });
+  }
+  function hideTraktContinue() {
+    var box = $('traktContinue');
+    if (box) { box.hidden = true; box.innerHTML = ''; }
+  }
+  function refreshTraktContinue() {
+    var box = $('traktContinue');
+    if (!box) return;
+    var visible = state.view === 'list' && !publicMode && !state.q && !state.category && (state.type === 'vod' || state.type === 'series');
+    if (!visible) { hideTraktContinue(); return; }
+    Trakt.renderShelf(box, {
+      source: 'iptv',
+      type: state.type === 'vod' ? 'movie' : 'series',
+      onPick: function (item) {
+        if (item.type === 'series') openSeries(item);
+        else playItem(item, { start: Trakt.resumeSeconds(item) });
+      }
+    });
   }
   function renderGlobalResults(groups) {
     var grid = $('grid'); grid.innerHTML = '';
@@ -642,6 +679,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     $('listTitle').textContent = 'Searching Live TV, Movies and Series\u2026'; $('listMeta').textContent = '';
     setNotice(''); $('grid').innerHTML = '<div class="empty">Searching all sections\u2026</div>';
     $('search').value = q; setActiveNav();
+    hideTraktContinue();
     json('/api/iptv/search?q=' + encodeURIComponent(q) + (publicMode ? '&source=public' : '')).then(function (d) {
       if (req !== state.req) return;
       var count = renderGlobalResults(d.groups || {});
@@ -679,10 +717,12 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       state.offset = state.items.length; state.total = d.total || 0; state.hasMore = !!d.hasMore;
       $('listMeta').textContent = state.total + ' items';
       renderCards(state.items);
+      refreshTraktContinue();
       $('moreBtn').hidden = !state.hasMore; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Show more';
     }).catch(function (e) {
       if (req !== state.req) return;
       $('moreBtn').hidden = true; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Show more';
+      hideTraktContinue();
       setNotice(e.message, true); renderCards([]);
     });
   }
@@ -691,6 +731,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     state.view = 'list'; state.type = publicMode ? 'live' : type; state.category = ''; state.q = '';
     $('search').value = ''; $('clearBtn').hidden = true;
     $('playerView').hidden = true; $('guideView').hidden = true; $('catalogView').hidden = false; $('m3uView').hidden = true; $('settingsView').hidden = true;
+    hideTraktContinue();
     setActiveNav();
     loadCategories().then(function () { loadList(false); });
   }
@@ -701,6 +742,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var items = view === 'favorites' ? favorites() : readList(LS_RECENT);
     $('listTitle').textContent = view === 'favorites' ? 'Favorites' : 'Recently watched';
     $('listMeta').textContent = items.length + ' items';
+    hideTraktContinue();
     renderCards(items);
   }
 
@@ -718,17 +760,31 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       var episodes = d.episodes || [];
       if (!episodes.length) { panel.appendChild(el('div', 'sub', 'No episodes returned by the provider.')); return; }
       episodes.forEach(function (ep) {
+        ep.showTitle = d.series.name || item.name || '';
+        ep.showYear = d.series.year || item.year || '';
+        ep.showTrakt = d.series.trakt || null;
         var row = el('div', 'eprow');
         var text = el('div', 'txt');
         var name = el('b', null, (ep.season ? 'S' + ep.season + ' ' : '') + (ep.episode ? 'E' + ep.episode + ' \u00b7 ' : '') + ep.name);
+        var etr = Trakt.traktInfo(ep);
+        var epPct = Trakt.progressOf(etr);
+        if (etr && etr.watched && epPct <= 0) name.appendChild(el('span', 'tkt-watched-pill', 'Watched'));
+        if (epPct > 0) name.appendChild(el('span', 'tkt-progress-pill', 'Resume ' + Math.round(epPct) + '%'));
         text.appendChild(name);
+        if (epPct > 0) {
+          var bar = el('div', 'tkt-inline-prog');
+          var fill = el('i'); fill.style.width = epPct.toFixed(1) + '%';
+          bar.appendChild(fill);
+          text.appendChild(bar);
+        }
         var detail = [];
         if (ep.duration) detail.push(fmtDur(ep.duration));
         if (ep.plot) detail.push(ep.plot);
         text.appendChild(el('small', null, detail.join(' \u00b7 ')));
-        var btn = el('button', 'btn accent', 'Play');
+        var resumeAt = Trakt.resumeSeconds(ep);
+        var btn = el('button', 'btn accent', resumeAt > 0 ? 'Resume' : 'Play');
         btn.type = 'button';
-        btn.onclick = function () { playItem(ep); };
+        btn.onclick = function () { playItem(ep, { start: resumeAt }); };
         row.appendChild(text); row.appendChild(btn);
         panel.appendChild(row);
       });
@@ -1183,9 +1239,53 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       tx.appendChild(el('div', 'upchan', typeLabel(it)));
       b.appendChild(tx);
       b.title = it.name || '';
-      b.onclick = function () { playItem(it); };
+      b.onclick = function () { playItem(it, { start: Trakt.resumeSeconds(it) }); };
       list.appendChild(b);
     });
+  }
+  function traktTargetFor(item) {
+    if (!item) return null;
+    if (item.type === 'series') {
+      if (!Number.isFinite(parseInt(item.season, 10)) || !Number.isFinite(parseInt(item.episode, 10))) return null;
+      var showTrakt = Trakt.traktInfo(item.showTrakt ? { trakt: item.showTrakt } : null);
+      return {
+        kind: 'episode',
+        show: {
+          ids: (showTrakt && showTrakt.ids) || {},
+          title: item.showTitle || item.name || '',
+          year: item.showYear || ''
+        },
+        episode: {
+          ids: {},
+          season: parseInt(item.season, 10),
+          number: parseInt(item.episode, 10)
+        }
+      };
+    }
+    var tr = Trakt.traktInfo(item);
+    return {
+      kind: 'movie',
+      ids: (tr && tr.ids) || {},
+      title: item.name || '',
+      year: item.year || ''
+    };
+  }
+  function traktPercent(item, pos, dur) {
+    dur = Number(dur || (item && (item.duration || (item.trakt && item.trakt.runtime))) || 0) || 0;
+    var p = Number(pos) || 0;
+    if (dur > 0) return Math.max(0, Math.min(100, p / dur * 100));
+    var tr = Trakt.traktInfo(item);
+    var known = Trakt.progressOf(tr);
+    if (known > 0) return known;
+    return p > 0 ? 1 : 0;
+  }
+  function traktScrobble(action, item, pct) {
+    if (!item || item.type === 'live' || publicMode || !Trakt.isConnected()) return;
+    var target = traktTargetFor(item);
+    if (!target) return;
+    pct = Math.max(0, Math.min(100, Number(pct) || 0));
+    if (action === 'stop' && pct < 1) return;
+    Trakt.scrobble(action, Math.round(pct * 100) / 100, target);
   }
   function teardownStream() {
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
@@ -1194,7 +1294,13 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     $('soundBtn').hidden = true;
     mediaToken = '';
   }
-  function stopPlayer() {
+  function stopPlayer(opts) {
+    if (!(opts && opts.skipScrobble) && current && current.type !== 'live' && !publicMode) {
+      var pos = currentPlayTime();
+      var dur = playerDuration();
+      var pct = dur > 0 ? traktPercent(current, pos, dur) : (Trakt.progressOf(Trakt.traktInfo(current)) || (pos > 0 ? 1 : 0));
+      traktScrobble('stop', current, pct);
+    }
     playSeq++;
     teardownStream();
     paused = null;
@@ -1277,6 +1383,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     setOverlay('Paused at ' + fmtDur(at), false, null);
     $('playerStatus').textContent = 'Paused';
     updatePlayUi();
+    if (!publicMode) traktScrobble('pause', current, traktPercent(current, at, playerDuration()));
   }
   function resumePlayback() {
     if (!paused || !current) return;
@@ -1317,6 +1424,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       paused.at = target;
       updateClockUi(target);
       setOverlay('Paused at ' + fmtDur(target), false, null);
+      if (!publicMode) traktScrobble('pause', current, traktPercent(current, target, dur));
       return;
     }
     playItem(current, { start: target });
@@ -1445,7 +1553,9 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     opts = opts || {};
     var keepAttempt = !!opts.keepAttempt;
     var start = (item.type !== 'live' && opts.start > 0) ? Math.floor(opts.start) : 0;
-    stopPlayer(); current = item; addRecent(item);
+    var same = current === item;
+    if (same) stopPlayer({ skipScrobble: true }); else stopPlayer();
+    current = item; addRecent(item);
     if (!keepAttempt) reconnectAttempt = 0;
     $('catalogView').hidden = true; $('guideView').hidden = true; $('m3uView').hidden = true; $('settingsView').hidden = true; $('playerView').hidden = false;
     $('playerTitle').textContent = item.name || 'IPTV stream';
@@ -1466,6 +1576,10 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     json('/api/iptv/play?type=' + encodeURIComponent(item.type) + '&id=' + encodeURIComponent(item.id) + '&extension=' + encodeURIComponent(item.extension || 'mp4') + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264') + (publicMode ? '&source=public' : ''), { method: 'POST' }).then(function (d) {
       if (current !== item || seq !== playSeq) return;
       mediaToken = d.token;
+      if (item.type !== 'live' && !publicMode) {
+        var dur = Number(item.duration || (item.trakt && item.trakt.runtime) || 0);
+        traktScrobble('start', item, start > 0 ? traktPercent(item, start, dur) : 0);
+      }
       startPipes(d.token, item, seq, start);
     }).catch(function (e) { if (current === item && seq === playSeq) setOverlay(e.message, false, function () { playItem(item); }); });
   }
@@ -1557,8 +1671,12 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   $('navSeries').onclick = function () { closeDrawer(); switchType('series'); };
   $('navFav').onclick = function () { closeDrawer(); showLocal('favorites'); };
   $('navRecent').onclick = function () { closeDrawer(); showLocal('recent'); };
+  $('navTrakt').onclick = function () {
+    closeDrawer();
+    Trakt.openDialog({ onChanged: function () { refreshTraktContinue(); } });
+  };
   $('backBtn').onclick = showCatalog;
-  $('restartBtn').onclick = function () { if (current) playItem(current); };
+  $('restartBtn').onclick = function () { if (current) playItem(current, { start: 0 }); };
   $('playBtn').onclick = togglePlayPause;
   $('canvas').onclick = togglePlayPause;
   $('back10Btn').onclick = function () { skipBy(-10); };
@@ -1631,6 +1749,8 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 
   // ---------- init ----------
   renderIcons();
+  Trakt.onChange(function () { refreshTraktContinue(); });
+  Trakt.getStatus().then(function () { if (state.view === 'list') refreshTraktContinue(); });
   // Deep link from the hub top shelves: /iptv/#type=live&id=<id>
   function playDeepLink() {
     var hash = location.hash || '';

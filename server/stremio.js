@@ -636,7 +636,14 @@ function createStremio(userStore) {
   const metaCache = new Map();
   const streamCandidates = new Map(); // opaque token -> direct stream details
   const playbackSessions = new Map(); // opaque token -> playback grant
-  const hooks = { subscribeStream: null, parseStart: null, sendJson: null };
+  const hooks = {
+    subscribeStream: null,
+    parseStart: null,
+    sendJson: null,
+    enrichCatalog: null,
+    enrichSearch: null,
+    enrichMeta: null,
+  };
 
   function safeUrl(raw, opts) {
     return isSafeRemoteUrl(raw, Object.assign({ allowPrivate: allowPrivateHosts }, opts || {}));
@@ -1247,6 +1254,9 @@ function createStremio(userStore) {
     hooks.subscribeStream = attachHooks && attachHooks.subscribeStream;
     hooks.parseStart = attachHooks && attachHooks.parseStart;
     hooks.sendJson = attachHooks && attachHooks.sendJson;
+    hooks.enrichCatalog = attachHooks && attachHooks.enrichCatalog;
+    hooks.enrichSearch = attachHooks && attachHooks.enrichSearch;
+    hooks.enrichMeta = attachHooks && attachHooks.enrichMeta;
 
     app.get('/api/stremio/addons', async function (req, res) {
       try {
@@ -1584,6 +1594,9 @@ function createStremio(userStore) {
         }
         const data = await fetchCatalog(record, catalog, { genre: genre, search: search, skip: skip });
         const hasMore = !!(catalog.supportsSkip && data.upstreamHasMore && data.metas.length > 0);
+        const metas = hooks.enrichCatalog
+          ? await hooks.enrichCatalog(req.userId, catalog.type, data.metas)
+          : data.metas;
         res.set('Cache-Control', 'no-store').json({
           addon: { key: record.key, name: record.name },
           catalog: {
@@ -1591,9 +1604,9 @@ function createStremio(userStore) {
             addonKey: catalog.addonKey, addonName: catalog.addonName,
           },
           skip: skip,
-          metas: data.metas,
+          metas: metas,
           hasMore: hasMore,
-          nextSkip: skip + data.metas.length,
+          nextSkip: skip + metas.length,
         });
       } catch (e) {
         res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load catalog' });
@@ -1604,7 +1617,9 @@ function createStremio(userStore) {
       try {
         const q = cleanOneLine(req.query && req.query.q, 100);
         if (q.length < 2) return res.status(400).json({ error: 'Enter at least 2 characters to search' });
-        res.set('Cache-Control', 'no-store').json(await searchAddons(req.userId, q));
+        let result = await searchAddons(req.userId, q);
+        if (hooks.enrichSearch) result = await hooks.enrichSearch(req.userId, result);
+        res.set('Cache-Control', 'no-store').json(result);
       } catch (e) {
         res.status(e.httpStatus || 502).json({ error: e.message || 'Search failed' });
       }
@@ -1639,7 +1654,8 @@ function createStremio(userStore) {
             continue;
           }
           try {
-            const meta = await fetchMeta(record, type, id);
+            let meta = await fetchMeta(record, type, id);
+            if (hooks.enrichMeta) meta = await hooks.enrichMeta(req.userId, type, meta);
             return res.set('Cache-Control', 'no-store').json({
               addon: { key: record.key, name: record.name },
               meta: meta,

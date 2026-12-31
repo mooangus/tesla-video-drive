@@ -3,8 +3,8 @@
 // SQLite-backed multi-user store.
 //
 // One SQLite database holds users, revocable app login sessions, per-user
-// provider logins (YouTube/Twitch), per-user IPTV settings/M3U playlists,
-// per-user Stremio add-ons/backups and per-user page settings.
+// provider logins (YouTube/Twitch/Trakt), per-user IPTV settings/M3U
+// playlists, per-user Stremio add-ons/backups and per-user page settings.
 //
 // The database file is created with mode 0600 (it contains server-side OAuth
 // tokens and IPTV credentials). App session cookies are only ever stored as
@@ -85,6 +85,17 @@ function createStore(options) {
     CREATE TABLE IF NOT EXISTS twitch_accounts (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       access_token TEXT NOT NULL,
+      user_json TEXT NOT NULL DEFAULT '{}',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS trakt_accounts (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      access_token TEXT NOT NULL,
+      refresh_token TEXT NOT NULL,
+      expires_at INTEGER NOT NULL DEFAULT 0,
+      scope TEXT NOT NULL DEFAULT '',
       user_json TEXT NOT NULL DEFAULT '{}',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
@@ -181,6 +192,22 @@ function createStore(options) {
       ON CONFLICT(user_id) DO UPDATE SET access_token = excluded.access_token,
         user_json = excluded.user_json, updated_at = excluded.updated_at`),
     deleteTwitch: db.prepare('DELETE FROM twitch_accounts WHERE user_id = ?'),
+
+    getTrakt: db.prepare('SELECT * FROM trakt_accounts WHERE user_id = ?'),
+    upsertTrakt: db.prepare(`INSERT INTO trakt_accounts
+      (user_id, access_token, refresh_token, expires_at, scope, user_json, created_at, updated_at)
+      VALUES (@user_id, @access_token, @refresh_token, @expires_at, @scope, @user_json, @created_at, @updated_at)
+      ON CONFLICT(user_id) DO UPDATE SET
+        access_token = excluded.access_token,
+        refresh_token = excluded.refresh_token,
+        expires_at = excluded.expires_at,
+        scope = excluded.scope,
+        user_json = excluded.user_json,
+        created_at = excluded.created_at,
+        updated_at = excluded.updated_at`),
+    updateTraktTokens: db.prepare(`UPDATE trakt_accounts SET access_token = ?, refresh_token = ?,
+      expires_at = ?, scope = ?, updated_at = ? WHERE user_id = ?`),
+    deleteTrakt: db.prepare('DELETE FROM trakt_accounts WHERE user_id = ?'),
 
     getSettingsForPage: db.prepare('SELECT key, value FROM user_settings WHERE user_id = ? AND page = ? ORDER BY key'),
     getAllSettings: db.prepare('SELECT page, key, value FROM user_settings WHERE user_id = ? ORDER BY page, key'),
@@ -450,6 +477,50 @@ function createStore(options) {
     },
     deleteTwitchAccount: function (userId) {
       return stmts.deleteTwitch.run(String(userId || '')).changes > 0;
+    },
+
+    getTraktAccount: function (userId) {
+      const row = stmts.getTrakt.get(String(userId || ''));
+      if (!row) return null;
+      let user;
+      try { user = JSON.parse(row.user_json || '{}') || {}; } catch (e) { user = {}; }
+      if (!user || typeof user !== 'object') user = {};
+      return {
+        userId: row.user_id,
+        accessToken: row.access_token || '',
+        refreshToken: row.refresh_token || '',
+        expiresAt: Number(row.expires_at) || 0,
+        scope: row.scope || '',
+        user: user,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      };
+    },
+    upsertTraktAccount: function (userId, rec) {
+      const now = Date.now();
+      stmts.upsertTrakt.run({
+        user_id: String(userId),
+        access_token: rec.accessToken || '',
+        refresh_token: rec.refreshToken || '',
+        expires_at: Number(rec.expiresAt) || 0,
+        scope: rec.scope || '',
+        user_json: JSON.stringify(rec.user || {}),
+        created_at: Number(rec.createdAt) || now,
+        updated_at: Number(rec.updatedAt) || now,
+      });
+    },
+    updateTraktTokens: function (userId, rec) {
+      stmts.updateTraktTokens.run(
+        rec.accessToken || '',
+        rec.refreshToken || '',
+        Number(rec.expiresAt) || 0,
+        rec.scope || '',
+        Date.now(),
+        String(userId)
+      );
+    },
+    deleteTraktAccount: function (userId) {
+      return stmts.deleteTrakt.run(String(userId || '')).changes > 0;
     },
 
     getPageSettings: function (userId, page) {

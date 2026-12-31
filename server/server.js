@@ -11,6 +11,7 @@ const { WebSocketServer } = require('ws');
 const QRCode = require('qrcode');
 const { createStreamPacer } = require('./stream-pacer');
 const createStremio = require('./stremio');
+const createTrakt = require('./trakt');
 const {
   encryptBackupPayload,
   decryptBackupEnvelope,
@@ -179,6 +180,22 @@ function stremioUserStore() {
 }
 
 const stremio = createStremio(stremioUserStore());
+
+function traktUserStore() {
+  return {
+    getAccount: function (userId) { return dbStore().getTraktAccount(userId); },
+    upsertAccount: function (userId, rec) { dbStore().upsertTraktAccount(userId, rec); },
+    updateTokens: function (userId, rec) { dbStore().updateTraktTokens(userId, rec); },
+    deleteAccount: function (userId) { return dbStore().deleteTraktAccount(userId); },
+  };
+}
+
+const trakt = createTrakt({
+  store: traktUserStore(),
+  clientId: process.env.TRAKT_CLIENT_ID || '',
+  clientSecret: process.env.TRAKT_CLIENT_SECRET || '',
+});
+
 const remote = createRemote();
 const twitchChat = createTwitchChat();
 
@@ -3641,7 +3658,11 @@ app.get('/api/iptv/list', async function (req, res) {
     let items = (Array.isArray(data) ? data : []).map(function (item) { return iptvListItem(type, item); }).filter(Boolean);
     if (q) items = items.filter(function (item) { return item.name.toLowerCase().indexOf(q) >= 0; });
     const total = items.length;
-    res.set('Cache-Control', 'private, max-age=30').json({ type: type, items: items.slice(offset, offset + limit), offset: offset, total: total, hasMore: offset + limit < total });
+    const pageItems = items.slice(offset, offset + limit);
+    const enriched = (type === 'vod' || type === 'series')
+      ? await trakt.enrichIptvList(req.userId, type, pageItems)
+      : pageItems;
+    res.set('Cache-Control', 'private, max-age=30').json({ type: type, items: enriched, offset: offset, total: total, hasMore: offset + limit < total });
   } catch (e) {
     res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load IPTV list' });
   }
@@ -3700,6 +3721,11 @@ app.get('/api/iptv/search', async function (req, res) {
     });
     groups[result.type] = matching.slice(0, 40);
   });
+  for (const type of ['vod', 'series']) {
+    if (groups[type] && groups[type].length) {
+      groups[type] = await trakt.enrichIptvList(req.userId, type, groups[type]);
+    }
+  }
   const total = Object.keys(groups).reduce(function (n, type) { return n + groups[type].length; }, 0);
   if (errors.length === types.length) return res.status(502).json({ error: 'The IPTV provider search failed for all sections' });
   res.set('Cache-Control', 'private, max-age=15').json({ query: q, groups: groups, total: total, partial: errors.length > 0 });
@@ -3727,8 +3753,12 @@ app.get('/api/iptv/channel', async function (req, res) {
   if (!id) return res.status(400).json({ error: 'Invalid channel id' });
   try {
     const items = await iptvSearchCatalog(cfg, type);
-    const item = items.find(function (x) { return x.id === id; });
+    let item = items.find(function (x) { return x.id === id; });
     if (!item) return res.status(404).json({ error: 'Channel not found' });
+    if (type === 'vod' || type === 'series') {
+      const enriched = await trakt.enrichIptvList(req.userId, type, [item]);
+      item = enriched[0] || item;
+    }
     res.set('Cache-Control', 'private, max-age=60').json({ item: item });
   } catch (e) {
     res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load channel' });
@@ -3762,7 +3792,9 @@ app.get('/api/iptv/series/:id', async function (req, res) {
         });
       });
     });
-    res.json({ series: { id: id, name: String(info.name || '').slice(0, 240), plot: String(info.plot || '').slice(0, 3000), cover: String(info.cover || '').slice(0, 1000), year: String(info.releaseDate || info.year || '').slice(0, 12), rating: String(info.rating || '').slice(0, 20) }, episodes: episodes });
+    const series = { id: id, name: String(info.name || '').slice(0, 240), plot: String(info.plot || '').slice(0, 3000), cover: String(info.cover || '').slice(0, 1000), year: String(info.releaseDate || info.year || '').slice(0, 12), rating: String(info.rating || '').slice(0, 20) };
+    const enriched = await trakt.enrichIptvSeries(req.userId, series, episodes);
+    res.json({ series: enriched.series, episodes: enriched.episodes });
   } catch (e) {
     res.status(e.httpStatus || 502).json({ error: e.message || 'Could not load series details' });
   }
@@ -5071,7 +5103,18 @@ stremio.attach(app, {
   subscribeStream: subscribeStream,
   parseStart: parseStart,
   sendJson: sendJson,
+  enrichCatalog: function (userId, type, metas) { return trakt.enrichStremioMetas(userId, type, metas); },
+  enrichSearch: function (userId, result) { return trakt.enrichStremioSearch(userId, result); },
+  enrichMeta: function (userId, type, meta) { return trakt.enrichStremioMeta(userId, type, meta); },
 });
+
+function traktIptvCatalog(userId, type) {
+  const cfg = iptvConfig(userId);
+  if (!cfg) return Promise.resolve([]);
+  return iptvSearchCatalog(cfg, type === 'vod' ? 'vod' : 'series');
+}
+
+trakt.attach(app, { getIptvCatalog: traktIptvCatalog });
 
 // ============================================================
 // PER-USER PROFILE BACKUP / RESTORE

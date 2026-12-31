@@ -177,11 +177,14 @@ If your proxy cannot preserve the original `Host` header, forward it with `X-For
 | `GOOGLE_CLIENT_ID` | Optional Google OAuth Web client ID — enables YouTube account sign-in (subscriptions, playlists, liked videos) and Google account login for the app |
 | `GOOGLE_CLIENT_SECRET` | Google OAuth Web client secret (server-side only); also keys app login session validation unless `AUTH_SESSION_SECRET` is set |
 | `YOUTUBE_REDIRECT_URI` | Google OAuth redirect URI (default: `http://localhost:8742/api/youtube/callback`; must match the Google Cloud client exactly). Also used by app login |
+| `TRAKT_CLIENT_ID` | Optional Trakt API application client ID ([trakt.tv/oauth/applications](https://trakt.tv/oauth/applications)). Enables Trakt device-code sign-in, watch history/progress badges and scrobbling in IPTV Movies/Series and Stremio Movies/Series |
+| `TRAKT_CLIENT_SECRET` | Optional Trakt application client secret; included in device-token, refresh and revoke requests when set |
+| `TRAKT_REDIRECT_URI` | Optional OAuth redirect URI sent with Trakt refresh requests (default `urn:ietf:wg:oauth:2.0:oob`) |
 | `GOOGLE_ALLOWED_EMAILS` | Comma/space-separated Google accounts allowed to sign in to the app (e.g. `you@gmail.com,partner@gmail.com`), or `*` to allow any verified Google account. Enables Google login when `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` are also set |
 | `GOOGLE_ALLOWED_DOMAINS` | Optional comma/space-separated email domains allowed to sign in (e.g. `example.com`). Alias: `GOOGLE_ALLOWED_DOMAIN` |
 | `AUTH_SESSION_SECRET` | Optional secret used to validate Google app login sessions. Defaults to `GOOGLE_CLIENT_SECRET`; changing it invalidates existing Google app sessions |
 | `AUTH_SESSION_DAYS` | How long an app login session lasts on a device, in days (default `90`, 1–3650). Sessions renew automatically while in use and can be revoked at any time |
-| `DATABASE_PATH` | Path to the SQLite database holding all per-user state (app login sessions, YouTube/Twitch OAuth tokens, IPTV settings/M3U playlists, Stremio add-ons/backups and page settings). Default `./data/tesla-video-drive.sqlite` (Docker: `/app/data/tesla-video-drive.sqlite`), mode `0600`. Set this to a persistent volume so users' logins and settings survive restarts |
+| `DATABASE_PATH` | Path to the SQLite database holding all per-user state (app login sessions, YouTube/Twitch/Trakt OAuth tokens, IPTV settings/M3U playlists, Stremio add-ons/backups and page settings). Default `./data/tesla-video-drive.sqlite` (Docker: `/app/data/tesla-video-drive.sqlite`), mode `0600`. Set this to a persistent volume so users' logins and settings survive restarts |
 | `AUTH_SESSIONS_STORE` | Legacy JSON store for revocable app login sessions. Read once on first boot to migrate existing sessions into the SQLite database, then ignored |
 | `YOUTUBE_OAUTH_STORE` | Legacy JSON store for YouTube OAuth tokens. Read once on first boot to migrate existing tokens into the per-user SQLite database, then ignored |
 | `YOUTUBE_FEED_CHANNELS` | Max subscribed channels checked for the latest-uploads feed, 1–200 (default: `50`) |
@@ -342,12 +345,23 @@ The setup page at `/api/youtube/login` repeats the configuration steps if `GOOGL
 | API not enabled errors | Enable **YouTube Data API v3** for the same Google Cloud project that owns the OAuth client. |
 | Works on desktop but not from Tesla | Use the same hostname/port to open the app as the redirect URI; non-localhost needs HTTPS via a reverse proxy, and any `AUTH_TOKEN` login must be completed on the device first. |
 
+### Setting up Trakt (watch history and scrobbling)
+
+Trakt is optional and works in the signed-in IPTV and Stremio clients. It shows what you have watched and paused on Movies/Series (badges, progress bars, watched episodes and **Resume** buttons), adds a **Continue watching** shelf, and scrobbles playback start/pause/stop back to Trakt.
+
+1. Create an API application at [trakt.tv/oauth/applications](https://trakt.tv/oauth/applications). The redirect URI can be left as `urn:ietf:wg:oauth:2.0:oob`; the app uses Trakt's device-code flow, so no callback URL is required.
+2. Put `TRAKT_CLIENT_ID` and `TRAKT_CLIENT_SECRET` in `.env` and restart the server.
+3. Open `/iptv/` or `/stremio/` and click **Trakt** in the sidebar, then **Connect Trakt**. Scan the QR code or visit the shown verification URL and enter the user code on your phone or computer.
+4. Once approved, the dialog shows your Trakt account and the page refreshes with your history and progress. **Disconnect** revokes both tokens at Trakt and deletes the local account.
+
+Access and refresh tokens are stored server-side in the per-user SQLite database (mode `0600`) and are never sent to the browser. Refresh tokens are rotated automatically on expiry and the local account is removed if Trakt rejects the grant. Scrobbles stop saving below 1% progress and are marked watched above 80%; duplicate/rejected scrobbles are ignored gracefully. Trakt history is not included in shareable Stremio backups.
+
 ## Multi-user
 
 Each person who signs in (Google account or `AUTH_TOKEN`) gets their own private storage in the SQLite database, so multiple people can share one server and one browser without seeing each other's data:
 
 - **App login sessions** are per user. Each user's active sessions are listed in the hub **Sessions** panel; a user can only revoke their own sessions. Revoking a session invalidates its cookie on the next request.
-- **Provider logins** (YouTube Google-account OAuth, Twitch OAuth) are stored per user and never sent to the browser. Two people can be signed into different YouTube/Twitch accounts at the same time.
+- **Provider logins** (YouTube Google-account OAuth, Twitch OAuth, Trakt device-code OAuth) are stored per user and never sent to the browser. Two people can be signed into different YouTube/Twitch/Trakt accounts at the same time.
 - **Page settings** (codec, quality, volume, queues, recent/favorite lists) are per user per page, kept server-side and synced to each client. Changing settings as one user never affects another.
 - **IPTV** provider settings and imported M3U playlists are per user. Provider credentials and stream URLs always stay server-side; playback uses opaque, user-bound tokens.
 - **Stremio** add-on lists and encrypted backups/restores are per user.
@@ -487,6 +501,20 @@ Cinemeta is configured by default for movie/series catalogs, metadata and episod
 | `POST` | `/api/stremio/play?stream=SELECTION_TOKEN[&codec=h264\|h265]` | Mint an opaque 8-hour playback token for a playable stream; use it with `/ws/stream?stremio=TOKEN&quality=720[&start=SECONDS][&codec=...]` |
 
 Stremio `movie` and `series` sources are VOD (seekable with `start=SECONDS`); other Stremio types are treated as live and ignore `start`. User-Agent/Referer hints from `behaviorHints.proxyHeaders` are sanitized and replayed to ffmpeg when present. A stream with `externalUrl` (or a YouTube id) is shown as an **Open** link instead of canvas playback. Torrent `infoHash`/`magnet` streams are shown as unavailable with an explanation because this server does not implement BitTorrent.
+
+### Trakt (watch history and scrobbling)
+
+Trakt enrichment is attached to IPTV Movies/Series (`/api/iptv/list`, `/api/iptv/search`, `/api/iptv/channel`, `/api/iptv/series/ID`) and Stremio Movies/Series (`/api/stremio/catalog`, `/api/stremio/search`, `/api/stremio/meta`): matching items and episodes gain a normalized `trakt` object with IDs, watched state, progress, resume offset, runtime and next/last episode info. A 60-second per-user snapshot cache avoids repeated Trakt requests; scrobbles invalidate it.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/trakt/status` | Whether Trakt is configured and connected, plus the public account profile (never tokens) |
+| `POST` | `/api/trakt/device/start` | Start a device-code login; returns an opaque flow id, user code, verification URL and QR data URL |
+| `GET` | `/api/trakt/device/status?id=ID` | Poll a device login: `pending`, `connected`, `expired`, `denied` or `failed` |
+| `POST` | `/api/trakt/device/cancel` | Cancel a pending device login |
+| `POST` | `/api/trakt/disconnect` | Revoke tokens at Trakt and delete the local account |
+| `GET` | `/api/trakt/continue?source=iptv\|stremio&type=movie\|vod\|series` | Continue-watching shelf built from Trakt watched/playback state, enriched with the relevant IPTV or Stremio metadata |
+| `POST` | `/api/trakt/scrobble` | Scrobble playback (`action: start\|pause\|stop`, `progress: 0-100`, movie or episode identifiers); resolves missing Trakt IDs server-side and returns `skipped`/`duplicate` for no-op updates |
 
 ### Resume offsets, seeking, concurrency and shutdown
 

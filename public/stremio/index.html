@@ -290,6 +290,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       <div class="navsec">Library</div>
       <button class="navitem" id="navFav" type="button"><span class="ic" data-icon="bookmark"></span><span class="lbl">Favorites</span></button>
       <button class="navitem" id="navRecent" type="button"><span class="ic" data-icon="clock"></span><span class="lbl">Recently watched</span></button>
+      <button class="navitem" id="navTrakt" type="button"><span class="ic" data-icon="playCircle"></span><span class="lbl">Trakt</span></button>
       <hr class="navhr">
       <div class="navsec">Add-ons</div>
       <button class="navitem" id="navAddons" type="button"><span class="ic" data-icon="settings"></span><span class="lbl">Manage add-ons</span></button>
@@ -302,6 +303,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   <main class="main">
     <section id="catalogView">
       <div class="chips" id="catalogChips"></div>
+      <div id="traktContinue" hidden></div>
       <div class="listhead">
         <h2 id="listTitle">Movies</h2>
         <span class="meta" id="listMeta"></span>
@@ -429,6 +431,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
 <div class="toast" id="toast" role="status" hidden></div>
 <script src="/shared/media-core.js?v=20261231"></script>
 <script src="/shared/tvd-core.js?v=1"></script>
+<script src="/shared/trakt.js?v=1"></script>
 <script src="/shared/user-settings.js?v=1"></script>
 <script src="/shared/remote-screen.js?v=1"></script>
 <script>
@@ -445,6 +448,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   var iconHtml = TVDCore.iconHtml;
   var readList = TVDCore.storageListGet;
   var writeList = TVDCore.storageListSet;
+  var Trakt = window.TVDTrakt;
 
   var UserSettings = window.TVDUserSettings.forPage('stremio', ["stremio_format", "stremio_vol", "stremio_favorites", "stremio_recent"]);
   function lsGet(k, d) { return UserSettings.get(k, d); }
@@ -727,6 +731,16 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     }
     var y = yearOf(item);
     if (y) thumb.appendChild(el('span', 'badge', y));
+    var tr = Trakt.traktInfo(item);
+    var trLabel = Trakt.badgeLabel(item);
+    var trPct = Trakt.progressOf(tr);
+    if (trLabel) thumb.appendChild(el('span', 'tkt-thumb-badge', trLabel));
+    if (trPct > 0) {
+      var prog = el('div', 'tkt-thumb-prog');
+      var fill = el('i'); fill.style.width = trPct.toFixed(1) + '%';
+      prog.appendChild(fill);
+      thumb.appendChild(prog);
+    }
     card.appendChild(thumb);
     var body = el('div', 'cbody');
     body.appendChild(el('div', 'ctitle', item.name || 'Untitled'));
@@ -752,6 +766,22 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     }
     items.forEach(function (item) { grid.appendChild(makeCard(item)); });
   }
+  function hideTraktContinue() {
+    var box = $('traktContinue');
+    if (box) { box.hidden = true; box.innerHTML = ''; }
+  }
+  function refreshTraktContinue() {
+    var box = $('traktContinue');
+    if (!box) return;
+    var visible = state.view === 'list' && (state.type === 'movie' || state.type === 'series');
+    if (!visible) { hideTraktContinue(); return; }
+    Trakt.renderShelf(box, {
+      source: 'stremio',
+      type: state.type === 'series' ? 'series' : 'movie',
+      poster: true,
+      onPick: function (item) { openDetails(item); }
+    });
+  }
   function loadCatalog(append) {
     if (state.view !== 'list') return;
     var cat = currentCatalog();
@@ -761,6 +791,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       $('listTitle').textContent = state.type === 'series' ? 'Series' : 'Movies';
       $('listMeta').textContent = '';
       renderChips(); renderGenreSelect(); $('moreBtn').hidden = true;
+      hideTraktContinue();
       if (!state.addonsLoaded) return;
       var anyOk = state.addons.some(function (a) { return !a.error; });
       setNotice('notice', anyOk
@@ -786,10 +817,12 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       state.hasMore = !!d.hasMore;
       $('listMeta').textContent = state.items.length + ' titles' + (state.hasMore ? ' loaded' : '');
       renderCards(state.items);
+      refreshTraktContinue();
       $('moreBtn').hidden = !state.hasMore; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Show more';
     }).catch(function (e) {
       if (req !== state.req || state.view !== 'list') return;
       $('moreBtn').hidden = true; $('moreBtn').disabled = false; $('moreBtn').textContent = 'Show more';
+      hideTraktContinue();
       setNotice('notice', e.message, true);
       if (!append) renderCards([]);
     });
@@ -800,6 +833,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     $('search').value = ''; $('clearBtn').hidden = true;
     closeDrawer(); setActiveNav(type === 'series' ? 'navSeries' : 'navMovies');
     hideAllViews(); $('catalogView').hidden = false;
+    hideTraktContinue();
     setNotice('notice', '', false);
     ensureCatalogForType(false);
     renderChips();
@@ -821,6 +855,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var req = ++state.req;
     state.view = 'search'; state.q = q; state.genre = '';
     hideAllViews(); $('catalogView').hidden = false;
+    hideTraktContinue();
     closeDrawer();
     $('catalogChips').hidden = true; $('genreSelect').hidden = true; $('moreBtn').hidden = true;
     $('listTitle').textContent = 'Search results';
@@ -889,6 +924,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     state.view = view; state.q = '';
     $('search').value = ''; $('clearBtn').hidden = true;
     hideAllViews(); $('localView').hidden = false;
+    hideTraktContinue();
     closeDrawer(); setActiveNav(view === 'favorites' ? 'navFav' : 'navRecent');
     renderLocal(view);
   }
@@ -1004,6 +1040,15 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       genres.forEach(function (g) { genreWrap.appendChild(el('span', 'genre', g)); });
       info.appendChild(genreWrap);
     }
+    var dataTrakt = Trakt.traktInfo(data);
+    var dataLabel = Trakt.badgeLabel(data);
+    if (dataLabel) {
+      var traktRow = el('div', 'genres');
+      var pill = el('span', Trakt.progressOf(dataTrakt) > 0 ? 'tkt-progress-pill' : 'tkt-watched-pill', 'Trakt: ' + dataLabel);
+      pill.style.marginLeft = '0';
+      traktRow.appendChild(pill);
+      info.appendChild(traktRow);
+    }
     if (data.description) info.appendChild(el('div', 'ddesc', data.description));
 
     var credits = [];
@@ -1018,7 +1063,8 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var primary = el('button', 'btn accent');
     primary.type = 'button';
     primary.innerHTML = iconHtml('play');
-    var primaryText = el('span', null, 'Play');
+    var movieResume = (data.type === 'movie' && Trakt.resumeSeconds(data) > 5);
+    var primaryText = el('span', null, movieResume ? 'Resume' : 'Play');
     primary.appendChild(primaryText);
     var videos = Array.isArray(meta.videos) ? meta.videos : [];
     if (!isLiveType(data.type) && data.type === 'series') {
@@ -1090,7 +1136,18 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       }
       var txt = el('div', 'txt');
       var tag = episodeTag(v);
-      txt.appendChild(el('b', null, (tag ? tag + ' \u00b7 ' : '') + (v.name || v.id)));
+      var vtr = Trakt.traktInfo(v);
+      var vp = Trakt.progressOf(vtr);
+      var title = el('b', null, (tag ? tag + ' \u00b7 ' : '') + (v.name || v.id));
+      if (vtr && vtr.watched && vp <= 0) title.appendChild(el('span', 'tkt-watched-pill', 'Watched'));
+      if (vp > 0) title.appendChild(el('span', 'tkt-progress-pill', 'Resume ' + Math.round(vp) + '%'));
+      txt.appendChild(title);
+      if (vp > 0) {
+        var ebar = el('div', 'tkt-inline-prog');
+        var efill = el('i'); efill.style.width = vp.toFixed(1) + '%';
+        ebar.appendChild(efill);
+        txt.appendChild(ebar);
+      }
       var detailBits = [];
       if (v.released) detailBits.push(String(v.released).slice(0, 10));
       if (v.rating) detailBits.push('\u2605 ' + v.rating);
@@ -1098,7 +1155,8 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       if (v.overview) sub = (sub ? sub + ' \u2014 ' : '') + clipText(v.overview, 220);
       if (sub) txt.appendChild(el('small', null, sub));
       row.appendChild(txt);
-      var btn = el('button', 'btn accent', 'Play');
+      var resumeAt = Trakt.resumeSeconds(v);
+      var btn = el('button', 'btn accent', resumeAt > 5 ? 'Resume' : 'Play');
       btn.type = 'button';
       btn.onclick = function () { chooseEpisode(v); };
       row.appendChild(btn);
@@ -1275,8 +1333,18 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     var info = state.streamsFor || {};
     var meta = info.metaItem || {};
     var video = info.video || null;
+    var detailMeta = state.detailsMeta || null;
     var showId = (info.type === 'series' && state.detailsItem && state.detailsItem.type === 'series' && state.detailsItem.id)
       ? state.detailsItem.id : (info.id || '');
+    var videoTrakt = video ? Trakt.traktInfo(video) : null;
+    var metaTrakt = detailMeta ? Trakt.traktInfo(detailMeta) : null;
+    var selectedTrakt = video ? videoTrakt : metaTrakt;
+    var resumeSource = video ? video : detailMeta;
+    var resumeAt = resumeSource ? Trakt.resumeSeconds(resumeSource) : 0;
+    var duration = null;
+    if (video && selectedTrakt && selectedTrakt.runtime > 0) duration = selectedTrakt.runtime;
+    else if (info.type === 'movie' && meta.runtimeSeconds > 0) duration = meta.runtimeSeconds;
+    else if (selectedTrakt && selectedTrakt.runtime > 0) duration = selectedTrakt.runtime;
     var item = {
       type: info.type || 'movie',
       id: info.id || '',
@@ -1285,7 +1353,9 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       poster: meta.poster || '',
       releaseInfo: meta.releaseInfo || '',
       imdbRating: meta.imdbRating || '',
-      duration: (info.type === 'movie' && meta.runtimeSeconds > 0) ? meta.runtimeSeconds : null,
+      duration: duration,
+      trakt: selectedTrakt,
+      resumeAt: resumeAt,
       video: video,
       stream: stream,
       streamAddon: stream.addonName || 'Add-on'
@@ -1338,14 +1408,54 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       list.appendChild(b);
     });
   }
+  function traktTargetFor(item) {
+    if (!item || isLiveItem(item)) return null;
+    if (item.type === 'series' && item.video) {
+      var showIds = /^tt\d+$/.test(String(item.metaId || '')) ? { imdb: String(item.metaId) } : {};
+      var epIds = (item.video && item.video.trakt && item.video.trakt.ids) ? item.video.trakt.ids : {};
+      return {
+        kind: 'episode',
+        show: { ids: showIds, title: item.name || '', year: item.releaseInfo || '' },
+        episode: {
+          ids: epIds,
+          season: item.video.season,
+          number: item.video.episode != null ? item.video.episode : item.video.number
+        }
+      };
+    }
+    var ids = /^tt\d+$/.test(String(item.id || '')) ? { imdb: String(item.id) } : {};
+    return { kind: 'movie', ids: ids, title: item.name || '', year: item.releaseInfo || '' };
+  }
+  function traktPercent(item, pos, dur) {
+    dur = Number(dur || (item && (item.duration || (item.trakt && item.trakt.runtime))) || 0) || 0;
+    var p = Number(pos) || 0;
+    if (dur > 0) return Math.max(0, Math.min(100, p / dur * 100));
+    var tr = Trakt.traktInfo(item);
+    var known = Trakt.progressOf(tr);
+    if (known > 0) return known;
+    return p > 0 ? 1 : 0;
+  }
+  function traktScrobble(action, item, pct) {
+    if (!item || isLiveItem(item) || !Trakt.isConnected()) return;
+    var target = traktTargetFor(item);
+    if (!target) return;
+    pct = Math.max(0, Math.min(100, Number(pct) || 0));
+    if (action === 'stop' && pct < 1) return;
+    Trakt.scrobble(action, Math.round(pct * 100) / 100, target);
+  }
   function startPlayback(stream, opts) {
     opts = opts || {};
     if (!stream && current) stream = current.stream;
     if (!stream || !stream.id) return;
     var item = opts.item || buildPlaybackItem(stream);
     var live = isLiveType(item.type);
-    var start = (!live && opts.start > 0) ? Math.floor(opts.start) : 0;
-    stopPlayer();
+    var start = 0;
+    if (!live) {
+      if (opts.start != null) start = Math.max(0, Math.floor(Number(opts.start) || 0));
+      else if (item.resumeAt && item.resumeAt > 5) start = Math.floor(item.resumeAt);
+    }
+    var same = current === item;
+    if (same) stopPlayer({ skipScrobble: true }); else stopPlayer();
     if (!opts.keepAttempt) reconnectAttempt = 0;
     current = item;
     paused = null;
@@ -1363,6 +1473,10 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     json('/api/stremio/play?stream=' + encodeURIComponent(stream.id) + '&codec=' + (formatCodec === 'h265' ? 'h265' : 'h264'), { method: 'POST' }).then(function (d) {
       if (seq !== playSeq || current !== item) return;
       mediaToken = d.token;
+      if (!live) {
+        var dur = Number(item.duration || (item.trakt && item.trakt.runtime) || 0);
+        traktScrobble('start', item, start > 0 ? traktPercent(item, start, dur) : 0);
+      }
       startPipes(d.token, item, seq, start);
     }).catch(function (e) {
       if (seq !== playSeq || current !== item) return;
@@ -1470,7 +1584,13 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     $('soundBtn').hidden = true;
     mediaToken = '';
   }
-  function stopPlayer() {
+  function stopPlayer(opts) {
+    if (!(opts && opts.skipScrobble) && current && !isLiveItem(current)) {
+      var pos = currentPlayTime();
+      var dur = playerDuration();
+      var pct = dur > 0 ? traktPercent(current, pos, dur) : (Trakt.progressOf(Trakt.traktInfo(current)) || (pos > 0 ? 1 : 0));
+      traktScrobble('stop', current, pct);
+    }
     playSeq++;
     teardownStream();
     paused = null;
@@ -1552,6 +1672,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     setOverlay('Paused at ' + fmtDur(at), false, null);
     $('playerStatus').textContent = 'Paused';
     updatePlayUi();
+    traktScrobble('pause', current, traktPercent(current, at, playerDuration()));
   }
   function resumePlayback() {
     if (!paused || !current) return;
@@ -1591,6 +1712,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
       paused.at = target;
       updateClockUi(target);
       setOverlay('Paused at ' + fmtDur(target), false, null);
+      traktScrobble('pause', current, traktPercent(current, target, dur));
       return;
     }
     startPlayback(current.stream, { item: current, start: target, keepUi: true });
@@ -1724,6 +1846,7 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
     $('listMeta').textContent = state.items.length ? state.items.length + ' titles' + (state.hasMore ? ' loaded' : '') : '';
     $('moreBtn').hidden = !state.hasMore || !state.items.length;
     renderCards(state.items);
+    refreshTraktContinue();
     if (!state.items.length) loadCatalog(false);
   }
 
@@ -1732,6 +1855,10 @@ body.nav-collapsed .navsec,body.nav-collapsed .navhr,body.nav-collapsed .sidefoo
   $('navSeries').onclick = function () { selectType('series'); };
   $('navFav').onclick = function () { showLocal('favorites'); };
   $('navRecent').onclick = function () { showLocal('recent'); };
+  $('navTrakt').onclick = function () {
+    closeDrawer();
+    Trakt.openDialog({ onChanged: function () { refreshTraktContinue(); } });
+  };
   $('navAddons').onclick = showAddons;
   $('detailsBackBtn').onclick = showReturnView;
   $('backBtn').onclick = showDetailsAgain;
@@ -1878,6 +2005,8 @@ $('searchForm').onsubmit = function (e) {
 
   // ---------- init ----------
   renderIcons();
+  Trakt.onChange(function () { refreshTraktContinue(); });
+  Trakt.getStatus().then(function () { if (state.view === 'list') refreshTraktContinue(); });
   // Deep link from the hub top shelves: /stremio/#type=movie&id=tt...
   (function () {
     var hash = location.hash || '';
