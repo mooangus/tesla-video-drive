@@ -88,7 +88,7 @@ const AUTH_SESSION_COOKIE = 'tvd_auth_session';
 // App login sessions are server-side, revocable and long-lived (90 days by
 // default). They are stored hashed in a 0600 JSON file so they survive
 // restarts and can be revoked individually or all at once.
-const AUTH_SESSIONS_STORE = process.env.AUTH_SESSIONS_STORE || path.join(__dirname, '..', 'auth-sessions.json');
+
 const AUTH_SESSION_DAYS = (function () {
   const n = Number(process.env.AUTH_SESSION_DAYS);
   return Number.isFinite(n) && n >= 1 ? Math.min(3650, Math.floor(n)) : 90;
@@ -119,7 +119,6 @@ const TWITCH_OAUTH_SCOPE = 'user:read:follows';
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || '';
 const YOUTUBE_REDIRECT_URI = process.env.YOUTUBE_REDIRECT_URI || 'http://localhost:8742/api/youtube/callback';
-const YOUTUBE_OAUTH_STORE = process.env.YOUTUBE_OAUTH_STORE || path.join(__dirname, '..', 'youtube-oauth.json');
 const YOUTUBE_FEED_CHANNELS = Math.max(1, Math.min(200, parseInt(process.env.YOUTUBE_FEED_CHANNELS, 10) || 50));
 
 // Short-lived cross-device OAuth handoffs. The QR contains only a pairing ID;
@@ -135,15 +134,13 @@ const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || '';
 const YOUTUBE_REGION = process.env.YOUTUBE_REGION || 'US';
 
 // IPTV provider settings live in the web app (IPTV -> IPTV settings) and are
-// persisted server-side in a 0600 JSON file. Legacy environment variables are
-// migrated into that file once, on first boot, and are not read afterwards.
+// persisted server-side in SQLite.
 // Some providers publish epg_channel_id values but their get_short_epg API
 // returns no data; for those channels the guide falls back to a public XMLTV
 // file ("{cc}" is replaced by the channel's country code). Free public
 // channels (iptv-org) are used when no provider is configured or it expires.
 const IPTV_DEFAULT_EPG_URL_TEMPLATE = 'https://iptv-epg.org/files/epg-{cc}.xml.gz';
 const IPTV_DEFAULT_PUBLIC_PLAYLIST_URL = 'https://iptv-org.github.io/iptv/index.m3u';
-const iptvSettingsFile = process.env.IPTV_SETTINGS_STORE || path.join(__dirname, '..', 'iptv-settings.json');
 const IPTV_ENV_SEED = {
   provider: {
     baseUrl: String(process.env.IPTV_BASE_URL || '').trim(),
@@ -161,42 +158,8 @@ const iptvSearchCatalogCache = new Map();
 const iptvEpgCache = new Map();
 const iptvSearchCatalogPending = new Map();
 
-// Stremio add-on client. Environment is read after .env has been loaded above.
-// One-time migration of the legacy global Stremio stores (stremio-addons.json
-// and the stremio-backups/ directory) into the per-user SQLite store, attached
-// to the legacy owner account.
-function migrateLegacyStremioStores() {
-  const store = dbStore();
-  if (store.metaGet('legacy_stremio_migrated') === '1') return;
-  store.metaSet('legacy_stremio_migrated', '1');
-  let owner;
-  try { owner = legacyOwnerUser(); } catch (e) { return; }
-  if (!owner) return;
-  const addonsFile = process.env.STREMIO_ADDONS_STORE || path.join(__dirname, '..', 'stremio-addons.json');
-  try {
-    const parsed = JSON.parse(fs.readFileSync(addonsFile, 'utf8'));
-    const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.addons) ? parsed.addons : []);
-    const urls = list.map(function (u) { return String(u); }).filter(Boolean);
-    if (urls.length && !store.getStremioAddons(owner.id).length) store.setStremioAddons(owner.id, urls);
-  } catch (e) { /* no legacy store */ }
-  const backupsDir = process.env.STREMIO_BACKUP_DIR || path.join(path.dirname(addonsFile), 'stremio-backups');
-  try {
-    for (const name of fs.readdirSync(backupsDir)) {
-      const m = /^([a-f0-9]{32})\.json$/.exec(name);
-      if (!m) continue;
-      const full = path.join(backupsDir, name);
-      let st;
-      try { st = fs.statSync(full); } catch (e) { continue; }
-      if (!st.isFile()) continue;
-      const text = fs.readFileSync(full, 'utf8');
-      if (!text || text.length > 1024 * 1024) continue;
-      if (!store.getStremioBackup(owner.id, m[1])) store.insertStremioBackup(owner.id, m[1], text, Math.floor(st.mtimeMs));
-    }
-  } catch (e) { /* no legacy backups */ }
-}
-
+// Stremio add-on client.
 function stremioUserStore() {
-  migrateLegacyStremioStores();
   return {
     getUserAddons: function (userId) { return dbStore().getStremioAddons(userId); },
     setUserAddons: function (userId, urls) { dbStore().setStremioAddons(userId, urls); },
@@ -415,51 +378,7 @@ function ensureGoogleUser(info) {
   });
 }
 
-function legacyOwnerUser() {
-  return AUTH_TOKEN ? ensureTokenOwnerUser() : ensureLocalUser();
-}
-
-function migrateLegacyAuthSessions() {
-  const store = dbStore();
-  if (store.metaGet('legacy_auth_sessions_migrated') === '1') return;
-  let parsed = null;
-  try { parsed = JSON.parse(fs.readFileSync(AUTH_SESSIONS_STORE, 'utf8')); } catch (e) { /* first boot */ }
-  const list = parsed && Array.isArray(parsed.sessions) ? parsed.sessions : [];
-  const now = Date.now();
-  for (const raw of list) {
-    if (!raw || typeof raw !== 'object') continue;
-    if (!authSessionIdValid(raw.id) || typeof raw.tokenHash !== 'string' || !/^[a-f0-9]{64}$/.test(raw.tokenHash)) continue;
-    if (raw.method !== 'google' && raw.method !== 'token') continue;
-    const expiresAt = Number(raw.expiresAt);
-    if (!Number.isFinite(expiresAt) || expiresAt <= now) continue;
-    if (store.getSession(raw.id)) continue;
-    let user;
-    if (raw.method === 'google') {
-      if (!raw.email || !googleEmailAllowed(raw.email)) continue;
-      user = ensureGoogleUser({ sub: raw.googleSub || raw.email, email: raw.email, name: raw.name, picture: raw.picture });
-    } else {
-      user = ensureTokenOwnerUser();
-    }
-    const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : now;
-    const lastSeenAt = Number.isFinite(Number(raw.lastSeenAt)) ? Number(raw.lastSeenAt) : createdAt;
-    store.createSession({
-      id: raw.id,
-      userId: user.id,
-      tokenHash: raw.tokenHash,
-      method: raw.method,
-      tag: typeof raw.tag === 'string' ? raw.tag.slice(0, 64) : '',
-      createdAt: createdAt,
-      lastSeenAt: lastSeenAt,
-      expiresAt: expiresAt,
-      ip: String(raw.ip || '').slice(0, 80),
-      userAgent: String(raw.userAgent || '').slice(0, 300),
-    });
-  }
-  store.metaSet('legacy_auth_sessions_migrated', '1');
-}
-
 function pruneAuthSessions() {
-  migrateLegacyAuthSessions();
   dbStore().pruneSessions(Date.now(), AUTH_SESSION_MAX);
 }
 
@@ -500,7 +419,6 @@ function getAuthSession(req) {
   const id = raw.slice(0, dot);
   const secret = raw.slice(dot + 1);
   if (!authSessionIdValid(id) || !authSessionSecretValid(secret)) return null;
-  migrateLegacyAuthSessions();
   const rec = dbStore().getSession(id);
   if (!rec) return null;
   if (!safeEqual(rec.tokenHash, hashOpaque(secret))) return null;
@@ -1642,39 +1560,6 @@ function tokenExpiryMs(expiresIn) {
   return (isFinite(n) && n >= 0 ? n : 3600) * 1000;
 }
 
-// One-time migration of the legacy single-user `youtube-oauth.json` store
-// (keyed by a hash of a per-browser cookie) into the per-user SQLite store.
-// The newest record is attached to the legacy owner account.
-function migrateLegacyYouTubeStore() {
-  const store = dbStore();
-  if (store.metaGet('legacy_youtube_oauth_migrated') === '1') return;
-  store.metaSet('legacy_youtube_oauth_migrated', '1');
-  let data;
-  try { data = JSON.parse(fs.readFileSync(YOUTUBE_OAUTH_STORE, 'utf8')); } catch (e) { return; }
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return;
-  let owner;
-  try { owner = legacyOwnerUser(); } catch (e) { return; }
-  if (!owner) return;
-  const now = Date.now();
-  let best = null;
-  Object.keys(data).forEach(function (key) {
-    const rec = data[key];
-    if (!rec || typeof rec !== 'object' || typeof rec.refreshToken !== 'string' || !rec.refreshToken) return;
-    if (rec.createdAt && now - rec.createdAt > YOUTUBE_SESSION_TTL_MS) return;
-    if (!best || (rec.updatedAt || rec.createdAt || 0) > (best.updatedAt || best.createdAt || 0)) best = rec;
-  });
-  if (!best || store.getYouTubeAccount(owner.id)) return;
-  store.upsertYouTubeAccount(owner.id, {
-    refreshToken: best.refreshToken,
-    accessToken: best.accessToken || '',
-    expiresAt: Number(best.expiresAt) || 0,
-    scope: best.scope || YOUTUBE_OAUTH_SCOPE,
-    user: best.user || {},
-    createdAt: Number(best.createdAt) || now,
-    updatedAt: Number(best.updatedAt) || now,
-  });
-}
-
 function appendOAuthCookie(res, name, value, maxAgeSec, req) {
   res.append('Set-Cookie', name + '=' + value
     + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + maxAgeSec
@@ -1695,7 +1580,6 @@ function clearYouTubeOAuthFlowCookies(res, req) {
 function getYouTubeSession(req) {
   const userId = req && req.userId;
   if (!userId) return null;
-  migrateLegacyYouTubeStore();
   const record = dbStore().getYouTubeAccount(userId);
   if (!record || !record.refreshToken) return null;
   if (record.createdAt && Date.now() - record.createdAt > YOUTUBE_SESSION_TTL_MS) {
@@ -3146,8 +3030,6 @@ app.get('/api/twitch/following', async function (req, res) {
 // Provider credentials and full stream URLs stay on the server.
 // ============================================================
 // ---------- IPTV settings store (web app configuration) ----------
-// Per signed-in user, persisted in SQLite. `iptvSettingsFile` is only read
-// once for a one-time migration of the old global JSON store.
 const iptvStores = new Map(); // userId -> sanitized settings (in-memory cache)
 
 function iptvDefaultStore() {
@@ -3209,21 +3091,8 @@ function iptvSanitizeStore(raw) {
   return out;
 }
 
-function iptvMigrateLegacyStore() {
-  const store = dbStore();
-  if (store.metaGet('legacy_iptv_settings_migrated') === '1') return;
-  let parsed = null;
-  try { parsed = JSON.parse(fs.readFileSync(iptvSettingsFile, 'utf8')); } catch (e) { /* first boot */ }
-  store.metaSet('legacy_iptv_settings_migrated', '1');
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-  try {
-    const owner = legacyOwnerUser();
-    if (owner && !store.getIptvSettings(owner.id)) store.setIptvSettings(owner.id, iptvSanitizeStore(parsed));
-  } catch (e) { console.error('Failed to migrate legacy IPTV settings:', e.message); }
-}
-
-// One-time migration of legacy IPTV_* environment settings for the first
-// user to load IPTV; later users start from an empty store.
+// Seed IPTV_* environment settings for the first user to load IPTV;
+// later users start from an empty store.
 function iptvSeedFromEnv(userId) {
   const store = dbStore();
   if (store.metaGet('iptv_env_seeded') === '1') return iptvDefaultStore();
@@ -3231,7 +3100,7 @@ function iptvSeedFromEnv(userId) {
   const seeded = iptvSanitizeStore(IPTV_ENV_SEED);
   if (seeded.provider || seeded.epgUrlTemplate || seeded.publicPlaylistUrl) {
     seeded.updatedAt = new Date().toISOString();
-    try { store.setIptvSettings(userId, seeded); } catch (e) { console.error('Failed to migrate IPTV environment settings:', e.message); }
+    try { store.setIptvSettings(userId, seeded); } catch (e) { console.error('Failed to seed IPTV environment settings:', e.message); }
     return seeded;
   }
   return iptvDefaultStore();
@@ -3247,7 +3116,6 @@ function iptvLoadStore(userId) {
   const uid = String(userId || '');
   if (!uid) return iptvDefaultStore();
   if (iptvStores.has(uid)) return iptvStores.get(uid);
-  iptvMigrateLegacyStore();
   const store = dbStore();
   let saved = store.getIptvSettings(uid);
   if (!saved) saved = iptvSeedFromEnv(uid);
@@ -4250,27 +4118,8 @@ app.post('/api/iptv/play', async function (req, res) {
 const M3U_MAX_PLAYLISTS = 5;
 const M3U_MAX_CHANNELS = 10000;
 const M3U_MAX_BYTES = 12 * 1024 * 1024;
-// Playlists are stored per signed-in user in SQLite. `m3uStoreFile` (the old
-// global JSON store) is only read once for a one-time migration.
-const m3uStoreFile = process.env.IPTV_M3U_STORE || path.join(__dirname, '..', 'iptv-m3u.json');
-
-function m3uMigrateLegacyStore() {
-  const store = dbStore();
-  if (store.metaGet('legacy_m3u_migrated') === '1') return;
-  let parsed = null;
-  try { parsed = JSON.parse(fs.readFileSync(m3uStoreFile, 'utf8')); } catch (e) { /* first boot */ }
-  store.metaSet('legacy_m3u_migrated', '1');
-  const list = parsed && Array.isArray(parsed.playlists) ? parsed.playlists : [];
-  const playlists = list.filter(function (p) { return p && typeof p === 'object' && Array.isArray(p.channels); });
-  if (!playlists.length) return;
-  try {
-    const owner = legacyOwnerUser();
-    if (owner && !dbStore().getM3uPlaylists(owner.id).length) dbStore().setM3uPlaylists(owner.id, playlists);
-  } catch (e) { console.error('Failed to migrate legacy M3U playlists:', e.message); }
-}
 
 function m3uReadStore(userId) {
-  m3uMigrateLegacyStore();
   return dbStore().getM3uPlaylists(String(userId || ''));
 }
 
