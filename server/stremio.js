@@ -1734,7 +1734,7 @@ function createStremio(userStore) {
       fail('Streaming is not available on this server');
       return;
     }
-    streamLog('stremio', 'subscribing stremio stream: url=' + (session.url || '-') + ' live=' + (session.live ? '1' : '0'));
+    streamLog('stremio', 'subscribing stremio stream: url=' + urlForLog(session.url || '-') + ' live=' + (session.live ? '1' : '0'));
     const safe = safeUrl(session.url, { maxLength: MAX_STREAM_URL });
     if (!safe) {
       fail('Stream URL is not allowed');

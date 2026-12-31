@@ -67,6 +67,7 @@ const { getStore: getDbStore } = require('./db');
 })();
 
 const app = express();
+app.set('trust proxy', true);
 app.disable('x-powered-by');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -1459,6 +1460,13 @@ function getCatalog(categoryId) {
 }
 
 function searchYouTube(q) {
+  // Reject control characters and quotes: q is interpolated into the
+  // yt-dlp "ytsearch24:" argument, which yt-dlp parses as a structured
+  // selector, not as shell input.
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(q) || q.indexOf('"') >= 0) {
+    throw new Error('Invalid search query');
+  }
   return cachedYt('search:' + q.toLowerCase() + ':' + ytSource(), 5 * 60 * 1000, async function () {
     let items;
     if (YOUTUBE_API_KEY) {
@@ -1659,7 +1667,7 @@ function migrateLegacyYouTubeStore() {
 
 function appendOAuthCookie(res, name, value, maxAgeSec, req) {
   res.append('Set-Cookie', name + '=' + value
-    + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + maxAgeSec
+    + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=' + maxAgeSec
     + (isSecureReq(req) ? '; Secure' : ''));
 }
 
@@ -2698,7 +2706,7 @@ function twitchOAuthMessagePage(title, message) {
 }
 
 function clearTwitchCookie(res, req) {
-  res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+  res.append('Set-Cookie', TWITCH_TOKEN_COOKIE + '=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'
     + (isSecureReq(req) ? '; Secure' : ''));
 }
 
@@ -3332,9 +3340,22 @@ function iptvPublicParseExtinf(line) {
   }
   if (comma < 0) return null;
   const attrs = body.slice(0, comma);
+  // Linear attribute lookup — no dynamic RegExp, so a hostile playlist cannot
+  // influence pattern compilation, and parsing stays O(n) per attribute.
   function pick(name) {
-    const m = new RegExp(name + '="([^"]*)"').exec(attrs);
-    return m ? m[1] : '';
+    const needle = name + '="';
+    let from = 0;
+    for (;;) {
+      const at = attrs.indexOf(needle, from);
+      if (at < 0) return '';
+      const before = at === 0 ? ' ' : attrs.charAt(at - 1);
+      if (before === ' ' || before === ',') {
+        const valueStart = at + needle.length;
+        const end = attrs.indexOf('"', valueStart);
+        return end < 0 ? '' : attrs.slice(valueStart, end);
+      }
+      from = at + 1;
+    }
   }
   return {
     title: body.slice(comma + 1).trim(),

@@ -45,7 +45,11 @@
     if (!cmd || !cmd.type) return;
     if (cmd.type === 'open' && cmd.payload && cmd.payload.path) {
       navigatedByRemote = true;
-      try { location.assign(cmd.payload.path); } catch (e) { window.location = cmd.payload.path; }
+      var path = cmd.payload.path;
+      // Enforce same-origin page navigation only (matches server's cleanPath):
+      // absolute path must start with '/' and have no protocol prefix.
+      if (!path || path.charAt(0) !== '/' || path.slice(0, 2) === '//') return;
+      try { location.assign(path); } catch (e) { window.location = path; }
       return;
     }
     if (cmd.type === 'control') {

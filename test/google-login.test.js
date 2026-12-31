@@ -116,8 +116,8 @@ test('Google login redirects to Google with the existing OAuth client and redire
   assert.equal(start.loc.searchParams.get('prompt'), 'select_account');
   assert.match(start.state, /^[a-f0-9]{48}$/);
   const set = setCookies(start.res).join('\n');
-  assert.match(set, /tvd_auth_google_state=[a-f0-9]{48}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600/);
-  assert.match(set, /tvd_auth_google_next=%2Fyoutube%2F; Path=\/; HttpOnly; SameSite=Lax; Max-Age=600/);
+  assert.match(set, /tvd_auth_google_state=[a-f0-9]{48}; Path=\/; HttpOnly; SameSite=Strict; Max-Age=600/);
+  assert.match(set, /tvd_auth_google_next=%2Fyoutube%2F; Path=\/; HttpOnly; SameSite=Strict; Max-Age=600/);
 });
 
 test('allowed Google accounts sign in and receive a signed session cookie', async () => {
@@ -128,8 +128,8 @@ test('allowed Google accounts sign in and receive a signed session cookie', asyn
   const sessionCookie = cookieHeader(cb, ['tvd_auth_session']);
   assert.match(sessionCookie, /^tvd_auth_session=/);
   const set = setCookies(cb).join('\n');
-  assert.match(set, /tvd_auth_session=[^;]+; Path=\/; HttpOnly; SameSite=Lax; Max-Age=7776000/);
-  assert.match(set, /tvd_auth_google_state=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(set, /tvd_auth_session=[^;]+; Path=\/; HttpOnly; SameSite=Strict; Max-Age=7776000/);
+  assert.match(set, /tvd_auth_google_state=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0/);
   assert.ok(tokenCalls.some(function (c) { return c.code === 'good' && c.redirect === 'http://localhost:8742/api/youtube/callback' && c.clientId === 'login-client-id'; }));
 
   const r = await fetch(base + '/', { headers: { Cookie: sessionCookie } });
@@ -212,7 +212,7 @@ test('next targets stay on the same origin and logout clears the cookie', async 
   const out = await fetch(base + '/auth/logout', { redirect: 'manual', headers: { Cookie: session } });
   assert.equal(out.status, 302);
   assert.equal(out.headers.get('location'), '/auth');
-  assert.match(setCookies(out).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(setCookies(out).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0/);
   const after = await fetch(base + '/', { headers: { Cookie: cookieHeader(out, ['tvd_auth_session']) || 'x=y' } });
   assert.equal(after.status, 401);
   // Logout revokes the session on the server, not just in the browser.
@@ -314,7 +314,7 @@ test('Google sessions are long-lived, per-user, listed and revocable server-side
   assert.equal(all.ok, true);
   assert.equal(all.current, true);
   assert.ok(all.revoked >= 1, 'every session of this user was revoked');
-  assert.match(setCookies(r).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(setCookies(r).join('\n'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0/);
   assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 401);
   assert.equal((await fetch(base + '/api/auth/sessions')).status, 401);
   assert.equal((await fetch(base + '/', { headers: { Cookie: cookie2 } })).status, 200, 'the other user is still signed in');

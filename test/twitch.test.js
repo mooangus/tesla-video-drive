@@ -252,8 +252,8 @@ test('login redirects to Twitch with scope, state and short-lived cookies', asyn
   assert.ok(login.state && login.state.length >= 32);
   assert.equal(u.searchParams.get('state'), login.state);
   const raw = setCookies(login.r.headers).join('\n');
-  assert.match(raw, /tvd_twitch_state=.*HttpOnly; SameSite=Lax; Max-Age=600/);
-  assert.match(raw, /tvd_twitch_next=.*HttpOnly; SameSite=Lax; Max-Age=600/);
+  assert.match(raw, /tvd_twitch_state=.*HttpOnly; SameSite=Strict; Max-Age=600/);
+  assert.match(raw, /tvd_twitch_next=.*HttpOnly; SameSite=Strict; Max-Age=600/);
   assert.ok(login.nextCookie);
 });
 
@@ -294,7 +294,7 @@ test('callback exchanges the code, stores the token per user server-side and red
   // The token is never issued to the browser: the legacy per-browser cookie
   // is cleared and the account is attached to the signed-in user instead.
   const raw = setCookies(flow.r.headers).join('\n');
-  assert.match(raw, /tvd_twitch=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(raw, /tvd_twitch=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0/);
   assert.match(raw, /tvd_twitch_state=;.*Max-Age=0/);
   assert.match(raw, /tvd_twitch_next=;.*Max-Age=0/);
   const exchange = stub.tokenCalls.slice().reverse().filter(function (c) { return c.grant === 'authorization_code'; })[0];
@@ -396,7 +396,7 @@ test('account endpoint reports Twitch login status and clears expired cookies', 
   r = await fetch(base + '/api/twitch/account', { headers: { Cookie: 'tvd_twitch=expired-token' } });
   d = await r.json();
   assert.deepEqual(d, { configured: true, loggedIn: false, expired: true });
-  assert.match(r.headers.get('set-cookie'), /tvd_twitch=;.*HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(r.headers.get('set-cookie'), /tvd_twitch=;.*HttpOnly; SameSite=Strict; Max-Age=0/);
 });
 
 test('follows endpoint paginates follows and requires login', async () => {
@@ -572,5 +572,5 @@ test('logout clears the Twitch token cookie', async () => {
   const r = await fetch(base + '/api/twitch/logout', { method: 'POST' });
   assert.equal(r.status, 200);
   assert.deepEqual(await r.json(), { ok: true });
-  assert.match(r.headers.get('set-cookie'), /tvd_twitch=;.*HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(r.headers.get('set-cookie'), /tvd_twitch=;.*HttpOnly; SameSite=Strict; Max-Age=0/);
 });

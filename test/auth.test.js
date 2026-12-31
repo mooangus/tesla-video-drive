@@ -115,7 +115,7 @@ test('login form rejects wrong token and accepts the right one', async () => {
   assert.equal(r.headers.get('location'), '/');
   const setCookie = r.headers.get('set-cookie');
   assert.match(setCookie, /HttpOnly/);
-  assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /SameSite=Strict/);
   assert.match(setCookie, /Max-Age=7776000/, 'app login should last 90 days');
   const cookie = extractCookie(setCookie);
 
@@ -263,7 +263,7 @@ test('token sessions are long-lived, listed, revocable and logout revokes server
   r = await fetch(base + '/auth/logout', { redirect: 'manual', headers: { Cookie: cookie1 } });
   assert.equal(r.status, 302);
   assert.equal(r.headers.get('location'), '/auth');
-  assert.match(r.headers.get('set-cookie'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(r.headers.get('set-cookie'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0/);
   assert.equal((await fetch(base + '/', { headers: { Cookie: cookie1 } })).status, 401);
 });
 
@@ -278,7 +278,7 @@ test('sign out everywhere revokes every active session', async () => {
   assert.equal(body.ok, true);
   assert.equal(body.current, true);
   assert.ok(body.revoked >= 2);
-  assert.match(r.headers.get('set-cookie'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Lax; Max-Age=0/);
+  assert.match(r.headers.get('set-cookie'), /tvd_auth_session=; Path=\/; HttpOnly; SameSite=Strict; Max-Age=0/);
   assert.equal((await fetch(base + '/api/status', { headers: { Cookie: c1 } })).status, 401);
   assert.equal((await fetch(base + '/api/status', { headers: { Cookie: c2 } })).status, 401);
 });

@@ -268,7 +268,7 @@ test('login redirects to Google with offline read-only scope and state cookie', 
   assert.equal(u.searchParams.get('prompt'), 'consent');
   assert.ok(login.state && login.state.length >= 32);
   assert.equal(u.searchParams.get('state'), login.state);
-  assert.match(login.r.headers.get('set-cookie'), /tvd_yt_state=.*HttpOnly; SameSite=Lax/);
+  assert.match(login.r.headers.get('set-cookie'), /tvd_yt_state=.*HttpOnly; SameSite=Strict/);
   assert.ok(login.nextCookie);
 });
 
