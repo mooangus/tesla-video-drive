@@ -127,6 +127,7 @@ const YOUTUBE_FEED_CHANNELS = Math.max(1, Math.min(200, parseInt(process.env.YOU
 const MOBILE_AUTH_TTL_MS = 10 * 60 * 1000;
 const mobileAuthPairs = new Map();
 const mobileAuthStates = new Map();
+const credentialPairs = new Map(); // short-lived username/password pairing for QR entry
 
 // YouTube (catalog browsing uses the official Data API v3 when a key is set,
 // otherwise falls back to yt-dlp search scraping — no key required)
@@ -784,16 +785,20 @@ function loginPage(next, error) {
       + '<svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.1 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/><path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.1-4.1 5.5l6.2 5.2C40.9 35.6 44 30.3 44 24c0-1.3-.1-2.4-.4-3.5z"/></svg>'
       + 'Continue with Google</a>' : '')
     + (google && token ? '<div class="or">or use access token</div>' : '')
-    + (token ? '<form method="POST" action="/auth">'
+    + (token ? '<form id="tvdAuthTokenForm" method="POST" action="/auth">'
       + '<label for="authToken">Server access token</label>'
       + '<input id="authToken" type="password" name="token" autocomplete="current-password"' + (google ? '' : ' autofocus') + ' aria-label="Access token" placeholder="AUTH_TOKEN">'
       + '<input type="hidden" name="next" value="' + escapeHtml(target) + '">'
       + '<button type="submit">Sign in with token</button></form>'
-      + '<p class="hint">Enter the server access token (AUTH_TOKEN).</p>' : '')
+      + '<p class="hint">Enter the server access token (AUTH_TOKEN).</p>'
+      + '<button id="tvdAuthQrBtn" style="margin-top:12px">Scan QR code</button>'
+      + '<div id="tvdAuthQrDialog" style="display:none"><div id="tvdAuthQrStatus"></div><img id="tvdAuthQrImg" style="width:280px;height:280px;margin:16px auto;background:#fff;border-radius:12px;padding:8px"><div id="tvdAuthQrHint" style="font-size:13px;color:#9696a3;margin-top:12px">Scan with your phone to enter the token there</div></div>' : '')
     + (!google && !token ? '<p class="hint">No sign-in method is configured on this server.</p>' : '')
     + '<p class="hint">You stay signed in on this device for ' + AUTH_SESSION_DAYS + ' days. Manage or revoke active sessions from the hub header.</p>'
     + '<p class="safety"><b>Passenger or safely parked use only.</b> Drivers must never watch or interact with video while driving.</p>'
-    + '</main></body></html>';
+    + '</main>'
+    + (token ? '<script>(function(){var qrBtn=document.getElementById("tvdAuthQrBtn"),dialog=document.getElementById("tvdAuthQrDialog"),status=document.getElementById("tvdAuthQrStatus"),img=document.getElementById("tvdAuthQrImg");if(!qrBtn)return;var pair=null,timer=null;function poll(){if(!pair)return;fetch("/api/credential-auth/status?id="+encodeURIComponent(pair.id),{headers:{Authorization:"Bearer "+pair.pollToken},cache:"no-store"}).then(function(r){if(r.status===410)throw new Error("expired");if(r.status===401)throw new Error("unverified");if(!r.ok)throw new Error("wait");return r.json();}).then(function(d){if(d.status==="complete"){var t=d.values.token;clearTimeout(timer);dialog.style.display="none";qrBtn.style.display="block";document.getElementById("authToken").value=t;document.querySelector("#tvdAuthTokenForm button[type=submit]").click();}else{status.textContent="Waiting for your phone\u2026";timer=setTimeout(poll,1600);}}).catch(function(e){if(/expired|unverified/.test(e.message)){status.textContent="Expired or invalid. Try again.";clearTimeout(timer);}else{status.textContent="Reconnecting\u2026";timer=setTimeout(poll,2600);}});}qrBtn.addEventListener("click",function(){qrBtn.style.display="none";dialog.style.display="block";status.textContent="Creating a secure link\u2026";fetch("/api/credential-auth/start",{method:"POST",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({fields:[{name:"token",label:"Server access token",type:"password",required:true}],label:"Enter access token",instructions:"Type the server access token on your phone. It is sent straight to this screen and never stored.",color:"#8b5cf6"})}).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||"Could not start");return d;});}).then(function(d){pair=d;img.src=d.qr;status.textContent="Scan the QR code with your phone.";poll();}).catch(function(e){status.textContent=e.message||"Could not create QR code.";qrBtn.style.display="block";dialog.style.display="none";});});})();</script>' : '')
+    + '</body></html>';
 }
 
 function mobilePairIsLive(id) {
@@ -833,6 +838,11 @@ function mayUseMobileAuthRoute(req) {
   }
   if ((req.method === 'GET' && req.path === '/api/mobile-auth/status')
       || (req.method === 'POST' && req.path === '/api/mobile-auth/cancel')) return true;
+  if (req.method === 'GET' && /^\/credential-login\/[a-f0-9]{48}$/.test(req.path)) {
+    return credentialPairIsLive(req.path.split('/')[2]);
+  }
+  if (req.method === 'GET' && req.path === '/api/credential-auth/status') return true;
+  if (req.method === 'POST' && (req.path === '/api/credential-auth/submit' || req.path === '/api/credential-auth/cancel' || req.path === '/api/credential-auth/start')) return true;
   if (req.method === 'GET' && (req.path === '/api/youtube/callback' || req.path === '/api/twitch/callback')) {
     return !!mobileOAuthStateFor(req);
   }
@@ -2910,6 +2920,146 @@ app.post('/api/mobile-auth/cancel', function (req, res) {
   if (!pair || !pollToken || !safeEqual(pair.pollHash, hashOpaque(pollToken[1]))) return res.json({ ok: true });
   if (pair.state) mobileAuthStates.delete(pair.state);
   mobileAuthPairs.delete(id);
+  res.json({ ok: true });
+});
+
+// ============================================================
+// Cross-device credential entry (QR): the screen shows a QR, the
+// phone opens the link and types credentials there, and the screen
+// polls with its private secret to receive the values. Used for
+// the AUTH_TOKEN login form and provider credential prompts.
+// The values only cross the network once (phone -> server -> screen
+// poll response), stay in memory and are never written to disk.
+// ============================================================
+function pruneCredentialPairs() {
+  const now = Date.now();
+  credentialPairs.forEach(function (pair, id) {
+    if (!pair || pair.expiresAt <= now) credentialPairs.delete(id);
+  });
+}
+
+function credentialPairIsLive(id) {
+  const pair = credentialPairs.get(String(id || ''));
+  if (!pair || pair.expiresAt <= Date.now()) {
+    if (pair) credentialPairs.delete(pair.id);
+    return false;
+  }
+  return true;
+}
+
+function credentialFieldsHtml(pair) {
+  var html = '';
+  (pair.fields || []).forEach(function (f) {
+    var type = f.type === 'password' ? 'password' : 'text';
+    var autocap = f.type === 'password' ? 'off' : 'none';
+    var inputId = 'cf_' + f.name;
+    html += '<label for="' + escapeHtml(inputId) + '">' + escapeHtml(f.label || f.name) + '<input id="' + escapeHtml(inputId) + '" type="' + escapeHtml(type) + '" autocomplete="' + escapeHtml(autocap) + '" autocapitalize="' + escapeHtml(autocap) + '" spellcheck="false" maxlength="500"' + (f.required ? ' required' : '') + '></label>';
+  });
+  return html;
+}
+
+// Screen-side page for the phone: enter the credentials here.
+function credentialLoginPage(pair, req) {
+  var done = req.query.done === '1' && pair.status === 'complete';
+  var failed = req.query.error === '1';
+  var title = pair.label || 'Enter credentials';
+  var color = pair.color || '#00d4ff';
+  var content = done
+    ? '<div class="state ok">Credentials received. You can return to your screen now.</div>'
+    : ((failed ? '<div class="state">Sending failed. Try again, or return to your screen.</div>' : '') + '<p>' + (pair.instructions || 'Enter the credentials on your phone. They are sent straight to your screen; nothing is stored on this server.</p>') + credentialFieldsHtml(pair) + '<button class="go" id="credSend" type="button">Send to screen</button>' + '<p class="fine" id="credFine">This pairing expires in about 10 minutes. Only the screen that created this QR receives the values.</p>');
+  var fieldIds = (pair.fields || []).map(function (f) { return "'cf_" + f.name + "'"; }).join(',');
+  content += '<script>(function(){var id=' + JSON.stringify(pair.id) + ',f=document.getElementById("credFine"),b=document.getElementById("credSend");b.addEventListener("click",function(){var vals={};[' + fieldIds + '].forEach(function(fid){var el=document.getElementById(fid);vals[fid.slice(3)]=el ? el.value.trim():"";});var missing=[' + fieldIds + '].filter(function(fid){var el=document.getElementById(fid);return el && !el.value.trim();});if(missing.length){f.textContent="Fill in all fields.";return;}b.disabled=true;b.textContent="Sending\\u2026";fetch("/api/credential-auth/submit",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:id,values:vals})}).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||"Sending failed");location.search="?done=1";});}).catch(function(e){b.disabled=false;b.textContent="Send to screen";f.textContent=e.message||"Sending failed. Try again.";});});})();</script>';
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
+    + '<meta name="theme-color" content="#101014"><meta name="referrer" content="no-referrer">'
+    + '<title>' + escapeHtml(title) + ' — Tesla Video Drive</title><style>'
+    + '*{box-sizing:border-box}body{margin:0;min-height:100vh;min-height:100dvh;padding:20px;display:grid;place-items:center;background:#101014;color:#f5f5f7;font-family:system-ui,-apple-system,Segoe UI,sans-serif}'
+    + 'main{width:min(440px,100%);padding:26px 22px;background:#1a1a22;border:1px solid #34343e;border-radius:20px;box-shadow:0 16px 48px #0008}h1{font-size:23px;margin:0 0 12px;color:' + color + '}p{font-size:16px;line-height:1.55;color:#d0d0d8;margin:12px 0}.go{display:flex;align-items:center;justify-content:center;min-height:54px;margin:22px 0 10px;padding:12px 18px;border:0;border-radius:12px;background:' + color + ';color:#04141c;text-decoration:none;font-weight:700;font-size:17px;width:100%}label{display:block;font-size:13px;color:#9696a3;margin:14px 0 6px}input{width:100%;min-height:52px;padding:0 14px;border-radius:12px;border:1px solid #34343e;background:#101014;color:#f5f5f7;font-size:17px}.fine{font-size:13px;color:#9696a3}.state{padding:14px;border:1px solid #71414b;border-radius:12px;color:#f6c4ca;line-height:1.5}.state.ok{border-color:#316548;color:#a8e8bd}</style></head><body><main>'
+    + '<h1>' + escapeHtml(title) + '</h1>' + content
+    + '</main></body></html>';
+}
+
+// The authenticated screen creates a credential pairing and shows the QR.
+app.post('/api/credential-auth/start', express.json({ limit: '4kb' }), async function (req, res) {
+  pruneCredentialPairs();
+  if (credentialPairs.size >= 100) return res.status(429).json({ error: 'Too many active credential requests. Try again shortly.' });
+  let origin;
+  try { origin = new URL((isSecureReq(req) ? 'https://' : 'http://') + req.get('host')).origin; }
+  catch (e) { return res.status(400).json({ error: 'Invalid request host' }); }
+  var id = crypto.randomBytes(24).toString('hex');
+  var pollToken = crypto.randomBytes(32).toString('hex');
+  var body = req.body || {};
+  var fields = body.fields;
+  var label = body.label || 'Enter credentials';
+  var instructions = body.instructions || 'Enter the credentials on your phone. They are sent straight to your screen; nothing is stored on this server.';
+  var color = body.color || '#00d4ff';
+  var values = {};
+  (fields || []).forEach(function (f) { values[f.name || ''] = ''; });
+  var pair = { id: id, pollHash: hashOpaque(pollToken), status: 'pending', expiresAt: Date.now() + MOBILE_AUTH_TTL_MS, fields: fields || [], values: values, label: label, instructions: instructions, color: color };
+  credentialPairs.set(id, pair);
+  var pairingUrl = origin + '/credential-login/' + id;
+  try {
+    var qr = await QRCode.toDataURL(pairingUrl, { errorCorrectionLevel: 'M', margin: 2, width: 300, color: { dark: '#111111', light: '#ffffff' } });
+    res.set('Cache-Control', 'no-store').json({ id: id, pairingUrl: pairingUrl, qr: qr, pollToken: pollToken, expiresIn: Math.floor(MOBILE_AUTH_TTL_MS / 1000) });
+  } catch (e) {
+    credentialPairs.delete(id);
+    res.status(500).json({ error: 'Could not create a credential QR code' });
+  }
+});
+
+// The phone opens the QR link and types the credentials.
+app.get('/credential-login/:id', function (req, res) {
+  var pair = credentialPairs.get(req.params.id);
+  if (!pair || pair.expiresAt <= Date.now() || pair.status === 'complete') {
+    if (pair) credentialPairs.delete(pair.id);
+    return res.status(410).type('html').send(oauthMessagePage('Pairing expired', 'Start a new QR code from the screen.'));
+  }
+  res.set('Cache-Control', 'no-store').set('Referrer-Policy', 'no-referrer').type('html').send(credentialLoginPage(pair, req));
+});
+
+// The phone submits the credentials; they are handed to the screen poll only.
+app.post('/api/credential-auth/submit', express.json({ limit: '4kb' }), function (req, res) {
+  pruneCredentialPairs();
+  var body = req.body || {};
+  var pair = credentialPairs.get(String(body.id || ''));
+  if (!pair || pair.expiresAt <= Date.now()) return res.status(410).json({ error: 'This pairing expired. Start a new QR code on the screen.' });
+  if (pair.status === 'complete') return res.json({ ok: true });
+  var vals = body.values || {};
+  var missing = [];
+  (pair.fields || []).forEach(function (f) {
+    var v = String(vals[f.name] || '').trim();
+    if (f.required && !v) missing.push(f.name || f.label);
+    pair.values[f.name || ''] = v;
+  });
+  if (missing.length) return res.status(400).json({ error: 'Fill in: ' + missing.join(', ') });
+  pair.status = 'complete';
+  pair.expiresAt = Date.now() + 2 * 60 * 1000; // collect window closes 2 min after submit
+  res.set('Cache-Control', 'no-store').json({ ok: true });
+});
+
+// The screen polls for the submitted credentials with its private secret.
+app.get('/api/credential-auth/status', function (req, res) {
+  var id = String(req.query.id || '');
+  var pair = credentialPairs.get(id);
+  var auth = String(req.headers.authorization || '');
+  var pollToken = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!pair || pair.expiresAt <= Date.now()) return res.status(410).json({ error: 'Credential request expired' });
+  if (!pollToken || !safeEqual(pair.pollHash, hashOpaque(pollToken[1]))) return res.status(401).json({ error: 'Invalid credential request' });
+  res.set('Cache-Control', 'no-store');
+  if (pair.status !== 'complete') return res.json({ status: 'pending' });
+  var out = { status: 'complete', values: pair.values };
+  credentialPairs.delete(id); // one-time delivery
+  res.json(out);
+});
+
+// Either side can cancel a pending credential pairing.
+app.post('/api/credential-auth/cancel', function (req, res) {
+  var id = String(req.query.id || '');
+  var pair = credentialPairs.get(id);
+  var auth = String(req.headers.authorization || '');
+  var pollToken = /^Bearer\s+(.+)$/i.exec(auth);
+  if (!pair || !pollToken || !safeEqual(pair.pollHash, hashOpaque(pollToken[1]))) return res.json({ ok: true });
+  credentialPairs.delete(id);
   res.json({ ok: true });
 });
 
